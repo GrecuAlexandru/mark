@@ -149,7 +149,15 @@ impl Desk {
                         if agent.is_empty() {
                             "Orchestrator".into()
                         } else {
-                            agent.clone()
+                            self.agents
+                                .panels
+                                .get(&self.index)
+                                .and_then(|p| {
+                                    agent::conversation::children(p)
+                                        .into_iter()
+                                        .find(|c| c.id == agent)
+                                })
+                                .map_or_else(|| agent.clone(), |c| c.name.to_owned())
                         },
                         INK,
                     )
@@ -232,6 +240,13 @@ impl Desk {
                 .disabled(!self.loaded),
             );
         }
+        if self.project.profile.is_some() && !self.view_only() {
+            menu = menu.item(entry(
+                "Goal…",
+                IconName::ListChecks,
+                |this, window, cx| this.open_goal(window, cx),
+            ));
+        }
         if let Some(p) = panel.filter(|p| !p.timeline.is_empty()) {
             menu = menu
                 .item(
@@ -258,6 +273,15 @@ impl Desk {
                         cx.notify();
                     },
                 ));
+        }
+        if panel.is_some_and(|p| p.can_compact) {
+            menu = menu.item(entry(
+                "Compact context…",
+                IconName::Layers,
+                |this, window, cx| {
+                    this.ask(agent::Confirm::Compact, window, cx);
+                },
+            ));
         }
         if let Some(path) = panel.and_then(|p| p.workspace.clone()) {
             menu = menu.item(

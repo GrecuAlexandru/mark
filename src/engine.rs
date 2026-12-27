@@ -1,10 +1,13 @@
 //! Single owner for durable tasks. The desktop never dispatches a provider,
 //! approves filesystem writes or identifies a revision by its position in a list.
+pub mod changes;
 mod conversation;
+mod evidence;
+pub mod goals;
 use crate::{
     checks,
     flow::{Action, Choice, Panel, Phase, Version},
-    harness::{self, Control, Provider, Signal, Turn},
+    harness::{self, Control, NativeOperation, Provider, Signal, Turn, TurnOptions},
     history::{self, Journal},
     project::Project,
     revision::{Base, Store},
@@ -63,6 +66,28 @@ struct Task {
     model: String,
     effort: String,
     session: Option<String>,
+    #[serde(default)]
+    account: Option<String>,
+    #[serde(default)]
+    storage: Option<String>,
+    /// Cleared only after the client reported a terminal result. A crash or
+    /// closed pipe leaves the original message in history, never in a queue.
+    #[serde(default)]
+    dispatched: Option<String>,
+    #[serde(default)]
+    goal: Option<Box<goals::Goal>>,
+    #[serde(skip)]
+    previous_goal: Option<Box<goals::Goal>>,
+    #[serde(default)]
+    participants: Vec<crate::flow::Participant>,
+    #[serde(skip)]
+    extension: Option<crate::extensions::Selection>,
+    #[serde(skip)]
+    tickets: Vec<(String, String)>,
+    #[serde(default)]
+    checkpoint: Option<crate::checkout::Checkpoint>,
+    #[serde(default)]
+    checkpoint_error: Option<String>,
     text: String,
     operation: Option<Operation>,
     // Written before dispatch. Interrupted turns never auto-send on restart.
@@ -104,16 +129,35 @@ impl Task {
             && self.operation.is_none()
             && self.phase != Phase::Conflict
     }
+    /// BeforeSend atomically clears queued and writes the dispatch receipt.
+    /// Before that boundary the message is definitely unsent. Put it back in
+    /// the editor even if there is another pending message or an older receipt.
+    fn reclaim_unsent(&mut self) {
+        if let Some(Job::Turn(text, _)) = &self.queued
+            && !text.trim().is_empty()
+        {
+            self.pending = Some(match self.pending.take() {
+                Some(other) if other != *text => format!("{text}\n\n{other}"),
+                _ => text.clone(),
+            });
+            self.queued = None;
+        }
+    }
+
     fn recovered(&mut self, operations: &[(String, String)]) {
+        self.reclaim_unsent();
+        self.end_participants(true);
+        self.stop_goal();
+        if self.dispatched.is_some() {
+            self.queued = None;
+        }
         let interrupted = matches!(
             self.phase,
             Phase::Running | Phase::Queued | Phase::Checking | Phase::Applying
         );
-        if self
-            .queued
-            .as_ref()
-            .is_some_and(|job| job.gate() || matches!(job, Job::Analyze(_)))
-        {
+        if self.queued.as_ref().is_some_and(|job| {
+            job.gate() || matches!(job, Job::Analyze(_) | Job::Native(_) | Job::Step(..))
+        }) {
             self.queued = None;
         }
         if let Some(op) = &mut self.operation {
@@ -165,6 +209,8 @@ enum Job {
     Prepare,
     FromChat(Box<Base>, String),
     Turn(String, bool),
+    Native(NativeOperation),
+    Step(usize, String),
     Freeze,
     Rebase(String),
     Visual,
@@ -175,6 +221,9 @@ enum Job {
     Full,
 }
 impl Job {
+    fn editable_turn(&self) -> bool {
+        matches!(self, Job::Turn(..)) || self.goal_run()
+    }
     fn gate(&self) -> bool {
         matches!(self, Job::Focus | Job::Write | Job::Full)
     }
@@ -185,6 +234,10 @@ struct Active {
     job: Job,
     stopping: bool,
     steerable: bool,
+    queue_authorized: bool,
+    answer: Option<String>,
+    sent: bool,
+    account: Option<String>,
     draw_at: Option<Instant>,
     checkpoint: Instant,
     clock: Option<crate::meter::Clock>,
@@ -204,6 +257,7 @@ impl Active {
 enum Outcome {
     Prepared(Base),
     ChatComplete,
+    NativeComplete,
     Saved(Version),
     Visual(Box<crate::visual::Report>),
     Analyzed,
@@ -216,7 +270,8 @@ pub struct Update {
     message: Message,
 }
 enum Message {
-    ClientStarted(bool),
+    Checkpoint(Result<crate::checkout::Checkpoint, String>),
+    CheckpointWarning(String),
     ClientFinished,
     Signal(Signal),
     Done(Box<Result<Outcome>>),
@@ -324,17 +379,24 @@ impl Engine {
         lock.try_lock()
             .context("Mark already has this workspace open")?;
         let root = &project.profile.as_ref().context("Select a project")?.root;
+        let db = Connection::open(state.join("tasks.sqlite3"))?;
+        let version: u32 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        ensure!(version <= 2, "This project needs a newer version of Mark");
         let store = Store::new(&state, root)?;
         let operations = store.recover()?;
         let writes_blocked = operations.iter().any(|(_, phase)| phase == "conflict");
-        let db = Connection::open(state.join("tasks.sqlite3"))?;
-        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
+        // v1 keeps the two-column task table and upgrades JSON lazily using
+        // serde defaults. No session or credential is copied during migration.
+        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; BEGIN IMMEDIATE;
             CREATE TABLE IF NOT EXISTS tasks(slug TEXT PRIMARY KEY, body TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS transcript(seq INTEGER PRIMARY KEY,task TEXT NOT NULL,entry TEXT NOT NULL,body TEXT NOT NULL,UNIQUE(task,entry));
             CREATE INDEX IF NOT EXISTS transcript_by_task ON transcript(task,seq DESC);
             CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY, created TEXT DEFAULT CURRENT_TIMESTAMP,
                  slug TEXT, task TEXT, phase TEXT, message TEXT);
-            CREATE TABLE IF NOT EXISTS archived(id TEXT PRIMARY KEY, slug TEXT, body TEXT);")?;
+            CREATE TABLE IF NOT EXISTS archived(id TEXT PRIMARY KEY, slug TEXT, body TEXT);
+            CREATE TABLE IF NOT EXISTS goal_history(id TEXT PRIMARY KEY, task TEXT, body TEXT);
+            CREATE TABLE IF NOT EXISTS evidence(task TEXT NOT NULL, report TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(task,report));
+            PRAGMA user_version=2; COMMIT;")?;
         let mut tasks = HashMap::new();
         let mut absent = HashMap::new();
         {
@@ -444,6 +506,18 @@ impl Engine {
             }
         });
         Panel {
+            goal: t.goal.clone(),
+            goal_running: self.active.get(&i).is_some_and(|a| a.job.goal_run())
+                || t.queued.as_ref().is_some_and(Job::goal_run),
+            participants: t.participants.clone(),
+            tickets: t.tickets.clone(),
+            scheduled: self.active.get(&i).is_some_and(|a| a.queue_authorized),
+            uncertain: ready && t.dispatched.is_some(),
+            can_compact: editable
+                && t.dispatched.is_none()
+                && t.session.is_some()
+                && t.pending.is_none()
+                && matches!(t.provider, Some(Provider::Codex | Provider::Claude)),
             choice: reviewer.cloned().or_else(|| {
                 t.provider
                     .filter(|_| !t.model.is_empty())
@@ -465,8 +539,8 @@ impl Engine {
                 .map(|clock| clock.started),
             metrics: (t.metrics.turns > 0).then(|| Box::new(t.metrics.clone())),
             provider: reviewer.map(|c| c.provider).or(t.provider),
-            chat_title: (self.project.items[i].is_chat() && !t.objective.trim().is_empty()).then(
-                || {
+            chat_title: (self.project.items[i].is_chat() && !t.objective.trim().is_empty())
+                .then(|| {
                     t.objective
                         .split_whitespace()
                         .take(80)
@@ -475,15 +549,14 @@ impl Engine {
                         .chars()
                         .take(80)
                         .collect()
-                },
-            ),
+                })
+                .or_else(|| t.goal.as_ref().map(|g| limit(&g.outcome, 80))),
             timeline: t.timeline.clone(),
             pending: t.pending.clone(),
             can_queue: t.pending.is_none()
-                && self
-                    .active
-                    .get(&i)
-                    .is_some_and(|a| matches!(a.job, Job::Turn(..)) && !a.stopping),
+                && self.active.get(&i).is_some_and(|a| {
+                    matches!(a.job, Job::Turn(..)) && a.account.is_some() && a.sent && !a.stopping
+                }),
             phase: t.phase,
             status: t.status.clone(),
             text: t.text.clone(),
@@ -578,6 +651,23 @@ impl Engine {
         if let Some(task) = self.tasks.get(&i) {
             let tr = self.db.transaction()?;
             task.store_messages(&tr)?;
+            if let Some(old) = &task.previous_goal {
+                tr.execute(
+                    "INSERT OR IGNORE INTO goal_history(id,task,body) VALUES(?,?,?)",
+                    params![old.id, task.key, serde_json::to_string(old)?],
+                )?;
+            }
+            if let Some(report) = &task.visual
+                && !task.changed.is_empty()
+            {
+                let key = report.key();
+                if task.changed.iter().any(|entry| entry.ends_with(&key)) {
+                    tr.execute(
+                        "INSERT OR IGNORE INTO evidence(task,report,body) VALUES(?,?,?)",
+                        params![task.key, key, serde_json::to_string(report)?],
+                    )?;
+                }
+            }
             tr.execute(
                 "INSERT INTO tasks VALUES (?,?) ON CONFLICT(slug) DO UPDATE SET body=excluded.body",
                 params![slug, serde_json::to_string(task)?],
@@ -587,7 +677,9 @@ impl Engine {
                 params![slug, task.key, format!("{:?}", task.phase), task.status],
             )?;
             tr.commit()?;
-            self.tasks.get_mut(&i).unwrap().trim_after_save();
+            let task = self.tasks.get_mut(&i).unwrap();
+            task.previous_goal = None;
+            task.trim_after_save();
         }
         self.emit(i);
         Ok(())
@@ -678,6 +770,22 @@ impl Engine {
                 .any(|t| t.queued.as_ref().is_some_and(Job::gate))
     }
     pub fn action(&mut self, i: usize, action: Action, choice: Option<Choice>) -> Result<()> {
+        self.action_with(i, action, choice, None)
+    }
+
+    pub fn action_with(
+        &mut self,
+        i: usize,
+        action: Action,
+        choice: Option<Choice>,
+        extension: Option<crate::extensions::Selection>,
+    ) -> Result<()> {
+        if extension.is_some() {
+            ensure!(
+                matches!(&action,Action::Chat(_,s)|Action::Create(_,s)|Action::Continue(_,s)|Action::Resume(s) if !s.trim().is_empty()),
+                "Choose a trusted extension for a new message"
+            );
+        }
         if let Some(c) = &choice {
             let target = match &action {
                 Action::Chat(p, _)
@@ -711,9 +819,15 @@ impl Engine {
                 ),
             "This component is no longer in the catalog. Its existing work has been retained."
         );
+        if let Action::Goal(id, edit) = action {
+            return self.goal_action(i, id, edit);
+        }
         if matches!(action, Action::Dequeue) {
             let t = self.tasks.get_mut(&i).context("No active conversation")?;
             ensure!(t.pending.take().is_some(), "No queued message");
+            if let Some(active) = self.active.get_mut(&i) {
+                active.queue_authorized = false;
+            }
             return self.save(i);
         }
         if let Some(a) = self.active.get_mut(&i) {
@@ -728,10 +842,13 @@ impl Engine {
                         "This turn cannot queue another message"
                     );
                     t.pending = Some(s);
+                    a.queue_authorized = a.account.is_some();
                     return self.save(i);
                 }
                 Action::Stop => {
                     a.stopping = true;
+                    a.queue_authorized = false;
+                    t.disarm();
                     t.status = if matches!(a.job, Job::Write) {
                         "Finishing atomic file operation"
                     } else {
@@ -744,10 +861,51 @@ impl Engine {
                     t.note("user", "You · instruction", &s, "requested");
                     Control::Steer(s)
                 }
-                Action::Decide(key, ok) if t.approval.as_ref().is_some_and(|(k, _)| *k == key) => {
+                Action::Child(target, text) if !a.stopping && target.epoch == a.epoch => {
+                    let child = t
+                        .participants
+                        .iter()
+                        .find(|c| c.target.as_ref() == Some(&target))
+                        .context("This agent is no longer active")?;
+                    ensure!(
+                        text.as_ref().is_none_or(|s| target.direct
+                            && !s.trim().is_empty()
+                            && s.len() <= 100_000),
+                        "Direct input unavailable"
+                    );
+                    let mut line = harness::Activity {
+                        actor: target.thread.clone(),
+                        kind: "system".into(),
+                        agent: child.name.clone(),
+                        title: "Stop requested".into(),
+                        status: "requested".into(),
+                        ..Default::default()
+                    };
+                    if let Some(msg) = &text {
+                        line.kind = "user".into();
+                        line.text = msg.clone();
+                        line.title = "You · instruction".into();
+                    }
+                    t.record(a.epoch, line);
+                    Control::Child {
+                        thread: target.thread,
+                        turn: target.turn,
+                        text,
+                    }
+                }
+                Action::Decide(key, ok)
+                    if !a.stopping && t.approval.as_ref().is_some_and(|(k, _)| *k == key) =>
+                {
                     t.approval = None;
-                    t.note(
-                        "system",
+                    if !ok {
+                        a.queue_authorized = false;
+                    }
+                    if a.job.goal_run()
+                        && let Some(goal) = &mut t.goal
+                    {
+                        goal.decision(ok);
+                    }
+                    t.permission(
                         "Permission",
                         if ok { "Allowed once" } else { "Denied" },
                         "done",
@@ -757,8 +915,16 @@ impl Engine {
                 }
                 _ => bail!("This task is already active. Stale controls were ignored."),
             };
-            let _ = a.controls.send(control);
-            return self.save(i);
+            let controls = a.controls.clone();
+            // The one-use permission ticket is consumed durably first.
+            if let Err(e) = self.save(i) {
+                let _ = controls.send(Control::Stop);
+                return Err(e);
+            }
+            controls.send(control).map_err(|_| {
+                anyhow::anyhow!("The agent has already stopped. Input was not delivered.")
+            })?;
+            return Ok(());
         }
         if self.queue.contains(&i) {
             ensure!(matches!(action, Action::Stop), "Task already queued");
@@ -811,6 +977,11 @@ impl Engine {
                     next.provider = Some(provider);
                     next.set_choice(choice);
                 }
+                if t.goal.is_some() {
+                    next.goal = t.goal.take();
+                    next.key.clone_from(&t.key);
+                }
+                next.extension = extension;
                 *t = next;
                 let job = if self.project.items[i].is_chat() {
                     Job::Turn(String::new(), false)
@@ -839,7 +1010,9 @@ impl Engine {
                     "Select the latest component revision"
                 );
                 ensure!(
-                    t.visual.as_ref().is_some_and(|r| r.ids[1] == id),
+                    t.visual
+                        .as_ref()
+                        .is_some_and(|r| r.ids[1] == id && !r.historical()),
                     "Run the visual agent first"
                 );
                 t.user("Review the attached desktop and mobile comparisons. Report visual regressions without editing files.");
@@ -854,6 +1027,13 @@ impl Engine {
                 });
                 self.plan(i, Job::Analyze(selected))
             }
+            Action::Compact => {
+                ensure!(
+                    self.panel(i).can_compact,
+                    "Compaction needs an idle, confirmed Codex or Claude session"
+                );
+                self.plan(i, Job::Native(NativeOperation::Compact))
+            }
             Action::Continue(p, s) => {
                 ensure!(
                     t.pending.is_none(),
@@ -864,13 +1044,25 @@ impl Engine {
                     !s.trim().is_empty() || !t.versions.is_empty(),
                     "Enter instructions first"
                 );
+                ensure!(
+                    t.goal.as_ref().is_none_or(|g| !g.linked()),
+                    "Complete or cancel the Codex goal before switching its session."
+                );
                 t.user(&s);
                 t.provider = Some(p);
                 t.set_choice(choice);
                 t.session = None;
+                t.account = None;
+                t.storage = Some(new_key());
+                t.dispatched = None;
+                t.extension = extension;
                 self.plan(i, Job::Turn(s, false))
             }
             Action::Resume(s) => {
+                ensure!(
+                    t.dispatched.is_none() || !s.trim().is_empty(),
+                    "Delivery uncertain. Check the files, then enter a new instruction."
+                );
                 let sent = s.clone();
                 let job = if let Some(mut job) = t.queued.clone() {
                     ensure!(!job.gate(), "Application needs a fresh owner decision");
@@ -898,6 +1090,7 @@ impl Engine {
                     t.set_choice(choice);
                 }
                 t.user(&sent);
+                t.extension = extension;
                 self.plan(i, job)
             }
             Action::Discover(provider) => {
@@ -968,8 +1161,14 @@ impl Engine {
 impl Engine {
     fn pause(&mut self, i: usize) {
         let t = self.tasks.get_mut(&i).unwrap();
-        t.approval = None;
-        if matches!(t.queued, Some(Job::Analyze(_))) {
+        t.disarm();
+        t.extension = None;
+        t.reclaim_unsent();
+        t.stop_goal();
+        if matches!(
+            t.queued,
+            Some(Job::Analyze(_) | Job::Native(_) | Job::Step(..))
+        ) {
             t.queued = None;
         }
         t.phase = Phase::Paused;
@@ -987,6 +1186,9 @@ impl Engine {
         }
     }
     pub fn shutdown(&mut self) {
+        if self.closing {
+            return;
+        }
         self.closing = true;
         for i in std::mem::take(&mut self.queue) {
             self.pause(i);
@@ -994,8 +1196,10 @@ impl Engine {
                 eprintln!("Checkpoint: {e}")
             }
         }
-        for a in self.active.values_mut() {
+        for (i, a) in &mut self.active {
+            self.tasks.get_mut(i).unwrap().disarm();
             a.stopping = true;
+            a.queue_authorized = false;
             let _ = a.controls.send(Control::Stop);
         }
     }
@@ -1073,6 +1277,23 @@ impl Engine {
                 t.text.clear();
                 "Connecting"
             }
+            Job::Step(n, _) => {
+                let step = t
+                    .goal
+                    .as_ref()
+                    .and_then(|g| g.milestones.get(*n))
+                    .context("Unknown milestone")?;
+                let title = step.title.clone();
+                t.note("system", &format!("Goal · step {}", n + 1), &title, "");
+                t.text.clear();
+                "Working on a milestone"
+            }
+            Job::Native(NativeOperation::Goal { .. }) => {
+                t.text.clear();
+                "Starting Codex goal"
+            }
+            Job::Native(NativeOperation::Compact) => "Compacting context",
+            Job::Native(_) => "Updating goal",
             Job::Visual => "Inspecting desktop and mobile layouts",
             Job::Analyze(_) => {
                 t.text.clear();
@@ -1088,16 +1309,28 @@ impl Engine {
         // Starting a client or preparing dependencies can take a while.
         // Keep the unsent request until a conversation exists. Restart never
         // sends it automatically, even if the client exited before its reply.
-        if matches!(job, Job::Turn(_, false)) {
+        if matches!(job, Job::Turn(..)) {
             t.queued = Some(job.clone());
         }
         // Jobs never need a second copy of the live transcript.
         let timeline = std::mem::take(&mut t.timeline);
         let mut task = t.clone();
         t.timeline = timeline;
+        // An authorization is consumed by a single message dispatch, even if
+        // validation or the provider fails. Prepare only records the baseline.
+        if matches!(job, Job::Turn(..)) {
+            if let Some(selection) = t.extension.take() {
+                t.note("system", "Extension requested", &selection.title(), "");
+            }
+        } else {
+            task.extension = None;
+        }
         let epoch = Uuid::new_v4();
         if let Job::Analyze(c) = &job {
             task.provider = Some(c.provider);
+            task.account = None;
+            task.storage = Some(new_key());
+            task.dispatched = None;
             task.session = None;
             task.set_choice(Some(c.clone()));
             t.review_activity(epoch, c, "running");
@@ -1141,6 +1374,10 @@ impl Engine {
                 job: job.clone(),
                 stopping: false,
                 steerable: false,
+                queue_authorized: false,
+                answer: None,
+                sent: false,
+                account: None,
                 draw_at: None,
                 checkpoint: Instant::now(),
                 clock: None,
@@ -1164,15 +1401,84 @@ impl Engine {
             t.metrics.tick(clock);
         }
         match u.message {
-            Message::ClientStarted(resume) => {
-                a.clock = Some(if matches!(a.job, Job::Analyze(_)) {
-                    t.metrics.start_review()
-                } else {
-                    t.metrics.start(resume)
-                });
+            Message::Checkpoint(result) => match result {
+                Ok(checkpoint) => {
+                    t.checkpoint = Some(checkpoint);
+                    t.checkpoint_error = None;
+                }
+                Err(reason) => {
+                    t.checkpoint = None;
+                    t.checkpoint_error = Some(reason);
+                }
+            },
+            Message::CheckpointWarning(reason) => t.checkpoint_error = Some(reason),
+            Message::Signal(Signal::BeforeSend(receipt)) => {
+                if a.stopping || self.closing || a.sent {
+                    return Ok(());
+                }
+                a.sent = true;
+                if let Some(goal) = &mut t.goal {
+                    goal.sent(&a.job);
+                }
+                t.queued = None;
+                if !matches!(a.job, Job::Analyze(_)) {
+                    t.account.clone_from(&a.account);
+                    if matches!(a.job, Job::Turn(..) | Job::Step(..)) {
+                        t.dispatched = Some(u.epoch.to_string());
+                    }
+                }
+                if !matches!(
+                    a.job,
+                    Job::Native(NativeOperation::CompleteGoal | NativeOperation::ClearGoal)
+                ) {
+                    a.clock = Some(if matches!(a.job, Job::Analyze(_)) {
+                        t.metrics.start_review()
+                    } else {
+                        t.metrics.start(!matches!(a.job, Job::Turn(_, false)))
+                    });
+                }
+                self.save(i)?;
+                let _ = receipt.send(());
+                return Ok(());
+            }
+            Message::Signal(Signal::Account(id)) => {
+                a.account = Some(id);
+                return Ok(());
+            }
+            Message::Signal(Signal::Tickets(requests)) => {
+                if !a.stopping {
+                    t.tickets = requests
+                        .into_iter()
+                        .map(|(actor, question)| (t.actor_key(&actor), question))
+                        .collect();
+                    self.emit(i);
+                }
+                return Ok(());
+            }
+            Message::Signal(Signal::Proof(_)) => unreachable!("proofs stay with the checkpoint"),
+            Message::Signal(Signal::Goal {
+                status,
+                tokens,
+                seconds,
+            }) => {
+                if let Some(goal) = &mut t.goal
+                    && goal.session == t.session
+                {
+                    goal.notified(&status, tokens, seconds);
+                }
+            }
+            Message::Signal(Signal::GoalTurn) => {
+                if a.job.goal_run()
+                    && let Some(goal) = &mut t.goal
+                {
+                    goal.native_turn();
+                }
             }
             Message::ClientFinished => {
                 a.clock = None;
+                if matches!(a.job, Job::Turn(..) | Job::Step(..)) {
+                    t.dispatched = None;
+                }
             }
             Message::Signal(Signal::Usage(usage)) => {
                 let Some(clock) = &a.clock else {
@@ -1180,6 +1486,11 @@ impl Engine {
                 };
                 let prior = t.metrics.last.compactions.unwrap_or(0);
                 t.metrics.report(clock, &usage);
+                if matches!(a.job, Job::Step(..))
+                    && let Some(goal) = &mut t.goal
+                {
+                    goal.charge(t.metrics.last.total);
+                }
                 if t.metrics.last.compactions.unwrap_or(0) > prior {
                     t.note("compaction","Context compacted","The provider shortened its working context. Saved messages remain searchable in Mark.","done");
                 }
@@ -1187,7 +1498,10 @@ impl Engine {
                     return Ok(());
                 }
             }
-            Message::Signal(Signal::Limits(limits)) => {
+            Message::Signal(Signal::Limits(mut limits)) => {
+                for window in &mut limits {
+                    window.account.clone_from(&a.account);
+                }
                 let _ = self.events.try_send(Event::Subscriptions(limits, None));
                 return Ok(());
             }
@@ -1207,11 +1521,13 @@ impl Engine {
                 if !matches!(a.job, Job::Analyze(_)) {
                     t.session = Some(id);
                 }
-                t.queued = None;
             }
             Message::Signal(Signal::Steerable) => a.steerable = matches!(a.job, Job::Turn(..)),
             Message::Signal(Signal::Approval(key, prompt)) => {
-                t.note("system", "Permission requested", &prompt, "");
+                if a.stopping {
+                    return Ok(());
+                }
+                t.permission("Permission requested", &prompt, "");
                 t.approval = Some((format!("{}/{key}", u.epoch), prompt));
                 t.status = "Permission requested".into();
             }
@@ -1223,6 +1539,11 @@ impl Engine {
                     t.note("system", "Instruction", &s, "");
                 }
                 t.status = limit(&s, 2400)
+            }
+            Message::Signal(Signal::Answer(text)) => {
+                let start = text.ceil_char_boundary(text.len().saturating_sub(8192));
+                a.answer = Some(text[start..].to_string());
+                return Ok(());
             }
             Message::Signal(Signal::Text(delta)) => {
                 // Words arriving again means the retry worked.
@@ -1267,7 +1588,7 @@ impl Engine {
                         active.stopping || result.is_err(),
                         Some(format!("Visual · {:?}", c.provider)),
                     );
-                } else if matches!(active.job, Job::Turn(..)) {
+                } else if active.job.editable_turn() {
                     t.finish_messages(u.epoch, active.stopping || result.is_err(), None);
                     if started && !active.stopping && result.is_ok() {
                         t.turn_summary(u.epoch);
@@ -1288,7 +1609,15 @@ impl Engine {
                         );
                     }
                 }
-                t.approval = None;
+                t.disarm();
+                if !active.sent {
+                    t.reclaim_unsent();
+                }
+                if !matches!(result, Ok(Outcome::Prepared(_))) {
+                    t.extension = None;
+                }
+                t.end_participants(active.stopping || result.is_err());
+                let followup = t.goal_finished(&active, &result, self.closing);
                 if active.stopping && !matches!(active.job, Job::Write) {
                     if let Ok(Outcome::Prepared(b)) = result {
                         t.base = Some(b);
@@ -1300,10 +1629,21 @@ impl Engine {
                 } else {
                     t.queued = None;
                     match result {
+                        Ok(Outcome::NativeComplete) => {
+                            t.phase = Phase::Ready;
+                            t.status =
+                                if matches!(active.job, Job::Native(NativeOperation::Compact)) {
+                                    "Compaction finished · history retained".into()
+                                } else {
+                                    "Goal checkpoint saved".into()
+                                };
+                        }
                         Ok(Outcome::ChatComplete) => {
                             t.phase = Phase::Ready;
                             t.status.clear();
-                            if !self.closing
+                            if active.queue_authorized
+                                && active.account.is_some()
+                                && !self.closing
                                 && t.session.is_some()
                                 && let Some(message) = t.pending.take()
                             {
@@ -1327,11 +1667,17 @@ impl Engine {
                             t.phase = Phase::Ready;
                             t.status =
                                 format!("Visual review · {} flags · 2 viewports", report.issues);
-                            t.note(
-                                "visual",
-                                "Visual review",
-                                &report.summary,
-                                if report.issues > 0 { "warning" } else { "done" },
+                            t.record(
+                                u.epoch,
+                                harness::Activity {
+                                    key: report.key(),
+                                    kind: "visual".into(),
+                                    title: "Visual review".into(),
+                                    text: report.summary.clone(),
+                                    status: if report.issues > 0 { "warning" } else { "done" }
+                                        .into(),
+                                    ..Default::default()
+                                },
                             );
                             t.visual = Some(report);
                         }
@@ -1356,8 +1702,13 @@ impl Engine {
                                 t.status =
                                     format!("Saved {} · {} changed files", v.label, v.files.len());
                                 t.versions.push(v);
+                                if let Some(report) = &mut t.visual {
+                                    report.mark_stale();
+                                }
                             }
-                            if matches!(active.job, Job::Turn(..))
+                            if active.queue_authorized
+                                && active.account.is_some()
+                                && matches!(active.job, Job::Turn(..))
                                 && !self.closing
                                 && t.session.is_some()
                                 && let Some(message) = t.pending.take()
@@ -1426,6 +1777,9 @@ impl Engine {
                         }
                     }
                 }
+                if let Some(job) = followup {
+                    return self.plan(i, job);
+                }
             }
         }
         self.save(i)
@@ -1459,6 +1813,14 @@ impl Work {
             None
         };
         let mut turn = Turn {
+            options: TurnOptions {
+                account: t.account.clone(),
+                reconcile_dispatch: t
+                    .dispatched
+                    .as_deref()
+                    .and_then(|id| Uuid::parse_str(id).ok()),
+                ..Default::default()
+            },
             provider,
             cwd: self.profile.root.clone(),
             session,
@@ -1524,6 +1886,10 @@ impl Work {
                 "Local files changed. Save a revision and run the visual agent again."
             );
             let report = t.visual.as_ref().context("Missing visual evidence")?;
+            ensure!(
+                !report.historical(),
+                "These views are historical. Run the visual check again."
+            );
             report.verify(&t.latest_pair()?)?;
             images.extend(report.images.iter().cloned());
             prompt = format!(
@@ -1540,6 +1906,59 @@ impl Work {
         turn.images = images;
         Ok(turn)
     }
+    async fn invoke(
+        &self,
+        turn: Turn,
+        editable: bool,
+        rx: mpsc::UnboundedReceiver<Control>,
+        sink: &Sink,
+    ) -> Result<()> {
+        use crate::checkout;
+        use std::sync::{Arc, Mutex};
+        let checkpoint = if editable {
+            let store = self.store.clone();
+            let epoch = sink.epoch;
+            let result = blocking(move || checkout::begin(&store, epoch))
+                .await
+                .map_err(|e| limit(&format!("{e:#}"), 512));
+            sink.send(Message::Checkpoint(result.clone()));
+            result.ok()
+        } else {
+            None
+        };
+        let proofs = Arc::new(Mutex::new(checkout::Proofs::default()));
+        let collected = proofs.clone();
+        let to = sink.clone();
+        let emit = move |s| match s {
+            Signal::Proof(proof) => collected.lock().unwrap().push(proof),
+            other => to.send(Message::Signal(other)),
+        };
+        let storage = self.task.storage.as_deref().unwrap_or(&self.task.key);
+        let result = async {
+            #[cfg(test)]
+            if let Some(script) = &self.fixture {
+                let mut cmd = tokio::process::Command::new("python3");
+                cmd.current_dir(&turn.cwd).arg("-I").arg(script);
+                return harness::fixture(cmd, turn, emit, rx).await;
+            }
+            harness::run(turn, storage, self.analyze, emit, rx).await
+        }
+        .await;
+        if result.is_ok() {
+            sink.send(Message::ClientFinished);
+        }
+        // Capture the observed postimage even if the client stopped halfway.
+        // Missing or incomplete proof never authorizes checkout writes.
+        if let Some(checkpoint) = checkpoint {
+            let store = self.store.clone();
+            let ledger = std::mem::take(&mut *proofs.lock().unwrap());
+            if let Err(e) = blocking(move || checkout::seal(&store, &checkpoint, ledger)).await {
+                sink.send(Message::CheckpointWarning(limit(&format!("{e:#}"), 512)));
+            }
+        }
+        result
+    }
+
     async fn execute(
         self,
         job: Job,
@@ -1551,32 +1970,49 @@ impl Work {
         match job {
             Job::FromChat(..) | Job::Rebase(_) => bail!("Retired private draft operation"),
             Job::Prepare => blocking(move || Ok(Outcome::Prepared(store.capture()?))).await,
-            Job::Visual => tokio::select! {
-                result=async {
-                    let ids = self.task.latest_pair()?;
-                    let dir = self.dir.join("evidence").join(&ids[1]);
-                    state_dir(&dir)?;
-                    let pair=Pair{ store, ids, evidence: None };
-                    let profile=&self.profile;
-                    let mut preview=crate::preview::Preview::prepare(Some(profile),&self.item,"",Some(&pair),|s|sink.report(s.into())).await?;
-                    sink.report("Comparing desktop and mobile layouts".into());
-                    let config=serde_json::json!({
-                        "v":1, "urls":preview.urls, "ids": preview.ids,
-                        "controller":preview.controller.url,"title":profile.title(&self.item),
-                        "light":profile.light,"dark":profile.dark,"heading":profile.heading,
-                        "ready":profile.ready,"smoke":false,"demo":false
-                    });
-                    let report=crate::visual::inspect(&mut preview,&config,&dir).await?;
-                    report.verify(&pair.ids)?;
-                    Ok(Outcome::Visual(Box::new(report)))
-                }=>result,
-                _=rx.recv()=>bail!("Visual check stopped"),
-            },
+            Job::Visual => {
+                let ids = self.task.latest_pair()?;
+                let dir = self.dir.join("evidence").join(&ids[1]);
+                state_dir(&dir)?;
+                let pair = Pair {
+                    store,
+                    ids,
+                    evidence: None,
+                };
+                let verify = || {
+                    let store = pair.store.clone();
+                    let expected = pair.ids[1].clone();
+                    blocking(move || {
+                        ensure!(
+                            store.capture()?.id == expected,
+                            "Local files changed. Save a new revision before inspecting it."
+                        );
+                        Ok(())
+                    })
+                };
+                verify().await?;
+                let profile = &self.profile;
+                let mut preview = tokio::select! {
+                    prepared = crate::preview::Preview::prepare(Some(profile), &self.item, "", Some(&pair), |s| sink.report(s.into())) => prepared?,
+                    _ = rx.recv() => bail!("Visual check stopped"),
+                };
+                sink.report("Comparing desktop and mobile layouts".into());
+                let config = serde_json::json!({
+                    "v":1, "urls":preview.urls, "ids": preview.ids,
+                    "controller":preview.controller.url,"title":profile.title(&self.item),
+                    "light":profile.light,"dark":profile.dark,"heading":profile.heading,
+                    "ready":profile.ready,"target":profile.visual_target,"smoke":false,"demo":false
+                });
+                let report = crate::visual::inspect(&mut preview, &config, &dir, rx.recv()).await?;
+                report.verify(&pair.ids)?;
+                verify().await?;
+                Ok(Outcome::Visual(Box::new(report)))
+            }
             Job::Discover(p) => tokio::select! {
                 result=harness::discover(p,Some(&self.profile.agents))=>Ok(Outcome::Discovered(result?)),
                 _=rx.recv()=>bail!("Stopped discovery"),
             },
-            Job::Turn(..) | Job::Analyze(_) | Job::Freeze => {
+            Job::Turn(..) | Job::Native(_) | Job::Step(..) | Job::Analyze(_) | Job::Freeze => {
                 ensure!(
                     self.task.local
                         && source.canonicalize()? == source
@@ -1584,32 +2020,68 @@ impl Work {
                     "Missing or moved local checkout"
                 );
                 if !matches!(job, Job::Freeze) {
-                    let (follow_up, resume) = if let Job::Turn(s, r) = job {
-                        (s, r)
-                    } else {
-                        (String::new(), false)
+                    let checkpoint = job.editable_turn();
+                    let (follow_up, resume, operation) = match job {
+                        Job::Turn(s, r) => (s, r, NativeOperation::Message),
+                        Job::Step(_, s) => (s, true, NativeOperation::Message),
+                        Job::Native(op) => (String::new(), true, op),
+                        _ => (String::new(), false, NativeOperation::Message),
                     };
-                    let actual = if self.item.is_chat() {
+                    let native = !matches!(operation, NativeOperation::Message);
+                    let actual = if self.item.is_chat() || native {
                         String::new()
                     } else {
                         let reader = store.clone();
                         blocking(move || Ok(reader.capture()?.id)).await?
                     };
-                    let turn = self.turn(follow_up, resume, &actual)?;
-                    sink.send(Message::ClientStarted(resume));
-                    let to = sink.clone();
-                    let emit = move |s| to.send(Message::Signal(s));
-                    #[cfg(test)]
-                    if let Some(script) = self.fixture {
-                        let mut cmd = tokio::process::Command::new("python3");
-                        cmd.current_dir(&turn.cwd).arg("-I").arg(script);
-                        harness::fixture(cmd, turn, emit, rx).await?;
+                    let mut turn = if native {
+                        Turn {
+                            options: TurnOptions {
+                                account: self.task.account.clone(),
+                                operation,
+                                ..Default::default()
+                            },
+                            cwd: source,
+                            model: self.task.model.clone(),
+                            effort: self.task.effort.clone(),
+                            provider: self.task.provider.context("Missing agent")?,
+                            session: Some(
+                                self.task
+                                    .session
+                                    .clone()
+                                    .context("Start a conversation first")?,
+                            ),
+                            images: Vec::new(),
+                            prompt: String::new(),
+                        }
                     } else {
-                        harness::run(turn, &self.task.key, self.analyze, emit, rx).await?;
+                        self.turn(follow_up, resume, &actual)?
+                    };
+                    if let Some(selection) = self.task.extension.clone() {
+                        let config = self.profile.extensions.clone();
+                        turn = blocking(move || {
+                            crate::extensions::prepare(&mut turn, &selection, &config)?;
+                            Ok(turn)
+                        })
+                        .await?;
                     }
-                    #[cfg(not(test))]
-                    harness::run(turn, &self.task.key, self.analyze, emit, rx).await?;
-                    sink.send(Message::ClientFinished);
+                    turn.options.dispatch_id = Some(sink.epoch);
+                    turn.options.expected_goal = self
+                        .task
+                        .goal
+                        .as_ref()
+                        .filter(|g| g.native && g.session == turn.session)
+                        .and_then(|g| g.expected());
+                    turn.options.reconcile_goal =
+                        turn.provider == Provider::Codex
+                            && turn.session.is_some()
+                            && self.task.goal.as_ref().is_some_and(|g| {
+                                g.session == turn.session && g.native && g.reconcile
+                            });
+                    self.invoke(turn, checkpoint, rx, &sink).await?;
+                    if native && (!checkpoint || self.item.is_chat()) {
+                        return Ok(Outcome::NativeComplete);
+                    }
                     if self.analyze {
                         return Ok(Outcome::Analyzed);
                     }

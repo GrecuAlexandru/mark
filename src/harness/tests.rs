@@ -56,6 +56,7 @@ async fn play(provider: Provider, script: &str, stop: bool) -> (Result<String>, 
     let path = cwd.path().join("test.png");
     fs::write(&path, b"\x89PNG\r\n\x1a\n").unwrap();
     let turn = Turn {
+        options: Default::default(),
         provider,
         cwd: cwd.path().canonicalize().unwrap(),
         prompt: "Review".into(),
@@ -298,6 +299,7 @@ async fn closed_control_channel_stops_before_discovery() {
         "import sys\nif sys.stdin.readline():open('unexpected','w').close()",
     ]);
     let turn = Turn {
+        options: Default::default(),
         provider: Provider::Codex,
         cwd: dir.path().to_owned(),
         prompt: "screen".into(),

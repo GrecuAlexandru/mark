@@ -2,6 +2,7 @@
 //! filters titles already in memory. It never starts an inactive project's
 //! worker or opens its checkout.
 use super::*;
+use crate::project::source;
 
 const SHOWN: usize = 60;
 
@@ -9,6 +10,38 @@ pub(super) struct Palette {
     input: Entity<InputState>,
     selected: usize,
     scroll: ScrollHandle,
+    source: Option<SourceView>,
+}
+
+struct SourceView {
+    root: PathBuf,
+    chat: usize,
+    query: String,
+    provider: Provider,
+    reply: bool,
+    cancelled: Arc<AtomicBool>,
+    results: source::Results,
+    pending: bool,
+    message: Option<String>,
+}
+
+impl SourceView {
+    fn current(&self, desk: &Desk) -> bool {
+        desk.index == self.chat
+            && desk
+                .project
+                .profile
+                .as_ref()
+                .is_some_and(|p| p.root == self.root)
+            && desk.agents.provider(desk.index) == self.provider
+            && (desk.has_task() && !desk.agents.edit_brief) == self.reply
+    }
+}
+
+impl Drop for SourceView {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
 }
 
 #[derive(Clone)]
@@ -16,6 +49,7 @@ enum Target {
     Chat(Entry, String),
     Project(Entry),
     Command(Command),
+    Source(usize),
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Command {
@@ -27,6 +61,11 @@ enum Command {
     Rail,
     Folder,
     Profile,
+    File,
+    Symbol,
+    Git,
+    Goal,
+    Extensions,
 }
 struct Hit {
     target: Target,
@@ -45,6 +84,191 @@ fn matches(query: &str, title: &str, project: &str) -> bool {
 }
 
 impl Workspace {
+    fn search_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(palette) = self.palette.as_mut() else {
+            return;
+        };
+        let query = palette.input.read(cx).value().trim().to_owned();
+        let desk = self.current.read(cx);
+        let Some(profile) = desk
+            .project
+            .profile
+            .as_ref()
+            .filter(|_| query.starts_with(['@', '#']))
+        else {
+            palette.source = None;
+            return;
+        };
+        let root = profile.root.clone();
+        let provider = desk.agents.provider(desk.index);
+        let fresh = palette
+            .source
+            .as_ref()
+            .is_none_or(|v| v.pending || !v.current(desk));
+        let token = Arc::new(AtomicBool::new(false));
+        palette.selected = 0;
+        reset_scroll(&palette.scroll);
+        palette.source = Some(SourceView {
+            root: root.clone(),
+            chat: desk.index,
+            provider,
+            query: query.clone(),
+            reply: desk.has_task() && !desk.agents.edit_brief,
+            cancelled: token.clone(),
+            results: Default::default(),
+            pending: true,
+            message: None,
+        });
+        let cache = self.sources.clone();
+        let cancelled = token.clone();
+        let pause = cx.background_executor().timer(Duration::from_millis(90));
+        let task = cx.background_executor().spawn(async move {
+            pause.await;
+            if cancelled.load(Ordering::Acquire) {
+                return None;
+            }
+            Some(
+                cache
+                    .query(&root, &query, provider, fresh, &cancelled)
+                    .map_err(|error| error.to_string()),
+            )
+        });
+        cx.spawn_in(window, async move |host, cx| {
+            let Some(result) = task.await else { return };
+            let _ = host.update(cx, |host, cx| {
+                let Some(palette) = &mut host.palette else {
+                    return;
+                };
+                let Some(view) = &mut palette.source else {
+                    return;
+                };
+                if !Arc::ptr_eq(&view.cancelled, &token)
+                    || palette.input.read(cx).value().trim() != view.query
+                {
+                    return;
+                }
+                view.pending = false;
+                if !view.current(host.current.read(cx)) {
+                    view.message = Some("The conversation changed. Search again.".into());
+                    cx.notify();
+                    return;
+                }
+                match result {
+                    Ok(results) => view.results = results,
+                    Err(error) => view.message = Some(format!("Search unavailable · {error}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn insert_source(
+        &mut self,
+        index: usize,
+        excerpt: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(view) = self.palette.as_mut().and_then(|p| p.source.as_mut()) else {
+            return;
+        };
+        let Some(hit) = view.results.rows.get(index).cloned() else {
+            return;
+        };
+        let desk = self.current.read(cx);
+        if view.pending || !view.current(desk) {
+            return;
+        }
+        if !desk.loaded || desk.view_only() || desk.agents.confirm.is_some() {
+            view.message = Some("The composer is unavailable. Try again when it is ready.".into());
+            view.results.rows.clear();
+            cx.notify();
+            return;
+        }
+        view.pending = true;
+        view.message = Some("Checking this file…".into());
+        let root = view.root.clone();
+        let token = view.cancelled.clone();
+        let cancelled = token.clone();
+        let task = cx.background_executor().spawn(async move {
+            hit.insert(&root, excerpt, &cancelled)
+                .map_err(|error| error.to_string())
+        });
+        cx.spawn_in(window, async move |host, cx| {
+            let result = task.await;
+            let _ = host.update_in(cx, |host, window, cx| {
+                let Some(palette) = &mut host.palette else {
+                    return;
+                };
+                let Some(view) = &mut palette.source else {
+                    return;
+                };
+                if !Arc::ptr_eq(&view.cancelled, &token)
+                    || palette.input.read(cx).value().trim() != view.query
+                {
+                    return;
+                }
+                view.pending = false;
+                let desk = host.current.read(cx);
+                let result = if !view.current(desk)
+                    || !desk.loaded
+                    || desk.view_only()
+                    || desk.agents.confirm.is_some()
+                {
+                    Err("The conversation changed. Search again.".into())
+                } else {
+                    result
+                };
+                let value = match result {
+                    Ok(value) => value,
+                    Err(error) => {
+                        view.message = Some(error);
+                        view.results.rows.clear();
+                        cx.notify();
+                        return;
+                    }
+                };
+                let reply = view.reply;
+                host.close_palette(cx);
+                host.current.update(cx, |desk, cx| {
+                    desk.finder = None;
+                    desk.goal_editor = None;
+                    desk.git = None;
+                    desk.extensions = Default::default();
+                    let field = if reply {
+                        &desk.agents.reply
+                    } else {
+                        &desk.brief
+                    };
+                    field.update(cx, |field, cx| {
+                        // Insert without replacing a selection or clearing undo.
+                        // GPUI emits Change so normal draft persistence applies.
+                        let before = field.value();
+                        let cursor = field.cursor().min(before.len());
+                        let prefix =
+                            if cursor > 0 && !before[..cursor].ends_with(char::is_whitespace) {
+                                " "
+                            } else {
+                                ""
+                            };
+                        let suffix = if excerpt || before[cursor..].starts_with(char::is_whitespace)
+                        {
+                            ""
+                        } else {
+                            " "
+                        };
+                        field.insert(format!("{prefix}{value}{suffix}"), window, cx);
+                        field.focus(window, cx);
+                    });
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     /// The active Desk may be rendering itself, so it is passed in.
     pub(super) fn chats(&self, slot: &Slot, current: &Desk, cx: &App) -> Vec<ThreadLink> {
         match &slot.desk {
@@ -121,7 +345,7 @@ impl Workspace {
             return;
         }
         let input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Search chats, projects and commands")
+            InputState::new(window, cx).placeholder("Search chats and commands, @ files, # symbols")
         });
         cx.subscribe_in(
             &input,
@@ -132,9 +356,10 @@ impl Workspace {
                         palette.selected = 0;
                         reset_scroll(&palette.scroll);
                     }
+                    host.search_source(window, cx);
                     cx.notify();
                 }
-                InputEvent::PressEnter { .. } => host.pick_hit(None, window, cx),
+                InputEvent::PressEnter { shift, .. } => host.pick_hit(None, *shift, window, cx),
                 _ => {}
             },
         )
@@ -144,6 +369,7 @@ impl Workspace {
             input,
             selected: 0,
             scroll: ScrollHandle::new(),
+            source: None,
         });
         let roots = self
             .slots
@@ -174,6 +400,32 @@ impl Workspace {
         let query = palette.input.read(cx).value().trim().to_lowercase();
         let current = self.current.read(cx);
         let mut hits = Vec::new();
+        if let Some(view) = &palette.source {
+            if view.pending || !view.current(current) {
+                return hits;
+            }
+            return view
+                .results
+                .rows
+                .iter()
+                .enumerate()
+                .map(|(i, hit)| Hit {
+                    target: Target::Source(i),
+                    label: hit.symbol.clone().unwrap_or_else(|| hit.path.clone()),
+                    note: if hit.symbol.is_some() {
+                        hit.location()
+                    } else {
+                        String::new()
+                    },
+                    glyph: if hit.symbol.is_some() {
+                        IconName::Component
+                    } else {
+                        IconName::FileCode
+                    },
+                    status: None,
+                })
+                .collect();
+        }
         for slot in &self.slots {
             for chat in self.chats(slot, current, cx) {
                 if matches(&query, &chat.title, &slot.entry.name) {
@@ -240,6 +492,41 @@ impl Workspace {
             ),
             (Command::Usage, "Usage", "Ctrl U", IconName::Gauge, agents),
             (
+                Command::File,
+                "Find a file",
+                "@",
+                IconName::FileCode,
+                agents,
+            ),
+            (
+                Command::Symbol,
+                "Find a symbol",
+                "#",
+                IconName::Component,
+                agents,
+            ),
+            (
+                Command::Git,
+                "Local changes",
+                "Ctrl Shift G",
+                IconName::GitBranch,
+                agents,
+            ),
+            (
+                Command::Goal,
+                "Goal",
+                "Ctrl G",
+                IconName::ListChecks,
+                agents,
+            ),
+            (
+                Command::Extensions,
+                "Extensions",
+                "",
+                IconName::Wrench,
+                agents,
+            ),
+            (
                 Command::Rail,
                 "Toggle sidebar",
                 "Ctrl B",
@@ -274,7 +561,13 @@ impl Workspace {
         hits
     }
 
-    fn pick_hit(&mut self, at: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+    fn pick_hit(
+        &mut self,
+        at: Option<usize>,
+        excerpt: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(palette) = &self.palette else {
             return;
         };
@@ -282,6 +575,20 @@ impl Workspace {
         let Some(hit) = self.hits(cx).into_iter().nth(at) else {
             return;
         };
+        match hit.target {
+            Target::Source(i) => return self.insert_source(i, excerpt, window, cx),
+            Target::Command(command @ (Command::File | Command::Symbol)) => {
+                let scope = if command == Command::File { "@" } else { "#" };
+                palette.input.update(cx, |field, cx| {
+                    field.set_value(scope, window, cx);
+                    field.focus(window, cx);
+                });
+                self.search_source(window, cx);
+                cx.notify();
+                return;
+            }
+            _ => {}
+        }
         self.dismiss_palette(window, cx);
         let command = match hit.target {
             Target::Chat(entry, slug) => {
@@ -289,6 +596,7 @@ impl Workspace {
             }
             Target::Project(entry) => return self.open(Source::Known(entry), None, window, cx),
             Target::Command(command) => command,
+            Target::Source(_) => return,
         };
         match command {
             Command::Folder => return self.pick(false, window, cx),
@@ -302,7 +610,10 @@ impl Workspace {
             Command::Model => desk.toggle_models(window, cx),
             Command::Usage => desk.toggle_usage(window, cx),
             Command::Rail => desk.rail(window, cx),
-            Command::Folder | Command::Profile => {}
+            Command::Git => desk.open_git(window, cx),
+            Command::Goal => desk.open_goal(window, cx),
+            Command::Extensions => desk.open_extensions(window, cx),
+            Command::Folder | Command::Profile | Command::File | Command::Symbol => {}
         });
     }
 
@@ -316,10 +627,12 @@ impl Workspace {
         let selected = palette.selected.min(hits.len().saturating_sub(1));
         let count = hits.len();
         let reading = !self.loading.is_empty();
+        let size = chrome::content_size(window);
+        let top = (f32::from(size.height) * 0.15).min(88.);
         let mut list = column()
             .id("palette-results")
             .track_scroll(&palette.scroll)
-            .max_h(px(380.))
+            .max_h(px((f32::from(size.height) - top - 138.).clamp(72., 380.)))
             .overflow_y_scroll()
             .p_1();
         for (ix, hit) in hits.into_iter().enumerate() {
@@ -340,24 +653,32 @@ impl Workspace {
                             .truncate()
                             .when(!command, |t| t.pl_2()),
                     )
-                    .on_click(
-                        cx.listener(move |host, _, window, cx| host.pick_hit(Some(ix), window, cx)),
-                    ),
+                    .on_click(cx.listener(move |host, _, window, cx| {
+                        host.pick_hit(Some(ix), false, window, cx)
+                    })),
             );
         }
         if count == 0 {
             list = list.child(
-                caption(if reading {
-                    "Reading saved chats"
+                caption(if let Some(search) = &palette.source {
+                    search.message.clone().unwrap_or_else(|| {
+                        if search.pending {
+                            "Searching this project…".into()
+                        } else {
+                            "No matching source".into()
+                        }
+                    })
+                } else if reading {
+                    "Reading saved chats".into()
                 } else {
-                    "No results"
+                    "No results".into()
                 })
                 .px_2()
                 .h(px(32.))
                 .line_height(px(32.)),
             );
         }
-        let width = (f32::from(chrome::content_size(window).width) - 64.).min(560.);
+        let width = (f32::from(size.width) - 64.).min(560.);
         Some(
             div()
                 .id("palette-backdrop")
@@ -366,7 +687,7 @@ impl Workspace {
                 .flex()
                 .flex_col()
                 .items_center()
-                .pt(px(88.))
+                .pt(px(top))
                 .occlude()
                 .font_family(SANS)
                 .on_mouse_down(
@@ -417,11 +738,23 @@ impl Workspace {
                                             .text_size(px(READ))
                                             .px_0()
                                             .id("project-filter")
-                                            .aria_label("Search chats, projects and commands"),
+                                            .aria_label("Search chats, projects, commands, files and symbols"),
                                     ),
                                 ),
                         )
-                        .child(list),
+                        .child(list)
+                        .when_some(palette.source.as_ref(), |panel, view| {
+                            let selected = view.results.rows.get(selected);
+                            let guides = selected.map(|hit| hit.guides.join(" · ")).unwrap_or_default();
+                            panel.child(column().border_t_1().border_color(rgb(LINE)).gap_1().px_3().py_2()
+                                .when(!guides.is_empty(), |row| row.child(
+                                    caption(format!("Guidance · {guides}")).truncate()
+                                ))
+                                .child(row().gap_3()
+                                    .child(caption(if view.results.limited {"Partial results"} else {"This project"}).flex_1())
+                                    .child(caption("Enter adds path"))
+                                    .child(caption("Shift Enter adds excerpt"))))
+                        }),
                 )
                 .into_any_element(),
         )
@@ -439,6 +772,7 @@ impl Desk {
         if key.key != "p" || !key.modifiers.control || key.modifiers.shift || self.space.is_none() {
             return false;
         }
+        self.extensions = Default::default();
         self.with_space(window, cx, |host, window, cx| host.open_palette(window, cx));
         true
     }
@@ -469,6 +803,19 @@ fn words_can_match_both_the_project_and_conversation() {
 #[::core::prelude::v1::test]
 fn filter_opens_another_projects_thread_and_new_chat_stays_local() {
     use gpui::test::TestWindowExt;
+    let temp = tempfile::tempdir().unwrap();
+    for (name, function) in [("Studio", "OpenStudio"), ("Atlas", "OpenAtlas")] {
+        let root = temp.path().join(name);
+        std::fs::create_dir(&root).unwrap();
+        crate::tests::init(&root).unwrap();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/commands.ts"),
+            format!("// Actions\nexport function {function}() {{}}\n"),
+        )
+        .unwrap();
+        std::fs::write(root.join("AGENTS.md"), "Local development guidelines").unwrap();
+    }
     let mut cx = HeadlessAppContext::with_platform(
         gpui::platform::current_platform(true).text_system(),
         Arc::new(crate::icons::MarkAssets),
@@ -486,7 +833,7 @@ fn filter_opens_another_projects_thread_and_new_chat_stays_local() {
             let slots = ["Studio", "Atlas"].map(|name| {
                 let mut project = Project::demo();
                 project.items.clear();
-                let root = PathBuf::from("/example").join(name);
+                let root = temp.path().join(name);
                 project.profile = Some(crate::project::Profile {
                     name: name.into(),
                     root: root.clone(),
@@ -545,6 +892,36 @@ fn filter_opens_another_projects_thread_and_new_chat_stays_local() {
             .unwrap();
     };
     frame(&mut cx);
+    // Both projects have src/commands.ts. Only the active one contributes
+    // declarations and guidance. Insertion must not submit or clear a draft.
+    cx.update_window(handle.into(), |_, w, cx| w.click("find-project", cx))
+        .unwrap();
+    frame(&mut cx);
+    cx.update_window(handle.into(), |_, w, cx| w.input("#open", cx))
+        .unwrap();
+    frame(&mut cx);
+    cx.advance_clock(Duration::from_millis(150));
+    frame(&mut cx);
+    cx.update_window(handle.into(), |_, w, _| {
+        assert_eq!(w.find("palette-0").label(), Some("OpenStudio"));
+        assert_eq!(w.find("palette-0").description(), Some("src/commands.ts:2"));
+        assert!(w.try_find("palette-1").is_none());
+    })
+    .unwrap();
+    cx.capture_screenshot(handle.into())
+        .unwrap()
+        .save("target/project-source.png")
+        .unwrap();
+    cx.update_window(handle.into(), |_, w, cx| w.press("enter", cx))
+        .unwrap();
+    frame(&mut cx);
+    cx.update(|cx| {
+        let current = host.read(cx).current.read(cx);
+        let text = current.brief.read(cx).value();
+        assert!(text.contains("Check keyboard navigation") && text.contains("src/commands.ts:2"));
+        assert!(!text.contains("Local development guidelines"));
+        assert_eq!(current.briefs[&current.index], text.to_string());
+    });
     cx.update_window(handle.into(), |_, w, cx| w.click("find-project", cx))
         .unwrap();
     frame(&mut cx);

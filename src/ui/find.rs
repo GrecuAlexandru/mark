@@ -31,6 +31,9 @@ impl Desk {
         })
         .detach();
         input.update(cx, |field, cx| field.focus(window, cx));
+        self.git = None;
+        self.goal_editor = None;
+        self.extensions = Default::default();
         self.finder = Some(Finder {
             input,
             query: String::new(),
@@ -158,6 +161,7 @@ impl Desk {
             } else {
                 self.tool_line(&line, cx)
             };
+            let quoted = line.clone();
             results = results.child(
                 column()
                     .w_full()
@@ -170,7 +174,24 @@ impl Desk {
                                 .child(caption(from)),
                         )
                     })
-                    .child(row_),
+                    .child(row_)
+                    .when(!line.text.is_empty() && !self.view_only(), |r| {
+                        r.child(
+                            row().justify_end().child(
+                                action(format!("quote-{}", line.key), "Quote in reply")
+                                    .ghost()
+                                    .tooltip("Insert an editable excerpt of up to 2,000 characters")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if this.finder.as_ref().is_none_or(|f| f.token != token) {
+                                            return;
+                                        }
+                                        let quote = excerpt(&quoted);
+                                        this.close_search(window, cx);
+                                        this.reuse(&quote, window, cx);
+                                    })),
+                            ),
+                        )
+                    }),
             );
         }
         column()
@@ -186,4 +207,30 @@ impl Desk {
                     .child(results),
             )
     }
+}
+
+/// Only quote the selected line, and keep every line inside the quotation.
+/// This remains editable user input, never a project or system instruction.
+fn excerpt(line: &crate::flow::Line) -> String {
+    let count = line.text.chars().take(2001).count();
+    let body = line.text.chars().take(2000).collect::<String>();
+    let quote = body
+        .lines()
+        .map(|s| format!("> {s}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let end = if count > 2000 { "\n> …" } else { "" };
+    format!("Earlier conversation excerpt\n{quote}{end}\n")
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn older_text_is_bounded_and_remains_quoted() {
+    let quote = excerpt(&crate::flow::Line {
+        text: format!("hello\n\n{}", "✓".repeat(2200)),
+        ..Default::default()
+    });
+    assert!(quote.ends_with("> …\n"));
+    assert!(quote.lines().skip(1).all(|s| s.starts_with("> ")));
+    assert_eq!(quote.matches('✓').count(), 1993);
 }

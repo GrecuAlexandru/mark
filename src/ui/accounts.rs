@@ -5,6 +5,7 @@ use crate::harness::{
     installed,
     login::{Reply, Step, opens_browser},
 };
+use uuid::Uuid;
 
 /// Whether an account can be used, as far as its client has said.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,11 +69,21 @@ enum Stage {
 
 /// One sign-in per account, whichever project it was started from.
 #[derive(Default)]
-pub(super) struct Logins([Option<(Stage, Handle)>; Provider::ALL.len()]);
+pub(super) struct Logins([Option<Login>; Provider::ALL.len()]);
+struct Login {
+    id: Uuid,
+    stage: Stage,
+    owner: Handle,
+}
 impl Global for Logins {}
 impl Logins {
     fn stage(&self, p: Provider) -> Option<&Stage> {
-        self.0[p.slot()].as_ref().map(|(stage, _)| stage)
+        self.0[p.slot()].as_ref().map(|l| &l.stage)
+    }
+
+    #[cfg(all(test, feature = "ui-tests"))]
+    pub(super) fn fixture_id(&self, p: Provider) -> Uuid {
+        self.0[p.slot()].as_ref().unwrap().id
     }
 }
 
@@ -87,14 +98,27 @@ pub(super) fn signing_in(p: Provider, cx: &App) -> bool {
 impl Desk {
     /// Start the sign-in, and keep its progress in view.
     pub(super) fn connect(&mut self, p: Provider, window: &mut Window, cx: &mut Context<Self>) {
+        if signing_in(p, cx) {
+            return;
+        }
+        let id = Uuid::new_v4();
+        if p == Provider::Claude {
+            self.login_code
+                .update(cx, |field, cx| field.set_value("", window, cx));
+        }
         let stage = if models::access(p, cx) == Access::Missing && !installed(p) {
             Stage::Install
-        } else if self.tx.send(Request::Connect(p)).is_ok() {
+        } else if self.tx.send(Request::Connect(p, id)).is_ok() {
+            models::starting_login(p, cx);
             Stage::Starting
         } else {
             Stage::Failed("The workspace has stopped. Restart Mark.".into())
         };
-        cx.default_global::<Logins>().0[p.slot()] = Some((stage, self.tx.clone()));
+        cx.default_global::<Logins>().0[p.slot()] = Some(Login {
+            id,
+            stage,
+            owner: self.tx.clone(),
+        });
         if !self.connecting_here(cx) {
             self.dismiss(window, cx);
             self.usage_open = true;
@@ -103,21 +127,34 @@ impl Desk {
     }
 
     fn cancel_connect(&mut self, p: Provider, cx: &mut Context<Self>) {
-        if let Some((_, owner)) = cx.default_global::<Logins>().0[p.slot()].take() {
-            let _ = owner.send(Request::ConnectReply(p, Reply::Cancel));
+        if let Some(login) = cx.default_global::<Logins>().0[p.slot()].take() {
+            let _ = login
+                .owner
+                .send(Request::ConnectReply(p, login.id, Reply::Cancel));
+            self.copied_code = None;
+            if !matches!(login.stage, Stage::Install) {
+                self.fetch_model_list(p, cx);
+            }
         }
         cx.notify();
     }
 
-    pub(super) fn connect_step(&mut self, p: Provider, step: Step, cx: &mut Context<Self>) {
+    pub(super) fn connect_step(
+        &mut self,
+        p: Provider,
+        id: Uuid,
+        step: Step,
+        cx: &mut Context<Self>,
+    ) {
         let login = &mut cx.default_global::<Logins>().0[p.slot()];
-        // A step that arrives after cancelling describes nothing.
-        let Some((stage, _)) = login else {
+        // A late step from a previous login must never open its page or
+        // consume the code intended for the replacement.
+        let Some(current) = login.as_mut().filter(|l| l.id == id) else {
             return;
         };
         match step {
             Step::Page { url, code } => {
-                *stage = Stage::Waiting {
+                current.stage = Stage::Waiting {
                     url: url.clone(),
                     code,
                 };
@@ -125,9 +162,10 @@ impl Desk {
                     cx.open_url(&url);
                 }
             }
-            Step::Failed(error) => *stage = Stage::Failed(error),
+            Step::Failed(error) => current.stage = Stage::Failed(error),
             Step::Done => {
                 *login = None;
+                self.copied_code = None;
                 self.fetch_model_list(p, cx);
             }
         }
@@ -152,8 +190,14 @@ impl Desk {
         if code.is_empty() {
             return;
         }
-        if let Some((_, owner)) = &cx.default_global::<Logins>().0[Provider::Claude.slot()] {
-            let _ = owner.send(Request::ConnectReply(Provider::Claude, Reply::Code(code)));
+        if let Some(login) = &cx.default_global::<Logins>().0[Provider::Claude.slot()]
+            && matches!(login.stage, Stage::Waiting { .. })
+        {
+            let _ = login.owner.send(Request::ConnectReply(
+                Provider::Claude,
+                login.id,
+                Reply::Code(code),
+            ));
         }
         self.login_code
             .update(cx, |field, cx| field.set_value("", window, cx));
@@ -323,9 +367,9 @@ impl Desk {
                     )
                 })
                 .child(row().child(link("page", "Open the page again", url.clone()))),
-            Some(Stage::Failed(error)) => {
-                head(connect("Try again")).child(words(error.clone(), WARN))
-            }
+            Some(Stage::Failed(error)) => head(cancel())
+                .child(words(error.clone(), WARN))
+                .child(row().child(connect("Try again"))),
             None => {
                 let reason = match &access {
                     Access::SignedOut(reason) => reason.clone(),

@@ -78,6 +78,7 @@ impl From<anyhow::Error> for Problem {
 }
 
 pub struct Turn {
+    pub options: TurnOptions,
     pub provider: Provider,
     pub cwd: PathBuf,
     pub prompt: String,
@@ -87,8 +88,57 @@ pub struct Turn {
     pub images: Vec<PathBuf>,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub enum NativeOperation {
+    #[default]
+    Message,
+    Compact,
+    Goal {
+        objective: String,
+        token_budget: u64,
+        max_turns: u32,
+    },
+    ClearGoal,
+    CompleteGoal,
+}
+
+/// Authorization is scoped to one dispatch. Never serialize this struct.
+#[derive(Default)]
+pub struct TurnOptions {
+    pub extension: Option<crate::extensions::Selection>,
+    pub operation: NativeOperation,
+    pub dispatch_id: Option<Uuid>,
+    pub reconcile_dispatch: Option<Uuid>,
+    pub reconcile_goal: bool,
+    pub expected_goal: Option<(String, u64)>,
+    pub account: Option<String>,
+    pub skill: Option<(String, PathBuf)>,
+    pub mcp: Option<(String, String)>,
+}
+
+// Only the public identity fields returned by the authenticated client are
+// used here. No reading, copying or hashing credential files.
+fn account_id(provider: Provider, fields: &[&str]) -> Option<String> {
+    if fields.iter().all(|v| v.trim().is_empty()) {
+        return None;
+    }
+    let mut hash = blake3::Hasher::new();
+    hash.update(provider.program().as_bytes());
+    for field in fields {
+        let value = field.trim().to_ascii_lowercase();
+        hash.update(&(value.len() as u64).to_le_bytes());
+        hash.update(value.as_bytes());
+    }
+    Some(hash.finalize().to_string())
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Activity {
+    /// Provider identities, independent of display names and aliases.
+    pub actor: String,
+    pub parent: String,
+    pub live_turn: String,
+    pub direct_input: bool,
     pub key: String,
     pub kind: String,
     pub title: String,
@@ -101,18 +151,35 @@ pub struct Activity {
 
 #[derive(Debug)]
 pub enum Signal {
+    BeforeSend(tokio::sync::oneshot::Sender<()>),
+    Account(String),
+    Tickets(Vec<(String, String)>),
+    Proof(crate::checkout::Proof),
+    Goal {
+        status: String,
+        tokens: u64,
+        seconds: u64,
+    },
+    GoalTurn,
     Activity(Activity),
     Usage(Box<Usage>),
     Limits(Vec<Limit>),
     Session(String),
     Steerable,
     Text(String),
+    /// A completed root assistant answer. Never infer it from deltas.
+    Answer(String),
     Status(String),
     Approval(String, String),
     Withdrawn,
 }
 
 pub enum Control {
+    Child {
+        thread: String,
+        turn: String,
+        text: Option<String>,
+    },
     Stop,
     Steer(String),
     Decide(String, bool),
@@ -121,10 +188,24 @@ pub enum Control {
 type Sink<'a> = &'a (dyn Fn(Signal) + Send + Sync);
 type Controls = UnboundedReceiver<Control>;
 
+/// The engine must durably disarm replay *before* a potentially billable
+/// write. A dropped or delayed receipt means the adapter may not send it.
+async fn before_send(turn: &Turn, emit: Sink<'_>) -> Result<()> {
+    if turn.options.dispatch_id.is_some() {
+        let (receipt, wait) = tokio::sync::oneshot::channel();
+        emit(Signal::BeforeSend(receipt));
+        timeout(Duration::from_secs(12), wait)
+            .await
+            .context("Checkpoint timed out before sending")?
+            .context("Stopped before sending")?;
+    }
+    Ok(())
+}
+
 // Multiple native tools can ask at once. The desktop presents one actionable request
 // per attempt, so retain FIFO order, keep draining the pipes and reject stale keys.
 struct Approvals<T> {
-    pending: VecDeque<(String, String, T)>,
+    pending: VecDeque<(String, String, T, String)>,
     seen: HashSet<String>,
 }
 impl<T> Approvals<T> {
@@ -136,18 +217,42 @@ impl<T> Approvals<T> {
     }
 
     fn show(&self, emit: Sink<'_>) {
-        if let Some((key, question, _)) = self.pending.front() {
+        self.tickets(emit);
+        if let Some((key, question, _, _)) = self.pending.front() {
             emit(Signal::Approval(key.clone(), question.clone()));
         }
     }
 
+    fn tickets(&self, emit: Sink<'_>) {
+        emit(Signal::Tickets(
+            self.pending
+                .iter()
+                .map(|(_, question, _, actor)| (actor.clone(), question.clone()))
+                .collect(),
+        ));
+    }
+
+    #[cfg(test)]
     fn ask(&mut self, id: String, question: String, request: T, emit: Sink<'_>) -> Result<()> {
+        self.ask_for(String::new(), id, question, request, emit)
+    }
+
+    fn ask_for(
+        &mut self,
+        actor: String,
+        id: String,
+        question: String,
+        request: T,
+        emit: Sink<'_>,
+    ) -> Result<()> {
         ensure!(self.pending.len() < 32, "Too many pending permissions");
         ensure!(self.seen.insert(id), "Repeated provider approval ID");
         self.pending
-            .push_back((Uuid::new_v4().to_string(), question, request));
+            .push_back((Uuid::new_v4().to_string(), question, request, actor));
         if self.pending.len() == 1 {
             self.show(emit)
+        } else {
+            self.tickets(emit);
         }
         Ok(())
     }
@@ -156,13 +261,14 @@ impl<T> Approvals<T> {
         if self.pending.front()?.0 != key {
             return None;
         }
-        let (_, _, request) = self.pending.pop_front()?;
+        let (_, _, request, _) = self.pending.pop_front()?;
         self.show(emit);
         Some(request)
     }
 
     fn cancel(&mut self, matches: impl Fn(&T) -> bool, emit: Sink<'_>) {
         let first = self.pending.front().is_some_and(|entry| matches(&entry.2));
+        let prior = self.pending.len();
         self.pending.retain(|entry| !matches(&entry.2));
         if first {
             emit(Signal::Withdrawn);
@@ -170,6 +276,8 @@ impl<T> Approvals<T> {
                 "Provider withdrew a permission request".into(),
             ));
             self.show(emit);
+        } else if prior != self.pending.len() {
+            self.tickets(emit);
         }
     }
 }
@@ -187,6 +295,7 @@ pub struct Model {
 
 #[derive(Clone, Debug)]
 pub struct Catalog {
+    pub account: Option<String>,
     pub source: String,
     pub models: Vec<Model>,
 }
@@ -410,12 +519,63 @@ fn isolated(cwd: &Path, state: &Path, root: &Path, read_only: bool) -> Result<(C
     cmd.arg("--chdir").arg(cwd);
     Ok((cmd, home))
 }
+pub(crate) fn codex_arguments(cmd: &mut Command) {
+    cmd.args([
+        "--",
+        "codex",
+        "app-server",
+        "--listen",
+        "stdio://",
+        "-c",
+        "forced_login_method=\"chatgpt\"",
+        "-c",
+        "model_provider=\"openai\"",
+        "-c",
+        "mcp_servers={}",
+        "-c",
+        "features.apps=false",
+        "-c",
+        "features.multi_agent=true",
+        "-c",
+        "features.skill_mcp_dependency_install=false",
+        "-c",
+        "skills.include_instructions=false",
+        "-c",
+        "skills.bundled.enabled=false",
+        "-c",
+        "cloud.skills.enabled=false",
+        "-c",
+        "features.plugins=false",
+        "-c",
+        "features.goals=false",
+        "-c",
+        "features.hooks=false",
+        "-c",
+        "sandbox_workspace_write.writable_roots=[]",
+        "-c",
+        "sandbox_workspace_write.exclude_slash_tmp=true",
+        "-c",
+        "sandbox_workspace_write.exclude_tmpdir_env_var=true",
+    ]);
+}
+
 fn sandbox(
     provider: Provider,
     cwd: &Path,
     state: &Path,
     root: &Path,
     read_only: bool,
+) -> Result<Command> {
+    sandbox_with_extension(provider, cwd, state, root, read_only, None)
+}
+
+fn sandbox_with_extension(
+    provider: Provider,
+    cwd: &Path,
+    state: &Path,
+    root: &Path,
+    read_only: bool,
+    extension: Option<&crate::extensions::Selection>,
 ) -> Result<Command> {
     let (mut cmd, home) = isolated(cwd, state, root, read_only)?;
     find(provider)?;
@@ -441,32 +601,9 @@ fn sandbox(
                 .arg("--ro-bind")
                 .arg(login)
                 .arg(target)
-                .env("CODEX_HOME", state)
-                .args([
-                    "--",
-                    "codex",
-                    "app-server",
-                    "--listen",
-                    "stdio://",
-                    "-c",
-                    "forced_login_method=\"chatgpt\"",
-                    "-c",
-                    "model_provider=\"openai\"",
-                    "-c",
-                    "mcp_servers={}",
-                    "-c",
-                    "features.apps=false",
-                    "-c",
-                    "features.multi_agent=true",
-                    "-c",
-                    "features.hooks=false",
-                    "-c",
-                    "sandbox_workspace_write.writable_roots=[]",
-                    "-c",
-                    "sandbox_workspace_write.exclude_slash_tmp=true",
-                    "-c",
-                    "sandbox_workspace_write.exclude_tmpdir_env_var=true",
-                ]);
+                .env("CODEX_HOME", state);
+            crate::extensions::isolate(&mut cmd, cwd, &home, state, extension)?;
+            codex_arguments(&mut cmd);
         }
         Provider::Claude => {
             let projects = home.join(".claude/projects");
@@ -528,7 +665,11 @@ pub(crate) async fn subscription_limits(provider: Provider) -> Result<Vec<Limit>
     })
     .await;
     pipe.close().await;
-    result.context("Subscription status request timed out")?
+    let mut values = result.context("Subscription status request timed out")??;
+    for window in &mut values {
+        window.account.clone_from(&pipe.account);
+    }
+    Ok(values)
 }
 
 /// Read the installed account catalog without opening a thread or sending a prompt.
@@ -608,6 +749,7 @@ pub async fn discover(
         // Exercise the configured client startup in a throwaway empty directory.
         // Never call a turn method or send a user block on the discovery path.
         let settings = Turn {
+            options: Default::default(),
             provider,
             cwd: cwd.path().into(),
             prompt: String::new(),
@@ -668,7 +810,9 @@ pub async fn run(
         "Invalid model, effort or session identifier"
     );
     ensure!(
-        !turn.prompt.trim().is_empty() && turn.prompt.len() <= 1_000_000,
+        (!matches!(turn.options.operation, NativeOperation::Message)
+            || !turn.prompt.trim().is_empty())
+            && turn.prompt.len() <= 1_000_000,
         "Empty or oversized brief"
     );
     let root = storage_root()?;
@@ -704,7 +848,26 @@ pub async fn run(
             && meta.permissions().mode() & 0o077 == 0,
         "Expected a private provider directory"
     );
-    let cmd = sandbox(turn.provider, &turn.cwd, &state, &root, read_only)?;
+    let mut cmd = sandbox_with_extension(
+        turn.provider,
+        &turn.cwd,
+        &state,
+        &root,
+        read_only,
+        turn.options.extension.as_ref(),
+    )?;
+    crate::extensions::configure(&mut cmd, &turn)?;
+    if turn.provider == Provider::Codex
+        && (turn.options.reconcile_goal
+            || matches!(
+                turn.options.operation,
+                NativeOperation::Goal { .. }
+                    | NativeOperation::CompleteGoal
+                    | NativeOperation::ClearGoal
+            ))
+    {
+        cmd.args(["-c", "features.goals=true"]);
+    }
     let images = read_images(&turn)?;
     emit(Signal::Status(format!(
         "Checking {:?} sign-in and model",
@@ -761,6 +924,10 @@ async fn drive(
     emit: Sink<'_>,
     controls: &mut Controls,
 ) -> Result<String> {
+    ensure!(
+        !matches!(provider, Provider::OpenCode) || turn.is_none_or(|t| t.options.account.is_none()),
+        "OpenCode cannot verify this session owner. Start a new conversation."
+    );
     arguments(provider, &mut cmd, turn);
     let mut pipe = Pipe::spawn(&mut cmd)?;
     let outcome = async {
@@ -773,7 +940,7 @@ async fn drive(
                 // models are checked there instead of in an empty folder.
                 (Provider::OpenCode, Some(t)) => {
                     session = opencode::open(&mut pipe, t).await?;
-                    return Ok(Catalog { source: String::new(), models: Vec::new() });
+                    return Ok(Catalog { account: None, source: String::new(), models: Vec::new() });
                 }
                 (Provider::OpenCode, None) => bail!("Use the catalog to check OpenCode"),
             };
@@ -788,7 +955,14 @@ async fn drive(
             v = timeout(Duration::from_secs(30), init) => v.context("Provider discovery timed out")??,
         };
         if let Some(t) = turn {
-            emit(Signal::Status(format!("Requested {} · {} · {} PNGs", t.model, t.effort, images.len())));
+            ensure!(
+                t.options.account.is_none() || pipe.account == t.options.account,
+                "The signed-in account changed or cannot be verified. Switch back or start a new session."
+            );
+            if let Some(identity) = &pipe.account {
+                emit(Signal::Account(identity.clone()));
+            }
+            emit(Signal::Status(format!("Requested {} · {}", t.model, t.effort)));
             match provider {
                 Provider::Codex => codex::run(&mut pipe, t, images, emit, controls).await?,
                 Provider::Claude => claude::run(&mut pipe, t, images, emit, controls).await?,
@@ -802,6 +976,9 @@ async fn drive(
 }
 
 struct Pipe {
+    claude_compact: bool,
+    claude_literal: bool,
+    account: Option<String>,
     child: Child,
     input: Option<ChildStdin>,
     rx: mpsc::Receiver<Result<Value>>,
@@ -839,6 +1016,9 @@ impl Pipe {
             }
         });
         Ok(Self {
+            claude_compact: false,
+            claude_literal: false,
+            account: None,
             child,
             input,
             rx,
@@ -860,17 +1040,42 @@ impl Pipe {
         Ok(())
     }
     async fn next(&mut self) -> Result<Value> {
+        timeout(Duration::from_secs(600), self.waiting()).await
+            .context("Provider silent for 10 minutes. Check the checkout and connection before continuing")?
+    }
+    async fn read_event(&mut self, awaiting_decision: bool) -> Result<Value> {
+        if awaiting_decision {
+            self.waiting().await
+        } else {
+            self.next().await
+        }
+    }
+    async fn waiting(&mut self) -> Result<Value> {
         self.rx.recv().await.context("Provider reader stopped")?
     }
     async fn close(&mut self) {
         self.input.take();
-        if timeout(Duration::from_secs(2), self.child.wait())
-            .await
-            .is_err()
-        {
-            self.terminate();
-            let _ = self.child.wait().await;
+        // Observe exit without reaping the leader. Otherwise a well-behaved
+        // client can exit on EOF and leave its subprocesses holding pipes.
+        if let Some(id) = self.child.id() {
+            use std::os::fd::{FromRawFd, OwnedFd};
+            // SAFETY: this is our unreaped child. On success the new pidfd
+            // has a single owner and is closed by OwnedFd on every path.
+            let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, id, 0) };
+            if fd >= 0 {
+                // SAFETY: pidfd_open returned a valid newly owned descriptor.
+                let owned = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+                // SAFETY: AsyncFd takes sole ownership of the pidfd. The descriptor
+                // stays open and unchanged until the registration is dropped.
+                if let Ok(pid) = unsafe { tokio::io::unix::AsyncFd::register(owned) } {
+                    let _ = timeout(Duration::from_secs(2), pid.readable()).await;
+                }
+            } else {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
         }
+        self.terminate();
+        let _ = self.child.wait().await;
     }
     fn terminate(&mut self) {
         if let Some(id) = self.child.id() {

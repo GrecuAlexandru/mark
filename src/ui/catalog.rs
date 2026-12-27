@@ -164,7 +164,12 @@ impl Desk {
             .filter(|ix| {
                 let i = &self.project.items[*ix];
                 (!self.pinned_only || self.pinned.contains(ix))
-                    && (i.title.to_lowercase().contains(&q) || i.slug.to_lowercase().contains(&q))
+                    && (i.title.to_lowercase().contains(&q)
+                        || i.slug.to_lowercase().contains(&q)
+                        || i.reference.as_ref().is_some_and(|r| {
+                            r.title.to_lowercase().contains(&q)
+                                || r.provider.to_lowercase().contains(&q)
+                        }))
             })
             .collect();
     }

@@ -51,6 +51,13 @@ impl Profile {
                 item.slug
             );
         }
+        if let Some(references) = &self.references {
+            let source = read(&root, &references.path, &mut budget)
+                .with_context(|| format!("Read reference map {}", references.path.display()))?;
+            references
+                .attach(&source, &mut items)
+                .context("Invalid reference map")?;
+        }
         items.sort_by_cached_key(Item::order);
         Ok(items)
     }
@@ -94,7 +101,7 @@ fn read(root: &Dir, path: &Path, budget: &mut usize) -> Result<String> {
 
 // The TypeScript adapter recognizes static import declarations and literal
 // properties. It skips comments and quoted material, including example code.
-fn tokens(mut source: &str) -> Result<Vec<&str>> {
+pub(super) fn tokens(mut source: &str) -> Result<Vec<&str>> {
     let mut out = Vec::new();
     let mut delimiters = Vec::new();
     while !source.is_empty() {
@@ -151,7 +158,7 @@ fn tokens(mut source: &str) -> Result<Vec<&str>> {
     Ok(out)
 }
 
-fn literal(token: &str) -> Result<String> {
+pub(super) fn literal(token: &str) -> Result<String> {
     if let Some(single) = token.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
         let mut normalized = String::from("\"");
         let mut chars = single.chars();
@@ -243,5 +250,6 @@ fn declaration(source: &str) -> Result<Option<Item>> {
         title: required("title")?,
         group: group.into(),
         description: field("description")?.unwrap_or_default(),
+        reference: None,
     }))
 }

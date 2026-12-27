@@ -9,6 +9,122 @@ const MAX_BODY: usize = 96 * 1024;
 const MAX_VIEW: usize = 2 * 1024 * 1024;
 
 impl Task {
+    pub(super) fn actor_key(&self, actor: &str) -> String {
+        if actor.is_empty() {
+            return String::new();
+        }
+        Self::participant_key(
+            self.storage.as_deref().unwrap_or(&self.key),
+            self.provider,
+            actor,
+        )
+    }
+    pub(super) fn participant_key(
+        storage: &str,
+        provider: Option<Provider>,
+        actor: &str,
+    ) -> String {
+        let id = format!("{storage}/{provider:?}/{actor}");
+        blake3::hash(id.as_bytes()).to_string()
+    }
+    pub(super) fn disarm(&mut self) {
+        self.approval = None;
+        self.tickets.clear();
+        for child in &mut self.participants {
+            child.target = None;
+        }
+    }
+    pub(super) fn end_participants(&mut self, interrupted: bool) {
+        for child in &mut self.participants {
+            child.target = None;
+            if child.ended.is_none() {
+                child.status = if interrupted { "interrupted" } else { "ended" }.into();
+                child.ended = Some(crate::subscriptions::now());
+            }
+        }
+    }
+    pub(super) fn permission(&mut self, title: &str, body: &str, status: &str) {
+        let actor = self
+            .tickets
+            .first()
+            .map(|(actor, _)| actor.clone())
+            .unwrap_or_default();
+        let name = self
+            .participants
+            .iter()
+            .find(|c| c.id == actor)
+            .map(|c| c.name.clone())
+            .unwrap_or_default();
+        self.note("system", title, body, status);
+        if let Some(line) = self.timeline.last_mut() {
+            let line = Arc::make_mut(line);
+            line.agent = name;
+            line.actor = actor;
+        }
+    }
+    fn observe_participant(&mut self, epoch: Uuid, a: &Activity) -> (String, String) {
+        let id = self.actor_key(&a.actor);
+        if id.is_empty() {
+            return (id, String::new());
+        }
+        let parent = self.actor_key(&a.parent);
+        let now = crate::subscriptions::now();
+        let pos = self
+            .participants
+            .iter()
+            .position(|v| v.id == id)
+            .unwrap_or_else(|| {
+                if self.participants.len() >= 256
+                    && let Some(i) = self.participants.iter().position(|c| c.ended.is_some())
+                {
+                    self.participants.remove(i);
+                }
+                self.participants.push(crate::flow::Participant {
+                    id: id.clone(),
+                    parent: parent.clone(),
+                    name: limit(&a.agent, 200),
+                    started: now,
+                    status: "running".into(),
+                    ..Default::default()
+                });
+                self.participants.len() - 1
+            });
+        let child = &mut self.participants[pos];
+        if !parent.is_empty() && parent != id {
+            child.parent.clone_from(&parent);
+        }
+        if !a.agent.is_empty() && (child.name.is_empty() || a.kind == "subagent") {
+            child.name = limit(&a.agent, 200);
+        }
+        if a.kind == "subagent" {
+            if !a.title.is_empty() {
+                child.assignment = limit(&a.title, 1200);
+            }
+            if !a.status.is_empty() {
+                child.status = limit(&a.status, 64);
+                if matches!(
+                    child.status.as_str(),
+                    "running" | "pending" | "starting" | "inProgress" | "streaming"
+                ) {
+                    if child.ended.take().is_some() {
+                        child.started = now;
+                    }
+                } else {
+                    child.ended.get_or_insert(now);
+                }
+            }
+            child.target = (child.ended.is_none()
+                && !a.live_turn.is_empty()
+                && self.provider == Some(Provider::Codex))
+            .then(|| crate::flow::ChildTarget {
+                epoch,
+                thread: a.actor.clone(),
+                turn: a.live_turn.clone(),
+                direct: a.direct_input,
+            });
+        }
+        (id, child.parent.clone())
+    }
     pub(super) fn restore_messages(&mut self, db: &Connection) -> Result<()> {
         let mut stmt =
             db.prepare("SELECT body FROM transcript WHERE task=? ORDER BY seq DESC LIMIT ?")?;
@@ -90,6 +206,7 @@ impl Task {
                 limit(&a.key, 320)
             }
         );
+        let (actor, parent) = self.observe_participant(epoch, &a);
         self.changed.insert(key.clone());
         let index = if let Some(ix) = self.timeline.iter().rposition(|v| v.key == key) {
             ix
@@ -114,6 +231,10 @@ impl Task {
             } else {
                 a.title
             };
+        }
+        if !actor.is_empty() {
+            row.actor = actor;
+            row.parent = parent;
         }
         if !a.agent.is_empty() {
             row.agent = limit(&a.agent, 200);
@@ -316,6 +437,7 @@ fn search_page(db: &Connection, task: &str, query: &str, before: i64) -> Result<
                 &line.title,
                 &line.text,
                 &line.agent,
+                &line.actor,
                 &line.kind,
                 &line.status,
             ]

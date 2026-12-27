@@ -31,7 +31,8 @@ hello=dict(claude_code_version="2.1.358",current_permission_mode="manual",
            account=dict(subscriptionType="Claude Pro",apiProvider="firstParty"),
            models=[dict(resolvedModel="example",supportedEffortLevels=["high"])])
 send(type="control_response",response=dict(request_id=r["request_id"],subtype="success",response=hello))
-assert read()["message"]["content"][0]["text"]=="Review"
+prompt=read()
+assert prompt["message"]["content"][0]["text"]=="Review" and prompt["client_composed"] is True
 send(type="system",subtype="init",session_id="main",model="example",permissionMode="manual",
      cwd=os.getcwd(),tools=["Read","Grep","Edit","Bash","Task"])
 "#;
@@ -39,6 +40,7 @@ send(type="system",subtype="init",session_id="main",model="example",permissionMo
 async fn play(script: &str) -> (Result<String>, Vec<Signal>) {
     let dir = tempfile::tempdir().unwrap();
     let turn = Turn {
+        options: Default::default(),
         provider: Provider::Claude,
         cwd: dir.path().canonicalize().unwrap(),
         prompt: "Review".into(),
@@ -131,6 +133,7 @@ user(output("worker-A","HIDDEN"),tool_use_result=dict(status="completed",agentId
         .find(|r| r.kind == "subagent" && r.text == "Layout verified" && r.status == "done")
         .unwrap();
     assert!(review.agent.contains("Reviewer"));
+    assert_eq!(review.actor, "agent-a");
     assert!(
         list.iter()
             .any(|r| r.key == review.key && r.text == "Checking layout")
@@ -153,6 +156,139 @@ user(output("worker-A","HIDDEN"),tool_use_result=dict(status="completed",agentId
         list.iter()
             .any(|r| r.agent == other.agent && r.text == "Keyboard needs focus")
     );
+}
+
+#[tokio::test]
+async fn a_delegation_has_one_identity_before_during_and_after_task_discovery() {
+    let (result,events)=play(r#"
+reply(call("worker-A","Agent",name="Reviewer",description="Test layout"))
+reply(text("early result"),parent="worker-A",model="other")
+task("started",task_id="task-a",tool_use_id="worker-A",task_type="local_agent",description="Test layout")
+reply(text("identified"),parent="worker-A",agent_id="agent-a",model="other")
+reply(call("sub","Agent",description="Check contrast"),parent="worker-A",agent_id="agent-a")
+task("started",task_id="task-b",tool_use_id="sub",parent_task_id="task-a",task_type="local_agent")
+reply(text("nested"),parent="sub",agent_id="agent-b",model="other")
+task("notification",task_id="task-b",status="completed")
+user(output("worker-A","answer"),tool_use_result=dict(status="completed",agentId="agent-a",content=[text("done")]))
+reply(text("draft"))
+send(type="result",subtype="success",is_error=False,result="corrected final",permission_denials=[])
+"#).await;
+    result.unwrap();
+    let list = rows(&events);
+    let owner = list
+        .iter()
+        .find(|r| r.text == "early result")
+        .unwrap()
+        .actor
+        .as_str();
+    assert!(!owner.is_empty());
+    assert!(
+        list.iter()
+            .filter(|r| r.key == "tool:worker-A" || r.text == "identified")
+            .all(|r| r.actor == owner)
+    );
+    let child = list.iter().find(|r| r.text == "nested").unwrap();
+    assert_ne!(child.actor, owner);
+    assert_eq!(child.parent, owner);
+    assert!(
+        list.iter()
+            .filter(|r| r.key == "tool:sub")
+            .all(|r| r.actor == child.actor && r.parent == owner)
+    );
+    let participants = list
+        .iter()
+        .filter(|row| !row.actor.is_empty())
+        .map(|r| r.actor.as_str())
+        .collect::<HashSet<_>>();
+    assert_eq!(participants.len(), 2);
+    let answers = events
+        .iter()
+        .filter_map(|s| match s {
+            Signal::Answer(s) => Some(s.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(answers, ["corrected final"]);
+}
+
+#[tokio::test]
+async fn nested_agent_ids_survive_interleaved_replays_and_permissions() {
+    let (result, events) = play(
+        r#"
+reply(call("out","Agent",name="Reviewer",description="Test layout"))
+task("started",task_id="outer",tool_use_id="out",task_type="local_agent",description="Test layout")
+reply(call("in","Agent",name="Reviewer",description="Test layout"),parent="out",agent_id="outer")
+task("started",task_id="inner",parent_task_id="outer",tool_use_id="in",task_type="local_agent")
+reply(text("child"),parent="in",agent_id="inner",uuid="child-text")
+reply(text("child"),parent="in",agent_id="inner",uuid="child-text")
+reply(call("command","Bash",command="pwd"),parent="in",agent_id="inner")
+assert answer("permit","Bash",dict(command="pwd"),"command")["behavior"]=="allow"
+send(type="result",agent_id="inner",result="HIDDEN",usage=dict(input_tokens=999,output_tokens=999))
+send(type="rate_limit_event",agent_id="inner",rate_limit_info=dict(status="HIDDEN"))
+reply(text("HIDDEN"),session_id="old",isReplay=True)
+reply(text("Final"),uuid="response")
+reply(text("Final"),uuid="response")
+"#,
+    )
+    .await;
+    result.unwrap();
+    assert!(!format!("{events:?}").contains("HIDDEN"));
+    let child = rows(&events)
+        .into_iter()
+        .filter(|row| row.text == "child")
+        .collect::<Vec<_>>();
+    assert_eq!(child.len(), 1);
+    assert_eq!((&*child[0].actor, &*child[0].parent), ("inner", "outer"));
+    assert!(events.iter().any(|e| matches!(e, Signal::Tickets(tickets)
+        if tickets.iter().any(|(id, question)| id == "inner" && question.contains("pwd")))));
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, Signal::Usage(_) | Signal::Limits(_)))
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, Signal::Text(_)))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn identity_requires_a_user_and_does_not_store_account_details() {
+    assert_eq!(identity(&json!({"organization":"team"})), None);
+    assert_eq!(identity(&json!({"email":"   "})), None);
+    let first =
+        identity(&json!({"email":"Tester@example.invalid", "organization":"team"})).unwrap();
+    let same = identity(&json!({"email":"tester@example.invalid", "organization":"TEAM", "subscriptionType":"Claude Pro"})).unwrap();
+    let other =
+        identity(&json!({"email":"tester@example.invalid", "organization":"different"})).unwrap();
+    assert_eq!(first, same);
+    assert_ne!(first, other);
+    assert!(!first.contains("example.invalid") && !first.contains("team"));
+}
+
+#[tokio::test]
+async fn rate_limit_and_session_write_failures_stop_without_replay() {
+    for (frame, hint) in [
+        (
+            r#"send(type="result",api_error_status=429,subtype="error",is_error=True)"#,
+            "reset time",
+        ),
+        (
+            r#"send(type="system",subtype="session_writes_lost")"#,
+            "disk space",
+        ),
+    ] {
+        let (result, events) = play(frame).await;
+        assert!(result.unwrap_err().to_string().contains(hint));
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, Signal::Text(_) | Signal::Answer(_)))
+        );
+    }
 }
 
 #[tokio::test]
@@ -407,6 +543,116 @@ async fn usage_requires_an_unambiguous_builtin_with_no_fallback() {
     assert_eq!(windows[2].status, "warning");
 }
 
+async fn compact_fixture(commands: &str, send: bool, receipt: bool) -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let turn = Turn {
+        options: TurnOptions {
+            operation: NativeOperation::Compact,
+            ..Default::default()
+        },
+        provider: Provider::Claude,
+        cwd: dir.path().to_owned(),
+        prompt: String::new(),
+        session: Some("main".into()),
+        model: "example".into(),
+        effort: "high".into(),
+        images: vec![],
+    };
+    let script = r#"
+import sys, json
+def out(**data): print(json.dumps(data), flush=True)
+initialize=json.loads(input())
+assert sys.argv[sys.argv.index("--resume")+1]=="main"
+hello=dict(claude_code_version="2.1.358",current_permission_mode="manual",
+    account=dict(subscriptionType="Claude Pro",apiProvider="firstParty",email="tester@example.invalid"),
+    models=[dict(resolvedModel="example",supportedEffortLevels=["high"])],
+    commands=json.loads(sys.argv[1]))
+out(type="control_response",response=dict(request_id=initialize["request_id"],subtype="success",response=hello))
+if sys.argv[2]=="true":
+    assert json.loads(input())==dict(type="user",message=dict(role="user",content="/compact"),parent_tool_use_id=None)
+    out(type="system",subtype="init",session_id="main",model="example",permissionMode="manual")
+    out(type="system",subtype="compact_boundary",uuid="boundary",compact_metadata=dict(pre_tokens=1000))
+    out(type="result",subtype="success",is_error=False,local_command="compact" if sys.argv[3]=="true" else None)
+assert sys.stdin.read()==""
+"#;
+    let mut cmd = Command::new("/usr/bin/python3");
+    cmd.env_clear().current_dir(&turn.cwd).args([
+        "-I",
+        "-c",
+        script,
+        commands,
+        if send { "true" } else { "false" },
+        if receipt { "true" } else { "false" },
+    ]);
+    arguments(&mut cmd, Some(&turn));
+    let mut pipe = Pipe::spawn(&mut cmd)?;
+    let (_tx, mut controls) = mpsc::unbounded_channel();
+    let result = timeout(Duration::from_secs(5), async {
+        let catalog = initialize(&mut pipe).await?;
+        assert!(catalog.account.is_some());
+        assert_eq!(catalog.account, pipe.account);
+        run(&mut pipe, &turn, &[], &|_| {}, &mut controls).await
+    })
+    .await
+    .unwrap();
+    pipe.close().await;
+    assert!(pipe.child.try_wait().unwrap().unwrap().success());
+    result
+}
+
+#[tokio::test]
+async fn older_clients_cannot_expand_user_text_into_commands_or_file_reads() {
+    let hello = HELLO.split_once("prompt=read()").unwrap().0;
+    let script = format!(
+        "{}\nassert sys.stdin.read()==\"\"\n",
+        hello.replace("2.1.358", "2.1.247")
+    );
+    let mut cmd = Command::new("/usr/bin/python3");
+    cmd.env_clear().args(["-I", "-c", &script]);
+    arguments(&mut cmd, None);
+    let mut pipe = Pipe::spawn(&mut cmd).unwrap();
+    timeout(Duration::from_secs(5), initialize(&mut pipe))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!pipe.claude_literal);
+    let (_tx, mut controls) = mpsc::unbounded_channel();
+    for prompt in ["/custom", "Review @secrets"] {
+        let turn = Turn {
+            options: Default::default(),
+            provider: Provider::Claude,
+            cwd: PathBuf::new(),
+            prompt: prompt.into(),
+            session: None,
+            model: "example".into(),
+            effort: "high".into(),
+            images: vec![],
+        };
+        let error = run(&mut pipe, &turn, &[], &|_| {}, &mut controls)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("2.1.248"));
+    }
+    pipe.close().await;
+    assert!(pipe.child.try_wait().unwrap().unwrap().success());
+}
+
+#[tokio::test]
+async fn explicit_compact_requires_builtin_and_confirmation_without_fallback() {
+    for commands in [
+        "[]",
+        r#"[{"name":"compact","builtin":false}]"#,
+        r#"[{"name":"compact","builtin":true},{"name":"other","aliases":["compact"]}]"#,
+    ] {
+        let err = compact_fixture(commands, false, false).await.unwrap_err();
+        assert!(err.to_string().contains("built-in /compact"));
+    }
+    let builtin = r#"[{"name":"compact","builtin":true}]"#;
+    compact_fixture(builtin, true, true).await.unwrap();
+    let missing = compact_fixture(builtin, true, false).await.unwrap_err();
+    assert!(missing.to_string().contains("did not confirm compaction"));
+}
+
 #[tokio::test]
 async fn message_deltas_are_cumulative_per_request_and_reconciled_per_turn() {
     let (result,events)=play(r#"
@@ -423,10 +669,12 @@ stream("message_delta",usage=dict(output_tokens=12,cache_read_input_tokens=None)
 stream("message_stop")
 stream("message_delta",usage=dict(output_tokens=88888))
 stream("message_start",message=dict(id="two",usage=dict(input_tokens=7,cache_read_input_tokens=5)))
+stream("message_start",message=one)
+stream("message_start",message=dict())
 stream("message_delta",usage=dict(output_tokens=6,cache_creation_input_tokens=3))
 stream("message_stop")
 send(type="result",subtype="success",is_error=False,result="Done",permission_denials=[],
-     usage=dict(input_tokens=15,cache_read_input_tokens=25,cache_creation_input_tokens=5,output_tokens=17))
+     usage=dict(input_tokens=15,output_tokens=17))
 "#).await;
     result.unwrap();
     let snapshots: Vec<_> = events

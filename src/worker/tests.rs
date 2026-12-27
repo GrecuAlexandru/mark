@@ -12,7 +12,7 @@ def send(**msg):print(json.dumps(msg),flush=True)
 def reply(**data):send(id=read()["id"],result=data)
 reply(userAgent="fixture")
 assert read()["method"]=="initialized"
-reply(account=dict(type="chatgpt"))
+reply(account=dict(type="chatgpt",email="project-test@example.invalid"))
 reply(data=[dict(model="fixture",supportedReasoningEfforts=[dict(reasoningEffort="high")],inputModalities=["image"])])
 request=read()
 sandbox=dict(type="workspaceWrite",writableRoots=[],networkAccess=False,excludeSlashTmp=True,excludeTmpdirEnvVar=True)
@@ -1247,3 +1247,5 @@ async fn old_private_session_cannot_resume_or_write_into_local_project() -> Resu
     );
     Ok(())
 }
+
+mod local;

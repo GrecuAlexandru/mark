@@ -84,6 +84,7 @@ fn switches_projects_preserving_the_agent_tree_and_isolating_the_catalog() {
         ..Default::default()
     };
     let limit = |provider, mins, percent, wait| crate::harness::Limit {
+        account: None,
         provider,
         window_minutes: Some(mins),
         label: format!("{provider:?}"),
@@ -309,21 +310,23 @@ fn switches_projects_preserving_the_agent_tree_and_isolating_the_catalog() {
     cx.update_window(handle.into(), |_, w, cx| w.click("model-picker", cx))
         .unwrap();
     frame(&mut cx);
-    let mut discovery = 0;
+    let mut discovery = Vec::new();
     while let Ok(request) = requests.try_recv() {
         match request {
-            Request::Models(Provider::Codex) => discovery += 1,
+            Request::Models(Provider::Codex, id) => discovery.push(id),
             Request::Flow(..) | Request::ModelFlow(..) => {
                 panic!("Opening the picker must never send a prompt")
             }
             _ => {}
         }
     }
-    assert_eq!(discovery, 1);
+    assert_eq!(discovery.len(), 1);
     sender
         .try_send(Event::Models(
             Provider::Codex,
+            discovery[0],
             Ok(crate::harness::Catalog {
+                account: None,
                 source: "Fixture".into(),
                 models: [
                     "gpt-6.3-astra",

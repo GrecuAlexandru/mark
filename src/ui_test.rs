@@ -3,7 +3,7 @@ use gpui::test::TestWindowExt;
 use gpui::{AppContext, ClipboardItem, HeadlessAppContext, px, size};
 
 // A paste or burst of keystrokes may coalesce into several updates with
-// identical contents. Check the last saved value and its explicit clear.
+// identical contents. The worker clears the draft after accepting the command.
 fn submitted_reply(
     requests: &mut tokio::sync::mpsc::UnboundedReceiver<Request>,
     index: usize,
@@ -21,10 +21,7 @@ fn submitted_reply(
             }
             command => {
                 assert_eq!(latest.as_deref(), Some(expected));
-                assert!(matches!(
-                    requests.try_recv(),
-                    Ok(Request::Reply(i, text)) if i == index && text.is_empty()
-                ));
+                // No speculative clear before the worker validates the session.
                 return command;
             }
         }
@@ -201,7 +198,7 @@ fn jobs_approvals_and_explicit_owner_changes() {
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
         // Save baseline, then Check agent setup.
-        super::menu_pick("compose-menu", 2, window, cx);
+        super::menu_pick("compose-menu", 5, window, cx);
     })
     .unwrap();
     assert!(matches!(requests.try_recv(), Ok(Request::Workspace)));
@@ -344,8 +341,9 @@ fn jobs_approvals_and_explicit_owner_changes() {
                     .unwrap();
             crate::visual::inspect(
                 &mut preview,
-                &serde_json::json!({"title":"Signal mixer"}),
+                &serde_json::json!({"title":"Signal mixer","target":"button[type=button]"}),
                 evidence.path(),
+                std::future::pending::<()>(),
             )
             .await
             .unwrap()
@@ -363,6 +361,17 @@ fn jobs_approvals_and_explicit_owner_changes() {
         .unwrap();
     cx.update_window(handle.into(), |_, window, cx| {
         window.click("view-0", cx);
+    })
+    .unwrap();
+    let Ok(Request::Evidence(0, key, token)) = requests.try_recv() else {
+        panic!("Expected an evidence request")
+    };
+    let views = ready.visual.clone().unwrap();
+    assert_eq!(key, views.key());
+    events.try_send(Event::Evidence(token, Ok(views))).unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
         window.click("capture-1", cx);
         assert!(window.try_find("close-capture").is_some());
     })
@@ -566,14 +575,14 @@ fn conversation_inspects_commands_and_subagents_then_queues_and_sends() {
             panel.timeline[3].text
         );
         window.click("crumb-thread", cx);
-        super::menu_pick("thread-menu", 3, window, cx);
+        super::menu_pick("thread-menu", 4, window, cx);
         assert!(window.try_find("result-run").is_some());
     })
     .unwrap();
     cx.run_until_parked();
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
-        super::menu_pick("thread-menu", 3, window, cx);
+        super::menu_pick("thread-menu", 4, window, cx);
         assert!(window.try_find("result-run").is_none());
         window.click("activity-run", cx);
         window.click("copy-title-run", cx);

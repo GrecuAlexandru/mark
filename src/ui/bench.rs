@@ -9,6 +9,13 @@ use gpui::{
 };
 use std::time::{Duration, Instant};
 
+// Keep the two batches from measuring each other's CPU and allocator traffic
+// even if the caller omits --test-threads=1.
+static BATCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[path = "bench/workflow.rs"]
+mod workflow;
+
 fn lines(count: usize, salt: &str) -> Vec<Line> {
     let output = (0..60)
         .map(|n| format!("test suite::case_{n:03} ... ok"))
@@ -62,6 +69,7 @@ fn resident() -> f64 {
 #[test]
 #[ignore = "prints timings"]
 fn bench_long_conversation() {
+    let _batch = BATCH.lock().unwrap();
     let mut cx = HeadlessAppContext::with_platform(
         gpui::platform::current_platform(true).text_system(),
         Arc::new(crate::icons::MarkAssets),

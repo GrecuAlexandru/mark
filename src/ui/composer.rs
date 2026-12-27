@@ -69,6 +69,7 @@ impl Desk {
                         el.child(heading(s).pb_1())
                     })
                     .children(status)
+                    .children(self.goal_link(cx))
                     .children(self.problem(cx))
                     .child(self.composer(window, cx)),
             )
@@ -81,6 +82,7 @@ impl Desk {
             .pt_1()
             .pb_4()
             .children(self.approval(cx))
+            .children(self.goal_link(cx))
             .children(self.problem(cx))
             .children(self.draft_bar(cx))
             .child(if self.view_only() {
@@ -154,7 +156,9 @@ impl Desk {
     /// A decision blocks the agent, so it sits where the next message would go.
     fn approval(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let index = self.index;
-        let (id, question) = self.agents.panels.get(&index)?.approval.clone()?;
+        let panel = self.agents.panels.get(&index)?;
+        let (id, question) = panel.approval.clone()?;
+        let pending = panel.tickets.len();
         let answer = |allow: bool| {
             let id = id.clone();
             action(
@@ -191,7 +195,10 @@ impl Desk {
                 .child(
                     row()
                         .child(icon(IconName::ShieldCheck, 15., AMBER))
-                        .child(title("Permission request").text_size(px(UI))),
+                        .child(title("Permission request").text_size(px(UI)))
+                        .when(pending > 1, |r| {
+                            r.child(caption(format!("{} more waiting", pending - 1)))
+                        }),
                 )
                 .child(
                     div()
@@ -245,6 +252,27 @@ impl Desk {
     ) -> gpui::component::menu::PopupMenu {
         use chrome::menu_item;
         let fresh = !self.has_task();
+        menu = menu.item(
+            menu_item("Goal…", desk, |this, window, cx| {
+                this.open_goal(window, cx)
+            })
+            .icon(IconName::ListChecks)
+            .disabled(!self.loaded),
+        );
+        menu = menu.item(
+            menu_item("Local changes…", desk, |this, window, cx| {
+                this.open_git(window, cx)
+            })
+            .icon(IconName::GitFork)
+            .disabled(!self.loaded),
+        );
+        menu = menu.item(
+            menu_item("Extensions…", desk, |this, window, cx| {
+                this.open_extensions(window, cx)
+            })
+            .icon(IconName::ListChecks)
+            .disabled(!self.may_choose_model() || !self.loaded),
+        );
         if self.is_chat() {
             let field = if fresh {
                 &self.brief
@@ -338,6 +366,12 @@ impl Desk {
 
     fn queued(&self, message: &str, cx: &Context<Self>) -> Div {
         let open = self.agents.thread.pending_open;
+        let scheduled = self
+            .agents
+            .panels
+            .get(&self.index)
+            .is_some_and(|p| p.scheduled);
+        let draft = message.to_owned();
         column()
             .px_3()
             .pt_2()
@@ -345,7 +379,7 @@ impl Desk {
             .child(
                 row()
                     .child(icon(IconName::Clock, 14., MUTED))
-                    .child(caption("Next"))
+                    .child(caption(if scheduled { "Next" } else { "Unsent" }))
                     .child(
                         div()
                             .id("queued-message")
@@ -377,6 +411,18 @@ impl Desk {
                                 cx.notify();
                             })),
                     )
+                    .when(!scheduled, |r| {
+                        r.child(action("edit-pending", "Edit").ghost().on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                if this.agents.panels.get(&this.index).is_some_and(|p| {
+                                    p.pending.as_ref() == Some(&draft) && !p.scheduled
+                                }) {
+                                    this.reuse(&draft, window, cx);
+                                    this.command(Action::Dequeue, cx);
+                                }
+                            },
+                        )))
+                    })
                     .child(
                         tool("dequeue", IconName::X, "Remove from the queue").on_click(
                             cx.listener(|this, _, _, cx| {
@@ -391,7 +437,7 @@ impl Desk {
 
     /// Where the work happens. This states a fact and offers no choice,
     /// because there is only one execution mode.
-    fn environment(&self) -> impl IntoElement + use<> {
+    fn environment(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let folder = self
             .project
             .profile
@@ -399,7 +445,7 @@ impl Desk {
             .map(|p| p.root.display().to_string())
             .unwrap_or_default();
         let hint = format!(
-            "Agents edit {folder} directly on its current branch. Every conversation in this project shares these files."
+            "Agents edit {folder} directly on its current branch. Show local changes (Ctrl+Shift+G)."
         );
         row()
             .id("environment")
@@ -410,6 +456,11 @@ impl Desk {
             .child(caption("Local"))
             .test_support()
             .aria_label("Works in the local checkout")
+            .role(Role::Button)
+            .cursor_pointer()
+            .rounded(px(RADIUS))
+            .hover(|el| el.bg(rgb(RAISED)))
+            .on_click(cx.listener(|this, _, window, cx| this.open_git(window, cx)))
             .tooltip(move |window, cx| Tooltip::new(hint.clone()).max_w(px(280.)).build(window, cx))
     }
 
@@ -441,12 +492,12 @@ impl Desk {
             });
         let mut bar = row().gap_1().px_2().pb_2().h(px(ROW + 8.)).flex_shrink_0();
         if agents {
-            bar = bar.child(self.compose_menu(cx)).child(self.environment());
+            bar = bar.child(self.compose_menu(cx)).child(self.environment(cx));
         }
         bar = bar.child(div().flex_1());
         // A finished session can go on without a message. The offer stays
         // quiet, and typing replaces it without moving the other controls.
-        if !brief && empty && self.settled(target) {
+        if !brief && empty && self.settled(target) && !panel.is_some_and(|p| p.uncertain) {
             bar = bar.child(
                 self.resume_button()
                     .ghost()
@@ -493,11 +544,19 @@ impl Desk {
             .border_color(rgb(if focused { 0x4c4c4c } else { EDGE }))
             .bg(rgb(RAISED))
             .children(queued)
+            .children(self.extension_link(cx))
             .when(aside, |el| {
+                el.child(self.child_destination(panel, empty, cx))
+            })
+            .when(panel.is_some_and(|p| p.uncertain), |el| {
                 el.child(
-                    caption("Messages go to the orchestrator.")
-                        .px(px(14.))
-                        .pt_2(),
+                    text(
+                        "Delivery uncertain. Check local changes, then enter a new instruction.",
+                        META,
+                        AMBER,
+                    )
+                    .px_3()
+                    .pt_2(),
                 )
             })
             .child(
@@ -545,6 +604,62 @@ impl Desk {
             .disabled(blocked)
             .on_click(cx.listener(|this, _, window, cx| this.submit_first(window, cx))),
         )
+    }
+
+    /// Enter has one destination. Direct child input is a separate, explicit
+    /// action whose address includes the original provider turn and attempt.
+    fn child_destination(&self, panel: Option<&Panel>, empty: bool, cx: &Context<Self>) -> Div {
+        let selection = self.agents.thread.agent.as_deref().unwrap_or_default();
+        let child = panel.and_then(|p| p.participants.iter().find(|c| c.id == selection));
+        let mut bar = row().gap_1().px_3().pt_2().child(
+            caption("Enter sends to the orchestrator")
+                .truncate()
+                .flex_1()
+                .min_w_0(),
+        );
+        if let Some(target) = child.and_then(|c| c.target.as_ref()).cloned() {
+            if target.direct {
+                let address = target.clone();
+                bar = bar.child(
+                    action("message-child", "Send to agent")
+                        .ghost()
+                        .tooltip("Send only to the selected agent")
+                        .disabled(empty)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            let text = this.agents.reply.read(cx).value().to_string();
+                            if !text.trim().is_empty() && this.selected_target() == Some(&address) {
+                                this.send_message(
+                                    Action::Child(address.clone(), Some(text)),
+                                    window,
+                                    cx,
+                                );
+                            }
+                        })),
+                );
+            }
+            bar = bar.child(
+                action("stop-child", "Stop agent")
+                    .ghost()
+                    .tooltip("Stop only the selected agent")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.selected_target() == Some(&target) {
+                            this.command(Action::Child(target.clone(), None), cx);
+                        }
+                    })),
+            );
+        }
+        bar
+    }
+    fn selected_target(&self) -> Option<&crate::flow::ChildTarget> {
+        let id = self.agents.thread.agent.as_ref()?;
+        self.agents
+            .panels
+            .get(&self.index)?
+            .participants
+            .iter()
+            .find(|c| &c.id == id)?
+            .target
+            .as_ref()
     }
 
     /// The controls always describe what this session can do right now.
@@ -664,7 +779,8 @@ impl Desk {
             None => None,
         };
         // One round button at a time: stop while there is nothing to send.
-        let idle = empty && (target != Some(Followup::Resume) || self.settled(target));
+        let idle =
+            empty && (p.uncertain || target != Some(Followup::Resume) || self.settled(target));
         if running && (idle || primary.is_none()) {
             return bar.child(self.stop_button(p, cx).ml_1());
         }
@@ -731,7 +847,9 @@ impl Desk {
 
     pub(super) fn can_archive(&self, i: usize) -> bool {
         self.agents.panels.get(&i).is_some_and(|p| {
-            p.phase != Phase::Idle && !active(p.phase) && p.phase != Phase::Conflict
+            (p.phase != Phase::Idle || p.goal.is_some())
+                && !active(p.phase)
+                && p.phase != Phase::Conflict
         }) && !self.busy()
     }
     pub(super) fn ask_archive(&mut self, window: &mut Window, cx: &mut Context<Self>) {

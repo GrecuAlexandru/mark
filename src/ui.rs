@@ -14,7 +14,10 @@ mod chat;
 mod chrome;
 mod composer;
 mod draft;
+mod extensions;
 mod find;
+mod git;
+mod goals;
 mod insights;
 mod layout;
 mod models;
@@ -176,6 +179,8 @@ struct Desk {
     login_code: Entity<InputState>,
     copied_code: Option<String>,
     capture: Option<usize>,
+    evidence: Option<Box<crate::visual::Report>>,
+    capture_request: Option<(uuid::Uuid, usize)>,
     catalog: catalog::Catalog,
     thread_nav: threads::ThreadNav,
     project: Project,
@@ -203,6 +208,9 @@ struct Desk {
     names: HashMap<usize, String>,
     renaming: Option<threads::Rename>,
     finder: Option<find::Finder>,
+    goal_editor: Option<goals::Editor>,
+    git: Option<git::Inspector>,
+    extensions: extensions::Picker,
 }
 
 impl Desk {
@@ -337,6 +345,8 @@ impl Desk {
             login_code: Self::code_field(window, cx),
             copied_code: None,
             capture: None,
+            evidence: None,
+            capture_request: None,
             catalog: Default::default(),
             thread_nav: Default::default(),
             visible: if project.show_components() {
@@ -348,6 +358,9 @@ impl Desk {
             names: HashMap::new(),
             renaming: None,
             finder: None,
+            goal_editor: None,
+            git: None,
+            extensions: Default::default(),
             list,
             project,
             index,
@@ -378,20 +391,37 @@ impl Desk {
         match event {
             Event::Interrupted => cx.quit(),
             Event::Flow(i, panel) => return self.accept_flow(i, *panel, window, cx),
-            Event::Models(provider, result) => {
-                if models::receive(provider, result, cx) {
+            Event::Models(provider, id, result) => {
+                if models::receive(provider, id, result, cx) {
                     self.fetch_model_list(provider, cx);
                 }
             }
-            Event::Connect(provider, step) => return self.connect_step(provider, step, cx),
+            Event::Connect(provider, id, step) => return self.connect_step(provider, id, step, cx),
             Event::Subscriptions(limits, polled) => {
                 // Every open project observes the shared accounts.
                 return Self::update_limits(&self.tx, limits, polled, cx);
             }
             Event::Results(token, result) => self.found(token, result),
+            Event::Evidence(token, response) => return self.received_evidence(token, response, cx),
+            Event::Checkout(token, response) => return self.checkout_result(token, response, cx),
             Event::Diff(token, patch) => self.agents.receive_diff(token, patch),
             Event::Restored(i, brief, reply, pinned) => {
                 self.restore_slot(i, brief, reply, pinned, window, cx)
+            }
+            Event::Unsent(i, draft) => {
+                if i == self.index {
+                    let newer = self.agents.reply.read(cx).value().to_string();
+                    let value = merged_draft(draft, newer);
+                    self.save_reply(i, value.clone());
+                    self.agents
+                        .reply
+                        .update(cx, |field, cx| field.set_value(value, window, cx));
+                } else {
+                    let newer = self.agents.unsent.remove(&i).unwrap_or_default();
+                    let value = merged_draft(draft, newer);
+                    self.save_reply(i, value.clone());
+                    self.agents.unsent.insert(i, value);
+                }
             }
             Event::Replies(mut replies) => {
                 if let Some(text) = replies.remove(&self.index)
@@ -452,8 +482,17 @@ impl Desk {
             return;
         }
         let here = i == self.index;
-        if here && panel.visual.is_none() {
+        if here && panel.visual.is_none() && self.evidence.is_none() {
             self.capture = None;
+        }
+        if here
+            && let Some(evidence) = self.evidence.as_mut()
+            && panel
+                .visual
+                .as_ref()
+                .is_none_or(|r| r.historical() || r.key() != evidence.key())
+        {
+            evidence.mark_stale();
         }
         let before = self.agents.panels.get(&i);
         if panel.meter_at.is_none()
@@ -483,6 +522,10 @@ impl Desk {
             && !before.is_some_and(|p| p.can_queue || p.can_resume || p.can_steer);
         let titled = self.title_from(i, &panel, window, cx);
         if decision {
+            self.dismiss_capture();
+            self.goal_editor = None;
+            self.git = None;
+            self.extensions = Default::default();
             self.finder = None;
         }
         self.receive_panel(i, panel, window, cx);
@@ -569,8 +612,11 @@ impl Desk {
         if i != self.index {
             self.models.open = false;
             self.meter_open = false;
-            self.capture = None;
+            self.dismiss_capture();
             self.finder = None;
+            self.goal_editor = None;
+            self.git = None;
+            self.extensions = Default::default();
             self.renaming = None;
             self.agents.switch(self.index, i, window, cx);
             self.index = i;
@@ -679,7 +725,7 @@ impl Desk {
         let key = &event.keystroke;
         if self.capture.is_some() {
             if key.key == "escape" {
-                self.capture = None;
+                self.dismiss_capture();
                 cx.notify();
             }
             if key.key == "left" || key.key == "right" {
@@ -694,6 +740,28 @@ impl Desk {
                 self.renaming = None;
                 self.focus.focus(window, cx);
                 self.refresh(Region::Rail, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if self.extensions.showing() {
+            if self.extension_key(key, window, cx) {
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if self.git.is_some() {
+            if key.key == "escape"
+                || (key.modifiers.control && key.modifiers.shift && key.key == "g")
+            {
+                self.close_git(window, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if self.goal_editor.is_some() {
+            if key.key == "escape" || (key.modifiers.control && key.key == "g") {
+                self.close_goal(window, cx);
                 cx.stop_propagation();
             }
             return;
@@ -729,6 +797,15 @@ impl Desk {
                 cx.stop_propagation();
                 cx.notify();
             }
+            return;
+        }
+        if key.modifiers.control && key.key == "g" && self.project.profile.is_some() {
+            if key.modifiers.shift {
+                self.open_git(window, cx);
+            } else {
+                self.open_goal(window, cx);
+            }
+            cx.stop_propagation();
             return;
         }
         if self.finder.is_some() {
@@ -811,6 +888,15 @@ impl Desk {
         ) {
             return self.changes(cx).into_any_element();
         }
+        if self.extensions.showing() {
+            return self.extensions_view(cx).into_any_element();
+        }
+        if self.git.is_some() {
+            return self.git_view(cx).into_any_element();
+        }
+        if self.goal_editor.is_some() {
+            return self.goal_view(cx).into_any_element();
+        }
         if self.finder.is_some() {
             return self.search_view(cx).into_any_element();
         }
@@ -828,6 +914,14 @@ impl Desk {
             )
             .child(self.dock(window, cx))
             .into_any_element()
+    }
+}
+
+fn merged_draft(prior: String, newer: String) -> String {
+    if newer.is_empty() || newer == prior {
+        prior
+    } else {
+        format!("{prior}\n\n{newer}")
     }
 }
 

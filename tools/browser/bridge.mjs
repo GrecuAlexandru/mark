@@ -147,14 +147,15 @@ async function review(cfg, origins, viewport) {
       }),
     );
   }
-  await binding("markMedia", async (value, reduce) => {
+  async function setMedia(value, reduce) {
     dark = value;
     await page.emulateMedia({
       colorScheme: dark ? "dark" : "light",
       reducedMotion: reduce ? "reduce" : "no-preference",
     });
     await syncTheme();
-  });
+  }
+  await binding("markMedia", setMedia);
   const frames = ["A", "B"].map((side) =>
     page.frameLocator("#" + side + " iframe"),
   );
@@ -276,6 +277,12 @@ async function review(cfg, origins, viewport) {
       diagnostics,
       cfg.visual,
       verify,
+      {
+        target: cfg.target,
+        browser: browser.version(),
+        setMedia,
+        themeButtons: !!cfg.dark,
+      },
     );
     await context.close();
     return result;

@@ -11,28 +11,30 @@ use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
-    process::Stdio,
     time::Duration,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    process::Command,
     sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
     time::{Instant, interval, timeout, timeout_at},
 };
+use uuid::Uuid;
 
 pub enum Request {
-    ReadLimits(crate::harness::Provider),
+    ReadLimits(crate::harness::Provider, Uuid),
     /// Run the client's own sign-in, and pass it what its owner answers.
-    Connect(crate::harness::Provider),
-    ConnectReply(crate::harness::Provider, crate::harness::login::Reply),
-    Models(crate::harness::Provider),
+    Connect(crate::harness::Provider, Uuid),
+    ConnectReply(crate::harness::Provider, Uuid, crate::harness::login::Reply),
+    Models(crate::harness::Provider, Uuid),
     ModelFlow(usize, crate::flow::Choice, Action),
     Flow(usize, Action),
     Search(usize, uuid::Uuid, String, i64),
     AddChat(usize, String),
     Catalog(Vec<crate::project::Item>),
     Diff(usize, String, String, uuid::Uuid),
+    Checkout(usize, Uuid, crate::engine::changes::Query),
+    Evidence(usize, String, Uuid),
+    StaleEvidence(usize, String),
     Update(Box<Update>),
     Workspace,
     Brief(usize, String),
@@ -49,14 +51,21 @@ pub enum Request {
 pub enum Event {
     Models(
         crate::harness::Provider,
+        Uuid,
         Result<crate::harness::Catalog, crate::harness::Problem>,
     ),
-    Connect(crate::harness::Provider, crate::harness::login::Step),
-    Subscriptions(Vec<crate::harness::Limit>, Option<crate::harness::Provider>),
+    Connect(crate::harness::Provider, Uuid, crate::harness::login::Step),
+    Subscriptions(
+        Vec<crate::harness::Limit>,
+        Option<(crate::harness::Provider, Uuid)>,
+    ),
     Flow(usize, Box<Panel>),
     Results(uuid::Uuid, Result<crate::flow::Page, String>),
     Diff(uuid::Uuid, Result<String, String>),
+    Checkout(Uuid, Result<crate::engine::changes::Response, String>),
+    Evidence(Uuid, Result<Box<crate::visual::Report>, String>),
     Replies(HashMap<usize, String>),
+    Unsent(usize, String),
     Names(HashMap<usize, String>),
     Restored(usize, Option<String>, Option<String>, bool),
     Workspace {
@@ -93,7 +102,7 @@ struct Worker {
     flush_at: Option<Instant>,
     engine: Option<Engine>,
     reviewing: bool,
-    logins: HashMap<usize, UnboundedSender<crate::harness::login::Reply>>,
+    logins: HashMap<usize, (Uuid, UnboundedSender<crate::harness::login::Reply>)>,
 }
 pub fn start(
     project: Project,
@@ -164,6 +173,9 @@ impl Worker {
         let _ = self.events.try_send(event);
     }
     fn history(&self, index: usize) -> Result<()> {
+        if let Some(e) = &self.engine {
+            e.evidence(index, None)?;
+        }
         self.send(Event::History(
             index,
             self.journal.recent(&self.project.items[index].slug)?,
@@ -213,6 +225,9 @@ impl Worker {
     // deadline survive cancellation of this future by a preview or health event.
     async fn next_request(&mut self) -> Request {
         loop {
+            if self.flush_at.is_some_and(|at| at <= Instant::now()) {
+                self.flush();
+            }
             let timer = self.flush_at.or_else(|| {
                 self.engine
                     .as_ref()
@@ -243,35 +258,37 @@ impl Worker {
                 x => (x, None),
             };
             match request {
-                Request::Models(provider) => {
+                Request::Models(provider, id) => {
                     let events = self.events.clone();
                     tokio::spawn(async move {
                         let result = crate::harness::catalog(provider).await.map_err(Into::into);
-                        let _ = events.try_send(Event::Models(provider, result));
+                        let _ = events.try_send(Event::Models(provider, id, result));
                     });
                 }
-                Request::Connect(provider) => {
+                Request::Connect(provider, id) => {
                     // A second sign-in replaces the first, which ends when
                     // its channel closes.
                     let (replies, rx) = unbounded_channel();
-                    self.logins.insert(provider.slot(), replies);
+                    self.logins.insert(provider.slot(), (id, replies));
                     let events = self.events.clone();
                     tokio::spawn(crate::harness::login::connect(provider, rx, move |step| {
-                        let _ = events.try_send(Event::Connect(provider, step));
+                        let _ = events.try_send(Event::Connect(provider, id, step));
                     }));
                 }
-                Request::ConnectReply(provider, reply) => {
-                    if let Some(login) = self.logins.get(&provider.slot()) {
+                Request::ConnectReply(provider, id, reply) => {
+                    if let Some((current, login)) = self.logins.get(&provider.slot())
+                        && current == &id
+                    {
                         let _ = login.send(reply);
                     }
                 }
-                Request::ReadLimits(provider) => {
+                Request::ReadLimits(provider, id) => {
                     let events = self.events.clone();
                     tokio::spawn(async move {
                         let values = crate::harness::subscription_limits(provider)
                             .await
                             .unwrap_or_default();
-                        let _ = events.try_send(Event::Subscriptions(values, Some(provider)));
+                        let _ = events.try_send(Event::Subscriptions(values, Some((provider, id))));
                     });
                 }
                 Request::Catalog(items) => {
@@ -330,6 +347,30 @@ impl Worker {
                         self.send(Event::Results(token, Err(format!("{e:#}"))));
                     }
                 }
+                Request::Evidence(i, key, token) => {
+                    if let Some(e) = &self.engine
+                        && let Err(error) = e.evidence(i, Some((key, token)))
+                    {
+                        self.send(Event::Evidence(token, Err(format!("{error:#}"))));
+                    }
+                }
+                Request::StaleEvidence(i, key) => {
+                    if let Some(e) = &mut self.engine
+                        && let Err(error) = e.retire_evidence(i, &key)
+                    {
+                        self.save_failed("Saving visual status", error);
+                    }
+                }
+                Request::Checkout(i, token, query) => {
+                    let result = if let Some(engine) = self.engine.as_mut() {
+                        engine.checkout(i, token, query, self.reviewing).await
+                    } else {
+                        Err(anyhow::anyhow!("Open a Git project to view changes"))
+                    };
+                    if let Err(e) = result {
+                        self.send(Event::Checkout(token, Err(format!("{e:#}"))));
+                    }
+                }
                 Request::Diff(i, id, path, token) => {
                     let result = self
                         .engine
@@ -341,6 +382,13 @@ impl Worker {
                     }
                 }
                 Request::Flow(i, action) => {
+                    let (action, extension) = match action {
+                        Action::WithExtension(pair) => {
+                            let (action, selection) = *pair;
+                            (action, Some(selection))
+                        }
+                        action => (action, None),
+                    };
                     if !self.project.is_available(i) && matches!(action, Action::Review(_)) {
                         self.send(Event::Failed("This entry is no longer available.".into()));
                         continue;
@@ -379,8 +427,35 @@ impl Worker {
                             )
                         {
                             e.problem(i, "Close the review first".into());
-                        } else if let Err(err) = e.action(i, action, choice) {
-                            e.problem(i, format!("{err:#}"));
+                        } else {
+                            let draft = match &action {
+                                Action::Steer(s)
+                                | Action::Continue(_, s)
+                                | Action::Resume(s)
+                                | Action::Enqueue(s)
+                                | Action::Child(_, Some(s))
+                                    if !s.is_empty() =>
+                                {
+                                    Some(s.clone())
+                                }
+                                _ => None,
+                            };
+                            // Only the worker knows whether a UI submission was
+                            // actually accepted. Keep a rejected draft on disk
+                            // even if the UI quits before receiving Unsent.
+                            let result = e.action_with(i, action, choice, extension);
+                            if let Err(err) = &result {
+                                e.problem(i, format!("{err:#}"));
+                            }
+                            if let Some(text) = draft {
+                                if result.is_err() {
+                                    self.replies.insert(i, text.clone());
+                                    self.send(Event::Unsent(i, text));
+                                } else {
+                                    self.replies.insert(i, String::new());
+                                }
+                                self.flush();
+                            }
                         }
                         self.pump()
                     }
@@ -515,6 +590,7 @@ impl Worker {
                 self.send(Event::Failed(format!("{e:#}")));
             }
         }
+        self.logins.clear();
         if let Some(e) = &mut self.engine {
             e.shutdown();
             while e.working() {
@@ -569,16 +645,7 @@ impl Worker {
             "demo": profile.is_none(),
             "probe": self.probe
         });
-        let mut bridge = Command::new("node")
-            .arg("tools/browser/bridge.mjs")
-            .env("TMPDIR", "/tmp")
-            .env_remove("NODE_OPTIONS")
-            .env_remove("VK_DRIVER_FILES")
-            .kill_on_drop(true)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .context("Start the Playwright bridge from the Mark directory")?;
+        let mut bridge = crate::visual::bridge()?;
         let mut input = bridge.stdin.take().unwrap();
         input.write_all(format!("{config}\n").as_bytes()).await?;
         let mut lines = BufReader::new(bridge.stdout.take().unwrap()).lines();
@@ -595,7 +662,10 @@ impl Worker {
                     },
                     request = self.next_request() => {
                         match request {
-                            Request::Quit => return Ok(true),
+                            Request::Quit => {
+                                if let Some(engine)=&mut self.engine {engine.shutdown();}
+                                return Ok(true)
+                            },
                             Request::Stop => return Ok(false),
                             Request::Prefer(side) if live => {
                                 self.journal.record(&slug, &preview.ids, &side, None)?;
@@ -654,15 +724,18 @@ impl Worker {
             }
         }
         .await;
-        drop(input);
-        // EOF asks Playwright to close its independent browser process and remove its profile.
-        if timeout(Duration::from_secs(6), bridge.wait())
-            .await
-            .is_err()
-        {
-            let _ = bridge.kill().await;
-        }
+        // Pin descendants before asking Playwright to exit. A browser cleanup
+        // error must never consume the only Quit request or leave jobs running.
+        bridge.stdin = Some(input);
+        let cleanup = crate::visual::shutdown(&mut bridge).await;
         drop(preview);
+        if matches!(result, Ok(true)) {
+            if let Err(e) = cleanup {
+                eprintln!("Browser shutdown failed: {e:#}");
+            }
+            return Ok(true);
+        }
+        cleanup?;
         result
     }
 }

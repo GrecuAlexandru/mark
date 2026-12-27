@@ -218,6 +218,7 @@ struct Stage {
 
 fn catalog(models: &[(&str, &str, &str, &[&str], bool)]) -> crate::harness::Catalog {
     crate::harness::Catalog {
+        account: None,
         source: "Fixture".into(),
         models: models
             .iter()
@@ -236,6 +237,22 @@ impl Stage {
     fn event(&mut self, event: Event) {
         self.events.try_send(event).unwrap();
         self.frame();
+    }
+    fn model_event(
+        &mut self,
+        p: Provider,
+        result: Result<crate::harness::Catalog, crate::harness::Problem>,
+    ) {
+        let id = self
+            .cx
+            .update(|cx| cx.default_global::<models::Catalogs>().fixture_request(p));
+        self.event(Event::Models(p, id, result));
+    }
+    fn login_event(&mut self, p: Provider, step: crate::harness::login::Step) {
+        let id = self
+            .cx
+            .update(|cx| cx.global::<accounts::Logins>().fixture_id(p));
+        self.event(Event::Connect(p, id, step));
     }
     /// What three connected accounts report.
     fn catalogs(&mut self) {
@@ -304,17 +321,17 @@ impl Stage {
                 ][..],
             ),
         ] {
-            self.event(Event::Models(provider, Ok(catalog(models))));
+            self.model_event(provider, Ok(catalog(models)));
         }
     }
     fn signed_out(&mut self, provider: Provider) {
-        self.event(Event::Models(
+        self.model_event(
             provider,
             Err(crate::harness::Problem::SignedOut(format!(
                 "Sign in with your {} plan",
                 accounts::account_name(provider)
             ))),
-        ));
+        );
     }
     fn has(&mut self, id: &str) -> bool {
         let id = id.to_owned();
@@ -353,6 +370,7 @@ impl Stage {
             ("tabs", "Tabs"),
         ] {
             project.items.push(crate::project::Item {
+                reference: None,
                 slug: slug.into(),
                 title: title.into(),
                 description: "Keyboard, pointer and touch input with visible focus.".into(),
@@ -383,6 +401,7 @@ impl Stage {
             })
             .unwrap();
         let limit = |provider, mins, percent, wait| Limit {
+            account: None,
             provider,
             window_minutes: Some(mins),
             label: format!("{provider:?}"),
@@ -819,7 +838,12 @@ fn the_model_menu_opens_complete_and_is_driven_from_the_keyboard() {
     stage.act(|w, cx| w.press("ctrl-m", cx));
     // Everything was read before the menu opened, so nothing is asked now.
     assert!(stage.has("pick-model-Codex-0") && stage.has("pick-model-OpenCode-2"));
-    assert!(!stage.sent().iter().any(|r| matches!(r, Request::Models(_))));
+    assert!(
+        !stage
+            .sent()
+            .iter()
+            .any(|r| matches!(r, Request::Models(..)))
+    );
     let height = |stage: &mut Stage| stage.with(|w, _| w.find("model-menu").bounds().size.height);
     let full = height(&mut stage);
     for _ in 0..4 {
@@ -874,7 +898,7 @@ fn a_new_chat_starts_with_the_last_pick_or_an_account_that_works() {
     stage.act(|w, cx| w.click("new-chat", cx));
     stage.signed_out(Provider::Codex);
     // The usual account is gone. The first list that arrives takes over.
-    stage.event(Event::Models(
+    stage.model_event(
         Provider::OpenCode,
         Ok(catalog(&[(
             "opencode-go/kimi-k3",
@@ -883,7 +907,7 @@ fn a_new_chat_starts_with_the_last_pick_or_an_account_that_works() {
             &["default"],
             false,
         )])),
-    ));
+    );
     assert_eq!(chosen(&mut stage).model, "opencode-go/kimi-k3");
     stage.catalogs();
     stage.act(|w, cx| w.click("model-picker", cx));
@@ -905,16 +929,24 @@ fn an_account_connects_from_the_model_menu_and_reports_each_step() {
     stage.act(|w, cx| w.click("new-chat", cx));
     stage.act(|w, cx| w.click("model-picker", cx));
     assert!(!stage.has("pick-model-Claude-0"));
-    stage.sent();
+    let before = stage
+        .sent()
+        .into_iter()
+        .find_map(|r| match r {
+            Request::Models(Provider::Claude, id) => Some(id),
+            _ => None,
+        })
+        .unwrap();
     stage.act(|w, cx| w.click("connect-model-Claude", cx));
     assert!(stage.has("usage") && !stage.has("model-menu"));
-    assert!(matches!(
-        stage.sent().as_slice(),
-        [Request::Connect(Provider::Claude)]
-    ));
+    let sent = stage.sent();
+    let [Request::Connect(Provider::Claude, id)] = sent.as_slice() else {
+        panic!("Expected a single Claude login")
+    };
     let page = |url: &str| {
         Event::Connect(
             Provider::Claude,
+            *id,
             Step::Page {
                 url: url.into(),
                 code: None,
@@ -929,20 +961,37 @@ fn an_account_connects_from_the_model_menu_and_reports_each_step() {
     });
     assert!(matches!(
         stage.sent().as_slice(),
-        [Request::ConnectReply(Provider::Claude, Reply::Code(code))] if code == "fixture-code"
+        [Request::ConnectReply(Provider::Claude, current, Reply::Code(code))] if current == id && code == "fixture-code"
     ));
     // Closing the panel does not end the sign-in. Its success reads the list.
     stage.act(|w, cx| w.press("escape", cx));
     assert!(!stage.has("usage"));
-    stage.event(Event::Connect(Provider::Claude, Step::Done));
-    // The menu had asked before the sign-in. That answer is out of date.
-    let asked = |stage: &mut Stage| {
-        let list = |r: &Request| matches!(r, Request::Models(Provider::Claude));
-        stage.sent().iter().any(list)
-    };
-    assert!(!asked(&mut stage));
-    stage.signed_out(Provider::Claude);
-    assert!(asked(&mut stage));
+    stage.event(Event::Connect(Provider::Claude, *id, Step::Done));
+    // The menu had asked before the sign-in. That answer is out of date
+    // even if it arrives after the new catalog.
+    let after = stage
+        .sent()
+        .into_iter()
+        .find_map(|r| match r {
+            Request::Models(Provider::Claude, id) => Some(id),
+            _ => None,
+        })
+        .unwrap();
+    assert_ne!(before, after);
+    stage.event(Event::Models(
+        Provider::Claude,
+        after,
+        Ok(catalog(&[("active", "", "", &["high"], true)])),
+    ));
+    stage.event(Event::Models(
+        Provider::Claude,
+        before,
+        Err(crate::harness::Problem::SignedOut("previous".into())),
+    ));
+    assert_eq!(
+        stage.cx.update(|cx| models::access(Provider::Claude, cx)),
+        accounts::Access::Ready
+    );
     // A late step of a cancelled sign-in must not bring it back.
     stage.event(page("https://claude.ai/oauth/late"));
     let desk = stage.desk.clone();
@@ -994,7 +1043,7 @@ fn a_failed_turn_offers_the_sign_in_that_would_fix_it() {
         stage
             .sent()
             .iter()
-            .any(|r| matches!(r, Request::Models(Provider::Codex)))
+            .any(|r| matches!(r, Request::Models(Provider::Codex, _)))
     );
     stage.signed_out(Provider::Codex);
     stage.act(|w, cx| w.click("connect-failed", cx));
@@ -1002,7 +1051,7 @@ fn a_failed_turn_offers_the_sign_in_that_would_fix_it() {
         stage
             .sent()
             .iter()
-            .any(|r| matches!(r, Request::Connect(Provider::Codex)))
+            .any(|r| matches!(r, Request::Connect(Provider::Codex, _)))
     );
 }
 
@@ -1040,21 +1089,21 @@ fn gallery_accounts() {
     use crate::harness::{Problem, login::Step};
     let mut stage = Stage::new(1440., 900., true);
     stage.catalogs();
-    stage.event(Event::Models(
+    stage.model_event(
         Provider::OpenCode,
         Err(Problem::Missing(Provider::OpenCode)),
-    ));
+    );
     stage.signed_out(Provider::Claude);
     stage.act(|w, cx| w.click("plan-usage", cx));
     stage.shot("21-accounts");
     stage.act(|w, cx| w.click("connect-plans-Claude", cx));
-    stage.event(Event::Connect(
+    stage.login_event(
         Provider::Claude,
         Step::Page {
             url: "https://claude.ai/oauth/fixture".into(),
             code: None,
         },
-    ));
+    );
     stage.shot("22-connecting-claude");
     stage.act(|w, cx| w.press("escape", cx));
     stage.act(|w, cx| w.click("new-chat", cx));
@@ -1064,19 +1113,19 @@ fn gallery_accounts() {
     for p in Provider::ALL {
         stage.signed_out(p);
     }
-    stage.event(Event::Connect(
+    stage.login_event(
         Provider::Claude,
         Step::Failed("The sign-in took too long".into()),
-    ));
+    );
     stage.shot("24-nothing-connected");
     stage.act(|w, cx| w.click("connect-welcome-OpenCode", cx));
-    stage.event(Event::Connect(
+    stage.login_event(
         Provider::OpenCode,
         Step::Page {
             url: "https://opencode.ai/console/device?user_code=FIXT-CODE".into(),
             code: Some("FIXT-CODE".into()),
         },
-    ));
+    );
     stage.shot("25-connecting-opencode");
 }
 

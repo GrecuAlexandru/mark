@@ -13,6 +13,7 @@ use std::time::Instant;
 mod explore;
 #[path = "conversation/live.rs"]
 mod live;
+pub(in crate::ui) use live::patch;
 use live::{clock, delta};
 
 // Parsed Markdown outlives its row while it is off screen, up to this many
@@ -32,7 +33,7 @@ enum Kind {
 /// What one subagent did within a turn.
 #[derive(Clone)]
 struct Member {
-    name: String,
+    id: String,
     lines: Vec<Arc<Line>>,
 }
 
@@ -115,7 +116,7 @@ fn arrange<'a>(lines: impl Iterator<Item = &'a Arc<Line>>, whole: bool) -> Vec<B
     let mut blocks: Vec<Block> = Vec::new();
     let mut crew = None;
     for line in lines {
-        if whole && !line.agent.is_empty() {
+        if whole && !line.identity().is_empty() {
             let at = *crew.get_or_insert_with(|| {
                 blocks.push(Block::Crew(Vec::new()));
                 blocks.len() - 1
@@ -123,10 +124,10 @@ fn arrange<'a>(lines: impl Iterator<Item = &'a Arc<Line>>, whole: bool) -> Vec<B
             let Block::Crew(members) = &mut blocks[at] else {
                 unreachable!()
             };
-            match members.iter_mut().find(|m| m.name == line.agent) {
+            match members.iter_mut().find(|m| m.id == line.identity()) {
                 Some(member) => member.lines.push(line.clone()),
                 None => members.push(Member {
-                    name: line.agent.clone(),
+                    id: line.identity().to_owned(),
                     lines: vec![line.clone()],
                 }),
             }
@@ -376,7 +377,12 @@ impl Conversation {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(in crate::ui) struct Child<'a> {
+    pub(in crate::ui) id: &'a str,
+    parent: &'a str,
+    pub(in crate::ui) depth: usize,
+    pub(in crate::ui) elapsed: Option<i64>,
     pub(in crate::ui) name: &'a str,
     pub(in crate::ui) status: &'a str,
     pub(in crate::ui) assignment: &'a str,
@@ -386,9 +392,13 @@ pub(in crate::ui) struct Child<'a> {
 fn gather<'a>(lines: impl Iterator<Item = &'a Arc<Line>>) -> Vec<Child<'a>> {
     let mut list = Vec::new();
     let mut positions = HashMap::new();
-    for line in lines.filter(|l| !l.agent.is_empty()) {
-        let ix = *positions.entry(&line.agent).or_insert_with(|| {
+    for line in lines.filter(|l| !l.identity().is_empty()) {
+        let ix = *positions.entry(line.identity()).or_insert_with(|| {
             list.push(Child {
+                id: line.identity(),
+                parent: &line.parent,
+                depth: 0,
+                elapsed: None,
                 name: &line.agent,
                 status: "",
                 assignment: "",
@@ -401,6 +411,7 @@ fn gather<'a>(lines: impl Iterator<Item = &'a Arc<Line>>) -> Vec<Child<'a>> {
         // Prefer the lifecycle record to the status of an individual tool.
         if line.kind == "subagent" {
             child.lifecycle = true;
+            child.name = &line.agent;
             child.assignment = &line.title;
             child.status = &line.status;
         } else if !child.lifecycle && !line.status.is_empty() {
@@ -410,7 +421,71 @@ fn gather<'a>(lines: impl Iterator<Item = &'a Arc<Line>>) -> Vec<Child<'a>> {
     list
 }
 pub(in crate::ui) fn children(panel: &Panel) -> Vec<Child<'_>> {
-    gather(panel.timeline.iter())
+    let mut list = gather(panel.timeline.iter());
+    if panel.participants.is_empty() {
+        return list;
+    }
+    // A rollout can outlive the 600-row text window. Use the small durable
+    // participant records for its tree, and always key selection by identity.
+    let now = crate::subscriptions::now();
+    for agent in &panel.participants {
+        let child = Child {
+            id: &agent.id,
+            name: &agent.name,
+            parent: &agent.parent,
+            status: if panel.tickets.iter().any(|(id, _)| id == &agent.id) {
+                "waiting"
+            } else {
+                &agent.status
+            },
+            assignment: &agent.assignment,
+            lifecycle: true,
+            depth: 0,
+            elapsed: (agent.started > 0).then(|| {
+                agent
+                    .ended
+                    .unwrap_or(now)
+                    .saturating_sub(agent.started)
+                    .max(0)
+            }),
+        };
+        if let Some(row) = list.iter_mut().find(|c| c.id == agent.id) {
+            *row = child;
+        } else {
+            list.push(child);
+        }
+    }
+    let mut by_parent = HashMap::<&str, Vec<Child>>::new();
+    let ids = list.iter().map(|c| c.id).collect::<HashSet<_>>();
+    for &child in &list {
+        by_parent
+            .entry(if ids.contains(child.parent) {
+                child.parent
+            } else {
+                ""
+            })
+            .or_default()
+            .push(child);
+    }
+    let mut stack = by_parent.remove("").unwrap_or_default();
+    stack.reverse();
+    let mut result = Vec::with_capacity(list.len());
+    let mut seen = HashSet::new();
+    while let Some(child) = stack.pop() {
+        if !seen.insert(child.id) {
+            continue;
+        }
+        result.push(child);
+        if let Some(group) = by_parent.remove(child.id) {
+            stack.extend(group.into_iter().rev().map(|mut c| {
+                c.depth = child.depth + 1;
+                c
+            }));
+        }
+    }
+    // Cyclic or missing ancestry cannot hide a transcript.
+    result.extend(list.into_iter().filter(|c| !seen.contains(c.id)));
+    result
 }
 /// The names and states the sidebar shows for a conversation.
 pub(in crate::ui) fn crew(panel: &Panel) -> impl Iterator<Item = (&str, &'static str)> {
@@ -748,7 +823,7 @@ impl Desk {
         };
         if let Some(name) = &name
             && !name.is_empty()
-            && !panel.timeline.iter().any(|line| &line.agent == name)
+            && !children(panel).iter().any(|child| child.id == name)
         {
             return;
         }
@@ -768,7 +843,7 @@ impl Desk {
                 panel
                     .timeline
                     .iter()
-                    .filter(|line| agent.as_ref().is_none_or(|name| name == &line.agent))
+                    .filter(|line| agent.as_ref().is_none_or(|name| name == line.identity()))
                     // A provider can announce the assistant before the first token.
                     .filter(|line| {
                         !(line.kind == "assistant"
@@ -958,13 +1033,13 @@ impl Desk {
             .map(|p| {
                 children(p)
                     .iter()
-                    .map(|c| c.name.to_owned())
+                    .map(|c| c.id.to_owned())
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
         for member in members {
             let child = gather(member.lines.iter()).remove(0);
-            let ix = order.iter().position(|n| *n == member.name).unwrap_or(0);
+            let ix = order.iter().position(|n| *n == member.id).unwrap_or(0);
             let (state, color) = activity_status(child.status);
             let work = member
                 .lines
@@ -983,47 +1058,47 @@ impl Desk {
                     120,
                 ),
             };
-            let name = member.name.clone();
+            let name = child.name.to_owned();
+            let identity = member.id.clone();
             let group = SharedString::from(format!("crew-{ix}-{}", member.lines[0].key));
-            rows =
-                rows.child(
-                    row()
-                        .id(format!("inspect-agent-{ix}"))
-                        .group(group.clone())
-                        .role(Role::Button)
-                        .aria_label(format!("Open {name}"))
-                        .aria_description(state)
-                        .test_support()
-                        .tab_index(0)
-                        .h(px(ROW))
-                        .w_full()
-                        .min_w_0()
-                        .cursor_pointer()
-                        .rounded(px(4.))
-                        .focus_visible(|r| r.bg(rgb(HOVER)))
-                        .child(icon(IconName::GitFork, 14., MUTED))
-                        .child(
-                            text(first_line(&name, 40), UI, INK)
-                                .font_weight(FontWeight::MEDIUM)
+            rows = rows.child(
+                row()
+                    .id(format!("inspect-agent-{ix}"))
+                    .group(group.clone())
+                    .role(Role::Button)
+                    .aria_label(format!("Open {name}"))
+                    .aria_description(state)
+                    .test_support()
+                    .tab_index(0)
+                    .h(px(ROW))
+                    .w_full()
+                    .min_w_0()
+                    .cursor_pointer()
+                    .rounded(px(4.))
+                    .focus_visible(|r| r.bg(rgb(HOVER)))
+                    .child(icon(IconName::GitFork, 14., MUTED))
+                    .child(
+                        text(first_line(&name, 40), UI, INK)
+                            .font_weight(FontWeight::MEDIUM)
+                            .flex_shrink_0(),
+                    )
+                    .child(
+                        text(note, UI, MUTED)
+                            .min_w_0()
+                            .truncate()
+                            .group_hover(group, |s| s.text_color(rgb(BODY))),
+                    )
+                    .when(!matches!(state, "" | "Done" | "Ended"), |r| {
+                        r.child(
+                            text(state, META, if color == FOCUS { MUTED } else { color })
                                 .flex_shrink_0(),
                         )
-                        .child(
-                            text(note, UI, MUTED)
-                                .min_w_0()
-                                .truncate()
-                                .group_hover(group, |s| s.text_color(rgb(BODY))),
-                        )
-                        .when(!matches!(state, "" | "Done" | "Ended"), |r| {
-                            r.child(
-                                text(state, META, if color == FOCUS { MUTED } else { color })
-                                    .flex_shrink_0(),
-                            )
-                        })
-                        .child(icon(IconName::ChevronRight, 13., FAINT))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.choose_agent(Some(name.clone()), cx)
-                        })),
-                );
+                    })
+                    .child(icon(IconName::ChevronRight, 13., FAINT))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.choose_agent(Some(identity.clone()), cx)
+                    })),
+            );
             // A failure inside a subagent must not hide behind its row.
             for line in member
                 .lines
@@ -1281,6 +1356,21 @@ impl Desk {
                 open,
                 cx,
             ));
+        if line.kind == "visual"
+            && let Some((_, key)) = line.key.split_once('/')
+            && key.starts_with("visual-")
+        {
+            let key = key.to_owned();
+            area = area.child(
+                row().pl(px(22.)).child(
+                    action(format!("evidence-{}", line.key), "Open browser evidence")
+                        .ghost()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_evidence(key.clone(), 0, cx)
+                        })),
+                ),
+            );
+        }
         if open {
             area = area.child(self.activity_output(line, cx));
         } else if tone(&line.status) == WARN

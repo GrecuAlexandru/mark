@@ -23,6 +23,7 @@ impl Desk {
                     && !self.chat_titles.contains_key(i)
                     && !self.names.contains_key(i)
                     && self.agents.status(*i).is_none()
+                    && self.agents.panels.get(i).is_none_or(|p| p.goal.is_none())
                     && self.briefs.get(i).is_none_or(|s| s.trim().is_empty())
             })
             .map(|(i, _)| i);
@@ -128,7 +129,7 @@ initial="signal"
         .unwrap();
     cx.update_window(handle.into(), |_, window, cx| {
         // A starter fills the empty field. It never sends anything.
-        menu_pick("compose-menu", 1, window, cx);
+        menu_pick("compose-menu", 4, window, cx);
         window.press("ctrl-a", cx);
         window.input("Check the keyboard flow.", cx);
         window.press("shift-enter", cx);

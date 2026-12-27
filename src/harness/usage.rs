@@ -23,6 +23,10 @@ pub struct Usage {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Limit {
     pub provider: Provider,
+    /// Opaque identifier from the authenticated client, never a credential.
+    /// Legacy status-line snapshots and anonymous clients have no binding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
     pub window_minutes: Option<u64>,
     pub label: String,
     pub used_percent: Option<f64>,
@@ -67,6 +71,7 @@ pub(super) fn codex_limits(reply: &Value) -> Vec<Limit> {
             let window_minutes = positive(&w["windowDurationMins"]);
             limits.push(Limit {
                 provider: Provider::Codex,
+                account: None,
                 label: if window_minutes.is_none() {
                     format!("{name} · {key}")
                 } else {
@@ -104,6 +109,7 @@ pub(super) fn claude_limit(info: &Value) -> Option<Limit> {
     };
     Some(Limit {
         provider: Provider::Claude,
+        account: None,
         label: name,
         window_minutes: minutes,
         used_percent: info["utilization"]
@@ -151,6 +157,7 @@ pub(super) fn claude_report(report: &Value) -> Option<Vec<Limit>> {
             .map(|t| t.as_second());
         windows.push(Limit {
             provider: Provider::Claude,
+            account: None,
             label: name,
             window_minutes,
             resets_at,
@@ -219,6 +226,9 @@ impl Codex {
         }
         let current = self.prev.get_or_insert_with(Usage::default);
         current.compactions = Some(self.compactions.len() as u64);
+        // The last request preceded compaction. Only a new snapshot can
+        // establish how much room is available now.
+        current.context_used = None;
         current.cumulative = true;
         emit(Signal::Usage(Box::new(current.clone())));
     }
@@ -289,9 +299,6 @@ impl ClaudeStream {
 impl Claude {
     fn message(&mut self, msg: &Value, streaming: bool) {
         let Some(id) = msg["id"].as_str().filter(|id| !id.is_empty()) else {
-            if streaming {
-                self.active = None;
-            }
             return;
         };
         // One assistant envelope per content block, with placeholder output
@@ -302,9 +309,6 @@ impl Claude {
                 stream.apply(&mut self.current);
             }
             return;
-        }
-        if streaming {
-            self.active = None;
         }
         if !self.messages.insert(id.to_owned()) {
             return;
@@ -364,14 +368,26 @@ impl Claude {
                 if !self.compactions.insert(id.into()) {
                     return;
                 }
+                self.active = None;
+                self.current.context_used = None;
             }
             Some("result") => {
                 // result.usage replaces provisional whole-invocation values.
                 // modelUsage can include prior turns and subagents.
                 let usage = &v["usage"];
-                let mut input = ClaudeInput::default();
-                input.update(usage);
                 let u = &mut self.current;
+                // A partial terminal frame can correct any one bucket. Its
+                // uncached input alone cannot replace previously measured
+                // cache reads and writes.
+                let mut input = ClaudeInput {
+                    raw: u
+                        .input
+                        .and_then(|n| n.checked_sub(u.cached_input.unwrap_or_default()))
+                        .and_then(|n| n.checked_sub(u.cache_write.unwrap_or_default())),
+                    cached: u.cached_input,
+                    writes: u.cache_write,
+                };
+                input.update(usage);
                 u.input = input.total().or(u.input);
                 u.cached_input = input.cached.or(u.cached_input);
                 u.cache_write = input.writes.or(u.cache_write);

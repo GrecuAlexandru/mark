@@ -32,13 +32,20 @@ impl Reading {
     fn valid(&self, time: i64) -> bool {
         self.at <= time + 60
             && time.saturating_sub(self.at) < 86400 * 7
-            && self.value.resets_at.is_none_or(|t| t > time)
-            && self
-                .value
+            && Self::usable(&self.value, time)
+    }
+    pub fn usable(value: &Limit, time: i64) -> bool {
+        value.resets_at.is_none_or(|t| t > time)
+            && value
                 .used_percent
                 .is_none_or(|p| p.is_finite() && (0.0..=100.).contains(&p))
-            && self.value.label.len() <= 96
-            && self.value.status.len() <= 96
+            && (value.used_percent.is_some() || !value.status.trim().is_empty())
+            && value
+                .account
+                .as_ref()
+                .is_none_or(|id| !id.is_empty() && id.len() <= 128)
+            && value.label.len() <= 96
+            && value.status.len() <= 96
     }
     pub fn stale(&self, time: i64) -> bool {
         time.saturating_sub(self.at) > 900
@@ -53,13 +60,22 @@ impl Book {
         for v in values.into_iter().filter(|v| v.valid(time)) {
             if let Some(old) = self.0.iter_mut().find(|other| {
                 other.value.provider == v.value.provider
+                    && other.value.account == v.value.account
                     && other.value.window_minutes == v.value.window_minutes
                     && other.value.label == v.value.label
             }) {
                 if old.at <= v.at {
                     *old = v;
                 }
-            } else if self.0.len() < 64 {
+            } else {
+                if self.0.len() >= 64
+                    && let Some((oldest, row)) = self.0.iter().enumerate().min_by_key(|(_, r)| r.at)
+                {
+                    if row.at > v.at {
+                        continue;
+                    }
+                    self.0.swap_remove(oldest);
+                }
                 self.0.push(v);
             }
         }
@@ -70,10 +86,15 @@ impl Book {
             )
         });
     }
-    pub fn for_provider(&self, p: Provider, time: i64) -> impl Iterator<Item = &Reading> {
-        self.0
-            .iter()
-            .filter(move |r| r.value.provider == p && r.valid(time))
+    pub fn for_account<'a>(
+        &'a self,
+        p: Provider,
+        account: Option<&'a str>,
+        time: i64,
+    ) -> impl Iterator<Item = &'a Reading> {
+        self.0.iter().filter(move |r| {
+            r.value.provider == p && r.value.account.as_deref() == account && r.valid(time)
+        })
     }
     pub fn ingest(&mut self, values: Vec<Limit>, time: i64) {
         self.merge(
@@ -130,6 +151,7 @@ fn statusline(data: &serde_json::Value) -> Vec<Limit> {
                 return None;
             }
             Some(Limit {
+                account: None,
                 provider: Provider::Claude,
                 window_minutes: Some(minutes),
                 label: "Claude".into(),
@@ -155,7 +177,10 @@ pub fn record_statusline() -> Result<()> {
 }
 
 pub fn report() -> Result<()> {
-    let mut book = Book::load();
+    // A cached window cannot be attributed to whoever is signed in now
+    // without fresh identification from that client's response.
+    let mut book = Book::default();
+    let mut accounts: [Option<String>; Provider::ALL.len()] = Default::default();
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -167,21 +192,38 @@ pub fn report() -> Result<()> {
             read(Provider::OpenCode)
         )
     });
-    let mut fresh = false;
     for (p, result) in Provider::ALL.into_iter().zip([a, b, c]) {
         match result {
             Ok(rows) => {
-                fresh |= !rows.is_empty();
+                accounts[p.slot()] = rows.first().and_then(|row| row.account.clone());
                 book.ingest(rows, now());
             }
             Err(e) => eprintln!("{p:?} · Live usage unavailable · {e:#}"),
         }
     }
-    book.save()?;
+    let mut bound = book.clone();
+    bound.0.retain(|row| row.value.account.is_some());
+    if !bound.0.is_empty() {
+        bound.save()?;
+    }
     for p in Provider::ALL {
-        let mut rows = book.for_provider(p, now()).peekable();
+        let mut rows = book
+            .for_account(p, accounts[p.slot()].as_deref(), now())
+            .peekable();
         if rows.peek().is_none() {
             println!("{p:?} · no current report");
+            if p == Provider::Claude {
+                for row in Book::load().for_account(Provider::Claude, None, now()) {
+                    if let Some(pct) = row.value.used_percent {
+                        println!(
+                            "Claude · cached without account verification · {} · {pct:.1}% used · {}s ago · {}",
+                            window(&row.value),
+                            now().saturating_sub(row.at),
+                            reset(&row.value, now())
+                        );
+                    }
+                }
+            }
         }
         for row in rows {
             let item = &row.value;
@@ -200,7 +242,7 @@ pub fn report() -> Result<()> {
             );
         }
     }
-    ensure!(fresh, "No provider returned a fresh report");
+    ensure!(!book.0.is_empty(), "No provider returned a fresh report");
     Ok(())
 }
 
@@ -241,14 +283,40 @@ mod tests {
         assert_eq!(restored.0.len(), 2);
         assert_eq!(restored.0[0].at, time);
         assert_eq!(
-            restored.for_provider(Provider::Claude, time + 61).count(),
+            restored
+                .for_account(Provider::Claude, None, time + 61)
+                .count(),
             1
         );
         assert_eq!(
-            restored.for_provider(Provider::Claude, time + 9000).count(),
+            restored
+                .for_account(Provider::Claude, None, time + 9000)
+                .count(),
             0
         );
-        assert_eq!(restored.for_provider(Provider::Codex, time).count(), 0);
+        assert_eq!(restored.for_account(Provider::Codex, None, time).count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn quota_windows_do_not_cross_logins_or_adopt_unbound_legacy_data() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let time = now();
+        let mut book = Book::default();
+        for (account, percent) in [(Some("one"), 80.), (Some("two"), 3.), (None, 42.)] {
+            let mut rows = statusline(
+                &serde_json::json!({"rate_limits":{"five_hour":{"used_percentage":percent}}}),
+            );
+            rows[0].account = account.map(str::to_owned);
+            book.ingest(rows, time);
+        }
+        book.write(dir.path())?;
+        let read = Book::read(dir.path())?;
+        for (account, percent) in [(Some("one"), 80.), (Some("two"), 3.), (None, 42.)] {
+            let mut rows = read.for_account(Provider::Claude, account, time);
+            assert_eq!(rows.next().unwrap().value.used_percent, Some(percent));
+            assert!(rows.next().is_none());
+        }
         Ok(())
     }
 }

@@ -18,13 +18,15 @@ use std::{
         unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     },
     path::{Path, PathBuf},
+    sync::{Arc, Mutex, MutexGuard},
 };
 use uuid::Uuid;
 
 #[derive(Clone, Debug)]
 pub struct Store {
-    root: PathBuf,
+    pub(crate) root: PathBuf,
     storage: PathBuf,
+    turns: Arc<Mutex<crate::checkout::Cache>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -35,13 +37,13 @@ pub struct Base {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-struct Checkout {
-    root: PathBuf,
-    device: u64,
-    inode: u64,
-    head: String,
-    branch: String,
-    index: String,
+pub(crate) struct Checkout {
+    pub(crate) root: PathBuf,
+    pub(crate) device: u64,
+    pub(crate) inode: u64,
+    pub(crate) head: String,
+    pub(crate) branch: String,
+    pub(crate) index: String,
 }
 
 type Manifest = BTreeMap<String, (bool, String)>;
@@ -90,7 +92,7 @@ fn private_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn read_file(path: &Path, limit: usize) -> Result<Vec<u8>> {
+pub(crate) fn read_file(path: &Path, limit: usize) -> Result<Vec<u8>> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -104,7 +106,7 @@ fn read_file(path: &Path, limit: usize) -> Result<Vec<u8>> {
 
 // Only the journal permits replacement. A concurrent capture may already have
 // published the same immutable bytes; verify those rather than overwriting them.
-fn publish(path: &Path, bytes: &[u8], immutable: bool) -> Result<()> {
+pub(crate) fn publish(path: &Path, bytes: &[u8], immutable: bool) -> Result<()> {
     let parent = path.parent().context("Missing parent")?;
     if !immutable || !path.try_exists()? {
         let mut stage = tempfile::NamedTempFile::new_in(parent)?;
@@ -154,10 +156,24 @@ impl Store {
             "Keep revision storage outside the checkout"
         );
         private_dir(&storage)?;
-        for name in ["blobs", "trees", "operations"] {
+        for name in ["blobs", "trees", "operations", "checkpoints"] {
             private_dir(&storage.join(name))?;
         }
-        Ok(Self { root, storage })
+        Ok(Self {
+            root,
+            storage,
+            turns: Arc::default(),
+        })
+    }
+
+    pub(crate) fn checkpoints(&self) -> PathBuf {
+        self.storage.join("checkpoints")
+    }
+
+    pub(crate) fn turn_cache(&self) -> Result<MutexGuard<'_, crate::checkout::Cache>> {
+        self.turns
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Git review cache unavailable"))
     }
 
     fn archive(&self, files: Tree) -> Result<String> {
@@ -195,42 +211,7 @@ impl Store {
     }
 
     fn checkout(&self) -> Result<Checkout> {
-        let root = &self.root;
-        let metadata = Dir::open(root)?.0.metadata()?;
-        let git_dir = PathBuf::from(git_text(root, &["rev-parse", "--absolute-git-dir"])?);
-        for marker in [
-            "index.lock",
-            "HEAD.lock",
-            "MERGE_HEAD",
-            "CHERRY_PICK_HEAD",
-            "REVERT_HEAD",
-            "rebase-apply",
-            "rebase-merge",
-            "sequencer",
-            "BISECT_LOG",
-        ] {
-            ensure!(
-                !git_dir.join(marker).try_exists()?,
-                "Git operation in progress: {marker}"
-            );
-        }
-        let index = git(root, &["ls-files", "--stage", "-v", "-z"])?;
-        for row in index.split(|&v| v == 0).filter(|r| !r.is_empty()) {
-            let meta = row.split(|&b| b == b'\t').next().unwrap();
-            ensure!(
-                meta.starts_with(b"H ") && meta.ends_with(b" 0"),
-                "Unmerged, sparse or assume-unchanged index entry"
-            );
-        }
-        Ok(Checkout {
-            root: root.clone(),
-            device: metadata.dev(),
-            inode: metadata.ino(),
-            branch: git_text(root, &["symbolic-ref", "HEAD"])?,
-            head: git_text(root, &["rev-parse", "--verify", "HEAD"])?,
-            // Ignore cache timestamps, but cover staged bytes, names, flags and mode.
-            index: digest(&index),
-        })
+        Ok(crate::checkout::git::anchor(&self.root)?.0)
     }
 
     fn dirty(&self) -> Result<BTreeSet<String>> {
@@ -434,6 +415,10 @@ impl Phase {
 struct Intent {
     operation: String,
     phase: Phase,
+    // Legacy operations remain restricted to main. An independently verified
+    // reverse-only change uses the exact branch pinned at the start of a turn.
+    #[serde(default)]
+    local_undo: bool,
     checkout: Checkout,
     before: String,
     after: String,
@@ -603,8 +588,8 @@ impl Store {
 
     fn ensure_checkout(&self, root: &Dir, expected: &Checkout) -> Result<()> {
         ensure!(
-            expected.branch == "refs/heads/main",
-            "Only main can be changed"
+            expected.branch.starts_with("refs/heads/"),
+            "Cannot undo on a detached HEAD"
         );
         let pinned = root.0.metadata()?;
         ensure!(
@@ -658,6 +643,14 @@ impl Store {
     // The operation contains references, never arbitrary write payloads. Rebuild
     // the plan only from verified trees even for a recovery or an undo.
     fn plan(&self, intent: &Intent) -> Result<Vec<Change>> {
+        ensure!(
+            if intent.local_undo {
+                intent.phase == Phase::Undoing
+            } else {
+                intent.checkout.branch == "refs/heads/main"
+            },
+            "This operation is not valid on the selected branch"
+        );
         let mut a = self.load(&intent.before)?;
         let mut b = self.load(&intent.after)?;
         let names = paths(&a, &b);
@@ -735,6 +728,7 @@ impl Store {
         Ok(Intent {
             operation: operation.into(),
             phase: Phase::Applying,
+            local_undo: false,
             checkout: base.checkout.clone(),
             before: base.id.clone(),
             after: id.into(),
@@ -756,10 +750,43 @@ impl Store {
         let mut intent: Intent =
             serde_json::from_slice(&read_file(&self.intent_path(operation)?, LIMIT)?)?;
         ensure!(
-            intent.operation == operation && intent.phase == Phase::Applied,
+            !intent.local_undo && intent.operation == operation && intent.phase == Phase::Applied,
             "No applied operation to undo"
         );
         intent.phase = Phase::Undoing;
+        self.execute(&root, &mut intent)
+    }
+
+    pub(crate) fn recorded(&self, operation: &str) -> Result<bool> {
+        Ok(self.intent_path(operation)?.try_exists()?)
+    }
+
+    /// A sparse, reverse-only intent. No other source file can be restored by
+    /// this journal entry, even after a crash between the two halves of a move.
+    pub(crate) fn restore_turn(
+        &self,
+        expected: &Checkout,
+        operation: String,
+        before: Tree,
+        after: Tree,
+        modes: BTreeMap<String, u32>,
+    ) -> Result<()> {
+        let root = self.lease(true)?;
+        self.idle()?;
+        ensure!(
+            !self.recorded(&operation)?,
+            "Undo has already been attempted"
+        );
+        self.ensure_checkout(&root, expected)?;
+        let mut intent = Intent {
+            operation,
+            phase: Phase::Undoing,
+            local_undo: true,
+            checkout: expected.clone(),
+            before: self.archive(before)?,
+            after: self.archive(after)?,
+            modes,
+        };
         self.execute(&root, &mut intent)
     }
 
@@ -1223,6 +1250,48 @@ mod tests {
                     if expected == "applied" { id } else { f.base.id }
                 );
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn local_move_undo_recovers_each_boundary_without_replaying_provider_work() -> Result<()> {
+        for completed in 0..=2 {
+            let f = Fixture::new()?;
+            let store = &f.store;
+            git(&store.root, &["branch", "-m", "topic"])?;
+            let index = fs::read(store.root.join(".git/index"))?;
+            fs::rename(store.root.join("file"), store.root.join("moved"))?;
+            let intent = Intent {
+                operation: f.op.clone(),
+                phase: Phase::Undoing,
+                local_undo: true,
+                checkout: store.checkout()?,
+                before: store.archive(Tree::from([("file".into(), (false, b"base".to_vec()))]))?,
+                after: store.archive(Tree::from([("moved".into(), (false, b"base".to_vec()))]))?,
+                modes: BTreeMap::from([("file".into(), 0o640), ("moved".into(), 0o640)]),
+            };
+            {
+                let lock = store.lease(true)?;
+                store.record(&intent)?;
+                for step in store.plan(&intent)?.iter().rev().take(completed) {
+                    step.replace(&lock, true)?;
+                }
+                // Crash after the intent, between endpoints or after both writes.
+            }
+            let status = if completed == 2 { "undone" } else { "applied" };
+            assert_eq!(f.reopen()?, status);
+            assert_eq!(f.reopen()?, status);
+            assert!(store.undo(&f.op).is_err());
+            let path = if completed == 2 { "file" } else { "moved" };
+            assert_eq!(fs::read(store.root.join(path))?, b"base");
+            assert_eq!(fs::metadata(store.root.join(path))?.mode() & 0o777, 0o640);
+            assert_ne!(
+                store.root.join("file").exists(),
+                store.root.join("moved").exists()
+            );
+            assert_eq!(fs::read(store.root.join(".git/index"))?, index);
+            assert_eq!(fs::read(store.root.join("owner"))?, b"unstaged");
         }
         Ok(())
     }

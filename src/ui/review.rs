@@ -34,6 +34,18 @@ impl Desk {
             } else {
                 format!("{} · {}", item.group, item.slug)
             }))
+            .when_some(item.reference.as_ref(), |el, reference| {
+                let href = reference.href.clone();
+                el.child(
+                    caption(format!(
+                        "Reference · {} · {}",
+                        reference.title, reference.provider
+                    ))
+                    .id("component-reference")
+                    .truncate()
+                    .tooltip(move |window, cx| Tooltip::new(href.clone()).build(window, cx)),
+                )
+            })
             .when(!item.description.is_empty(), |el| {
                 el.child(
                     text(item.description.clone(), READ, BODY)

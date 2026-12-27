@@ -1,6 +1,8 @@
 extern crate gpui_kit as gpui;
+mod checkout;
 mod checks;
 mod engine;
+mod extensions;
 mod flow;
 mod harness;
 mod history;
@@ -267,11 +269,14 @@ fn main() -> Result<()> {
                 | Event::Subscriptions(..)
                 | Event::Workspace { .. }
                 | Event::Replies(_)
+                | Event::Unsent(..)
                 | Event::Names(_)
                 | Event::Restored(..)
                 | Event::Flow(..)
                 | Event::Results(..)
                 | Event::Diff(..)
+                | Event::Evidence(..)
+                | Event::Checkout(..)
                 | Event::Saved(..) => {
                     continue;
                 }

@@ -22,7 +22,7 @@ fn included(id: &str) -> bool {
 fn config(cwd: &Path) -> Value {
     let rule = |action: &str, effect| json!({"action":action,"resource":"*","effect":effect});
     let mut permissions = vec![rule("*", "deny")];
-    permissions.extend(["read", "glob", "grep", "skill"].map(|tool| rule(tool, "allow")));
+    permissions.extend(["read", "glob", "grep"].map(|tool| rule(tool, "allow")));
     permissions.extend(
         [
             "edit",
@@ -35,9 +35,9 @@ fn config(cwd: &Path) -> Value {
         .map(|tool| rule(tool, "ask")),
     );
     // Project settings are off, so its instructions are named here.
-    let instructions: Vec<_> = Some(cwd.join("AGENTS.md"))
+    let instructions: Vec<_> = [cwd.join("AGENTS.md")]
         .into_iter()
-        .filter(|file| file.is_file())
+        .filter(|file| file.symlink_metadata().is_ok_and(|m| m.is_file()))
         .collect();
     json!({
         "share":"disabled",
@@ -96,16 +96,34 @@ async fn refuse(pipe: &mut Pipe, id: &Value) -> Result<()> {
         .await
 }
 
+// Error strings may include the full request, credential headers or URLs.
+// Retain only actionable meanings of known JSON-RPC and HTTP status codes.
+fn code(error: &Value) -> Option<i64> {
+    error["data"]["statusCode"]
+        .as_i64()
+        .or_else(|| error["statusCode"].as_i64())
+        .or_else(|| error["code"].as_i64())
+}
+
+fn failure(error: &Value) -> &'static str {
+    match code(error) {
+        Some(-32000 | 401) => "Sign in to OpenCode again",
+        Some(403) => "Check the selected OpenCode account and model",
+        Some(429) => "OpenCode rate limit reached. Check the reset time under Accounts",
+        Some(500..=599) => "OpenCode is temporarily unavailable",
+        Some(-32601) => "Update OpenCode to support this operation",
+        Some(-32602) => "OpenCode rejected the request. Check the selected model and session",
+        _ => "OpenCode could not complete the request. Check the connection and local changes",
+    }
+}
+
 fn outcome(mut reply: Value) -> Result<Value> {
     if let Some(error) = reply.get("error") {
         // The protocol reserves this code for a missing sign-in.
-        if error["code"] == -32000 {
-            bail!(Problem::SignedOut("Sign in to OpenCode again".into()));
+        if matches!(code(error), Some(-32000 | 401)) {
+            bail!(Problem::SignedOut(failure(error).into()));
         }
-        bail!(
-            "OpenCode: {}",
-            label(error["message"].as_str().unwrap_or("request failed"))
-        );
+        bail!("{}", failure(error));
     }
     ensure!(reply.get("result").is_some(), "Missing OpenCode result");
     Ok(reply["result"].take())
@@ -233,6 +251,8 @@ pub(super) async fn catalog(pipe: &mut Pipe, cwd: &Path) -> Result<Catalog> {
             });
         }
         Ok(Catalog {
+            // ACP model discovery has no verified account identifier.
+            account: None,
             source: format!("OpenCode {version} · Go"),
             models,
         })
@@ -311,7 +331,16 @@ pub(super) async fn run(
     emit: Sink<'_>,
     controls: &mut Controls,
 ) -> Result<()> {
+    ensure!(
+        matches!(t.options.operation, NativeOperation::Message),
+        "OpenCode does not support this operation. Nothing was sent."
+    );
     emit(Signal::Session(session.into()));
+    tokio::select! {
+        biased;
+        _ = cancel_before_start(controls, emit) => bail!("Stopped before sending"),
+        result = before_send(t, emit) => result?,
+    }
     pipe.send(
         json!({"jsonrpc":"2.0","id":PROMPT,"method":"session/prompt","params":{
         "sessionId":session,"prompt":[{"type":"text","text":t.prompt}]}}),
@@ -319,7 +348,7 @@ pub(super) async fn run(
     .await?;
     let ready = format!("OpenCode · {} · {}", t.model, t.effort);
     emit(Signal::Status(ready.clone()));
-    let mut feed = Feed::new(&t.cwd, emit);
+    let mut feed = Feed::new(&t.cwd, session, emit);
     let mut pending = Approvals::<Permission>::new();
     loop {
         let msg = tokio::select! {
@@ -335,6 +364,9 @@ pub(super) async fn run(
                     Some(Control::Steer(_)) => emit(Signal::Status(
                         "OpenCode has no verified live steering. Send a follow-up when it finishes.".into(),
                     )),
+                    Some(Control::Child { .. }) => emit(Signal::Status(
+                        "OpenCode does not expose direct control of this subagent.".into(),
+                    )),
                     Some(Control::Stop) | None => {
                         pipe.send(json!({"jsonrpc":"2.0","method":"session/cancel",
                             "params":{"sessionId":session}})).await?;
@@ -343,18 +375,25 @@ pub(super) async fn run(
                 }
                 continue;
             }
-            v = pipe.next() => v?,
+            v = pipe.read_event(!pending.pending.is_empty()) => v?,
         };
         let Some(method) = msg["method"].as_str() else {
             if msg["id"] != PROMPT {
                 continue;
             }
             let reply = outcome(msg)?;
-            feed.finish(&reply["usage"]);
+            ensure!(
+                pending.pending.is_empty(),
+                "OpenCode ended with unresolved permissions. Check the local files."
+            );
+            let completed = reply["stopReason"] == "end_turn" && feed.declined.is_empty();
+            feed.finish(&reply["usage"], completed);
+            ensure!(
+                feed.declined.is_empty(),
+                "OpenCode stopped after a tool was declined. Review the local changes before continuing."
+            );
             return match reply["stopReason"].as_str() {
                 Some("end_turn") => Ok(()),
-                // Declining a tool ends the turn. That is an answer, not a fault.
-                Some("cancelled") if !feed.declined.is_empty() => Ok(()),
                 Some("cancelled") => bail!("OpenCode stopped before it finished"),
                 Some("max_tokens") => bail!("The reply reached the model's length limit"),
                 Some("refusal") => bail!("The model declined to answer"),
@@ -368,7 +407,7 @@ pub(super) async fn run(
                     emit(Signal::Status(if retry.is_null() {
                         ready.clone()
                     } else {
-                        format!("Retrying · {}", label(string(&retry["error"]["message"])))
+                        format!("OpenCode is retrying · {}", failure(&retry["error"]))
                     }));
                 }
                 feed.update(&p["update"]);
@@ -388,85 +427,114 @@ struct Tool {
     kind: String,
     title: String,
     input: Value,
-    agent: String,
+    actor: String,
     since: Option<Instant>,
 }
 
 /// Turns session updates into the activity rows the other clients produce.
 struct Feed<'a> {
     cwd: &'a Path,
+    root: &'a str,
     emit: Sink<'a>,
     tools: HashMap<String, Tool>,
-    // The message each agent is writing. The empty name is the main agent.
+    // Key by native ID. The empty ID is the main agent.
     writing: HashMap<String, String>,
+    // ACP has no separate result text. Only the last root message still
+    // open at a verified end_turn may become a complete answer.
+    final_message: Option<String>,
     thinking: HashMap<String, (String, Instant)>,
-    children: Vec<(String, String)>,
+    children: HashMap<String, ChildSession>,
     declined: HashSet<String>,
-    compactions: u64,
+    compactions: HashSet<String>,
+}
+
+struct ChildSession {
+    name: String,
+    parent: String,
 }
 
 impl<'a> Feed<'a> {
-    fn new(cwd: &'a Path, emit: Sink<'a>) -> Self {
+    fn new(cwd: &'a Path, root: &'a str, emit: Sink<'a>) -> Self {
         Self {
             cwd,
+            root,
             emit,
             tools: HashMap::new(),
             writing: HashMap::new(),
+            final_message: None,
             thinking: HashMap::new(),
-            children: Vec::new(),
+            children: HashMap::new(),
             declined: HashSet::new(),
-            compactions: 0,
+            compactions: HashSet::new(),
         }
     }
 
-    fn row(&self, row: Activity) {
+    fn row(&self, mut row: Activity) {
+        if let Some(child) = self.children.get(&row.actor) {
+            row.agent.clone_from(&child.name);
+            row.parent.clone_from(&child.parent);
+        }
         (self.emit)(Signal::Activity(row));
     }
 
-    /// The name of the subagent an entry belongs to, or nothing for the main
-    /// agent. A subagent appears with its first entry.
-    fn agent(&mut self, holder: &Value) -> String {
-        let child = &holder["_meta"]["opencode/child-session"];
-        let Some(id) = child["id"].as_str().filter(|id| identifier(id)) else {
-            return String::new();
+    /// A malformed child envelope must never become main-session activity.
+    /// The provider's title is a label, not a way to join two agents' data.
+    fn actor(&mut self, holder: &Value) -> Option<String> {
+        let Some(child) = holder["_meta"].get("opencode/child-session") else {
+            return Some(String::new());
         };
-        if let Some((_, name)) = self.children.iter().find(|(known, _)| known == id) {
-            return name.clone();
+        let id = child["id"]
+            .as_str()
+            .filter(|id| *id != self.root && identifier(id))?;
+        let parent = child["parentID"]
+            .as_str()
+            .filter(|p| *p != id && identifier(p))?;
+        let parent = if parent == self.root { "" } else { parent };
+        if let Some(known) = self.children.get(id) {
+            return (known.parent == parent).then(|| id.into());
         }
-        let title = label(child["title"].as_str().unwrap_or("Subagent"));
-        let taken = |name: &String| self.children.iter().any(|(_, used)| used == name);
-        // Two subagents can be given the same task.
-        let name = std::iter::once(title.clone())
-            .chain((2..).map(|n| format!("{title} {n}")))
-            .find(|name| !taken(name))
-            .unwrap();
-        let task = self
-            .tools
-            .values()
-            .find(|t| t.name == "subagent" && label(string(&t.input["description"])) == title)
-            .map(|t| label(string(&t.input["prompt"])))
-            .unwrap_or_default();
-        self.children.push((id.into(), name.clone()));
+        // A nested agent can speak before its parent. Retain its parent ID
+        // but never introduce a cycle if the parent arrives later.
+        let mut ancestor = parent;
+        while let Some(known) = self.children.get(ancestor) {
+            if known.parent == id {
+                return None;
+            }
+            ancestor = &known.parent;
+        }
+        let name = label(
+            child["title"]
+                .as_str()
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or(id),
+        );
+        self.children.insert(
+            id.into(),
+            ChildSession {
+                name: name.clone(),
+                parent: parent.into(),
+            },
+        );
         self.row(Activity {
             key: format!("agent/{id}"),
             kind: "subagent".into(),
-            title: if task.is_empty() {
-                "Subagent".into()
-            } else {
-                format!("Subagent · {task}")
-            },
-            agent: name.clone(),
+            title: format!("Subagent · {name}"),
+            actor: id.into(),
             status: "running".into(),
             ..Default::default()
         });
-        name
+        Some(id.into())
     }
 
     /// Close what this agent was writing or thinking.
     fn settle(&mut self, agent: &str) {
+        if agent.is_empty() {
+            self.final_message = None;
+        }
         if let Some(key) = self.writing.remove(agent) {
             self.row(Activity {
                 key,
+                actor: agent.into(),
                 status: "done".into(),
                 ..Default::default()
             });
@@ -474,25 +542,39 @@ impl<'a> Feed<'a> {
         if let Some((key, since)) = self.thinking.remove(agent)
             && let Some(row) = thought(key, agent, since)
         {
-            self.row(row);
+            self.row(Activity {
+                actor: agent.into(),
+                ..row
+            });
         }
     }
 
     fn update(&mut self, u: &Value) {
-        let agent = self.agent(u);
+        let Some(agent) = self.actor(u) else { return };
         let id = string(&u["messageId"]);
         match string(&u["sessionUpdate"]) {
             "agent_message_chunk" if u["content"]["type"] == "text" => {
                 let text = string(&u["content"]["text"]);
-                let key = format!("message/{id}");
+                let key = format!("message/{agent}/{id}");
                 if text.is_empty() {
                     return;
                 }
                 if self.writing.get(&agent) != Some(&key) {
                     self.settle(&agent);
+                    if agent.is_empty() && !id.is_empty() {
+                        self.final_message = Some(String::new());
+                    }
                     self.writing.insert(agent.clone(), key.clone());
                 }
                 if agent.is_empty() {
+                    if let Some(message) = &mut self.final_message {
+                        if message.len().saturating_add(text.len()) <= 1_000_000 {
+                            message.push_str(text);
+                        } else {
+                            // Never promote a clipped prefix to a goal result.
+                            self.final_message = None;
+                        }
+                    }
                     (self.emit)(Signal::Text(text.into()));
                 }
                 self.row(Activity {
@@ -500,7 +582,7 @@ impl<'a> Feed<'a> {
                     kind: "assistant".into(),
                     title: "OpenCode".into(),
                     text: text.into(),
-                    agent,
+                    actor: agent,
                     status: "streaming".into(),
                     append: true,
                     ..Default::default()
@@ -509,7 +591,7 @@ impl<'a> Feed<'a> {
             // These chunks are the model's own reasoning, not a summary made
             // for a reader. Only their duration is kept.
             "agent_thought_chunk" => {
-                let key = format!("thought/{id}");
+                let key = format!("thought/{agent}/{id}");
                 if self.thinking.get(&agent).is_none_or(|(k, _)| *k != key) {
                     self.settle(&agent);
                     self.thinking.insert(agent, (key, Instant::now()));
@@ -519,7 +601,7 @@ impl<'a> Feed<'a> {
                 self.settle(&agent);
                 self.tool(u, agent);
             }
-            "usage_update" => {
+            "usage_update" if agent.is_empty() => {
                 let used = u["used"].as_u64();
                 (self.emit)(Signal::Usage(Box::new(Usage {
                     context_used: used,
@@ -528,9 +610,12 @@ impl<'a> Feed<'a> {
                 })));
             }
             "compaction_update" if agent.is_empty() && u["status"] == "completed" => {
-                self.compactions += 1;
+                let id = string(&u["compactionId"]);
+                if id.is_empty() || !self.compactions.insert(id.into()) {
+                    return;
+                }
                 (self.emit)(Signal::Usage(Box::new(Usage {
-                    compactions: Some(self.compactions),
+                    compactions: Some(self.compactions.len() as u64),
                     ..Default::default()
                 })));
             }
@@ -540,7 +625,11 @@ impl<'a> Feed<'a> {
 
     /// Later updates only carry what changed.
     fn learn(&mut self, u: &Value, agent: String) -> String {
-        let id = string(&u["toolCallId"]).to_owned();
+        let raw_id = string(&u["toolCallId"]);
+        if raw_id.is_empty() || raw_id.len() > 512 {
+            return String::new();
+        }
+        let id = format!("{agent}/{raw_id}");
         let tool = self.tools.entry(id.clone()).or_default();
         for (field, key) in [
             (&mut tool.name, "name"),
@@ -554,7 +643,7 @@ impl<'a> Feed<'a> {
         if u["rawInput"].as_object().is_some_and(|o| !o.is_empty()) {
             tool.input = u["rawInput"].clone();
         }
-        tool.agent = agent;
+        tool.actor = agent;
         id
     }
 
@@ -595,7 +684,7 @@ impl<'a> Feed<'a> {
             .collect();
         let mut row = Activity {
             key: format!("tool/{id}"),
-            agent: tool.agent.clone(),
+            actor: tool.actor.clone(),
             status: match state {
                 "in_progress" => "running",
                 "completed" => "done",
@@ -612,8 +701,15 @@ impl<'a> Feed<'a> {
             .collect::<Vec<_>>()
             .join(", ");
         let (kind, title) = match (tool.name.as_str(), tool.kind.as_str()) {
-            // The subagent has a row of its own.
-            ("subagent", _) if state != "failed" => return,
+            // A parent tool result is separate from the child's session.
+            // ACP does not guarantee a one-to-one mapping by description.
+            ("subagent", _) => {
+                row.text = claude::display_text(&texts.join("\n"));
+                (
+                    "tool",
+                    format!("Delegate · {}", label(string(&input["description"]))),
+                )
+            }
             ("shell", _) | (_, "execute") => {
                 row.cwd = string(&input["cwd"]).into();
                 let exit = u["rawOutput"]["metadata"]["exit"].as_i64();
@@ -685,8 +781,13 @@ impl<'a> Feed<'a> {
         pending: &mut Approvals<Permission>,
     ) -> Result<()> {
         let call = &p["toolCall"];
-        let agent = self.agent(call);
+        let Some(agent) = self.actor(call) else {
+            return refuse(pipe, id).await;
+        };
         let tool = self.learn(call, agent.clone());
+        if tool.is_empty() {
+            return refuse(pipe, id).await;
+        }
         let choice = |kind: &str| {
             array(&p["options"])
                 .iter()
@@ -750,12 +851,13 @@ impl<'a> Feed<'a> {
             .answer(pipe, false)
             .await;
         };
-        let who = if agent.is_empty() {
-            String::new()
-        } else {
-            format!("Subagent {agent}\n")
-        };
-        pending.ask(
+        let who = self
+            .children
+            .get(&agent)
+            .map(|child| format!("Subagent {} · {agent}\n", child.name))
+            .unwrap_or_default();
+        pending.ask_for(
+            agent,
             id.to_string(),
             format!("{who}{question}\n{detail}"),
             Permission {
@@ -768,30 +870,39 @@ impl<'a> Feed<'a> {
         )
     }
 
-    /// The prompt has ended, and its subagents with it.
-    fn finish(&mut self, usage: &Value) {
-        for agent in self
-            .writing
-            .keys()
-            .chain(self.thinking.keys())
-            .cloned()
-            .collect::<Vec<_>>()
-        {
-            self.settle(&agent);
-        }
-        for (id, name) in &self.children {
-            self.row(Activity {
-                key: format!("agent/{id}"),
-                kind: "subagent".into(),
-                agent: name.clone(),
-                status: "done".into(),
-                ..Default::default()
-            });
+    /// ACP only guarantees that child notifications stop when this prompt
+    /// returns. A successful parent response cannot certify a child outcome.
+    fn finish(&mut self, usage: &Value, completed: bool) {
+        if completed {
+            let answer = self.final_message.take();
+            for agent in self
+                .writing
+                .keys()
+                .chain(self.thinking.keys())
+                .cloned()
+                .collect::<Vec<_>>()
+            {
+                self.settle(&agent);
+            }
+            for id in self.children.keys() {
+                self.row(Activity {
+                    key: format!("agent/{id}"),
+                    kind: "subagent".into(),
+                    actor: id.clone(),
+                    status: "ended".into(),
+                    ..Default::default()
+                });
+            }
+            if let Some(text) = answer.filter(|s| !s.trim().is_empty()) {
+                (self.emit)(Signal::Answer(text));
+            }
         }
         // Input arrives without its cached part, and output without thinking.
         let count = |key: &str| usage[key].as_u64();
         let sum = |parts: [Option<u64>; 3]| {
-            parts[0].map(|n| n + parts[1].unwrap_or(0) + parts[2].unwrap_or(0))
+            parts[0]?
+                .checked_add(parts[1].unwrap_or(0))?
+                .checked_add(parts[2].unwrap_or(0))
         };
         if count("totalTokens").is_some() {
             (self.emit)(Signal::Usage(Box::new(Usage {
@@ -805,7 +916,7 @@ impl<'a> Feed<'a> {
                 cache_write: count("cachedWriteTokens"),
                 reasoning_output: count("thoughtTokens"),
                 total: count("totalTokens"),
-                compactions: Some(self.compactions),
+                compactions: Some(self.compactions.len() as u64),
                 ..Default::default()
             })));
         }
@@ -853,6 +964,7 @@ fn allowance(report: &Value) -> Vec<Limit> {
                 .filter(|n| (0.0..=100.0).contains(n))?;
             Some(Limit {
                 provider: Provider::OpenCode,
+                account: None,
                 window_minutes: Some(minutes),
                 label: "OpenCode".into(),
                 used_percent: Some(used),

@@ -18,6 +18,7 @@ pub(crate) type Tree = BTreeMap<String, (bool, Vec<u8>)>;
 
 pub(crate) fn allowed(path: &str) -> bool {
     if path.is_empty()
+        || crate::project::sensitive(Path::new(path))
         || path.contains('\\')
         || path.chars().any(char::is_control)
         || path.split('/').any(|p| matches!(p, "" | "." | ".."))

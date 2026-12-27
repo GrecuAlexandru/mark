@@ -1,5 +1,5 @@
-//! The model menu. Lists are read in the background and kept between runs, so
-//! the menu opens complete. A choice changes only the next explicit send, and
+//! The model menu. Cached lists are visible only after a live client check
+//! identifies the same account. A choice changes only the next explicit send, and
 //! a lookup never transmits the message.
 use super::accounts::{Access, account_name};
 use super::*;
@@ -10,6 +10,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use uuid::Uuid;
 
 const COUNT: usize = Provider::ALL.len();
 // A list this recent is shown without asking the client again.
@@ -65,7 +66,12 @@ pub(super) struct Catalogs {
     lists: [Option<Catalog>; COUNT],
     read_at: [i64; COUNT],
     problems: [Option<Problem>; COUNT],
-    loading: [bool; COUNT],
+    loading: [Option<Uuid>; COUNT],
+    account: [Option<String>; COUNT],
+    // A previous list stays out of the menu until a fresh response from
+    // this provider confirms the same login.
+    cached: [Option<Entry>; COUNT],
+    remembered: Option<Choice>,
     // The answer on its way may predate a sign-in, so ask once more.
     again: [bool; COUNT],
     last: Option<Choice>,
@@ -75,6 +81,81 @@ pub(super) struct Catalogs {
 }
 impl Global for Catalogs {}
 impl Catalogs {
+    fn invalidate(&mut self, p: Provider) {
+        let i = p.slot();
+        self.lists[i] = None;
+        self.account[i] = None;
+        self.read_at[i] = 0;
+        self.problems[i] = None;
+        self.loading[i] = None;
+        self.again[i] = false;
+        self.cached[i] = None;
+        if self
+            .last
+            .as_ref()
+            .is_some_and(|choice| choice.provider == p)
+        {
+            self.last = None;
+        }
+        if self
+            .remembered
+            .as_ref()
+            .is_some_and(|choice| choice.provider == p)
+        {
+            self.remembered = None;
+        }
+    }
+
+    fn bind(&mut self, p: Provider, account: Option<String>) {
+        let i = p.slot();
+        if self.account[i] != account && (self.lists[i].is_some() || self.account[i].is_some()) {
+            self.invalidate(p);
+        }
+        self.account[i] = account;
+        let Some(identity) = &self.account[i] else {
+            return;
+        };
+        let Some(saved) = self.cached[i].take() else {
+            return;
+        };
+        if saved.account.as_ref() != Some(identity) {
+            if self.remembered.as_ref().is_some_and(|c| c.provider == p) {
+                self.remembered = None;
+            }
+            return;
+        }
+        if self.last.is_none() && self.remembered.as_ref().is_some_and(|c| c.provider == p) {
+            self.last = self.remembered.take();
+        }
+        if self.lists[i].is_none() {
+            self.read_at[i] = saved.at;
+            self.lists[i] = Some(Catalog {
+                account: saved.account,
+                source: saved.source,
+                models: saved.models,
+            });
+        }
+    }
+
+    fn request(&mut self, p: Provider, tx: &Handle) {
+        let i = p.slot();
+        if self.loading[i].is_some() {
+            self.again[i] = true;
+            return;
+        }
+        let id = Uuid::new_v4();
+        let sent = tx.send(Request::Models(p, id)).is_ok();
+        self.loading[i] = sent.then_some(id);
+        if !sent {
+            self.problems[i] = Some(Problem::Other("The workspace has stopped".into()));
+        }
+    }
+
+    #[cfg(all(test, feature = "ui-tests"))]
+    pub(super) fn fixture_request(&mut self, p: Provider) -> Uuid {
+        *self.loading[p.slot()].get_or_insert_with(Uuid::new_v4)
+    }
+
     fn models(&self, p: Provider) -> &[Model] {
         self.lists[p.slot()]
             .as_ref()
@@ -107,12 +188,17 @@ impl Catalogs {
             return;
         };
         let saved = Saved {
-            last: self.last.clone(),
+            last: self
+                .last
+                .clone()
+                .filter(|c| self.account[c.provider.slot()].is_some()),
             lists: Provider::ALL
                 .into_iter()
                 .filter_map(|p| {
                     let list = self.lists[p.slot()].as_ref()?;
+                    let account = list.account.clone()?;
                     Some(Entry {
+                        account: Some(account),
                         provider: p,
                         source: list.source.clone(),
                         models: list.models.clone(),
@@ -139,6 +225,8 @@ impl Catalogs {
 
 #[derive(Serialize, Deserialize)]
 struct Entry {
+    #[serde(default)]
+    account: Option<String>,
     provider: Provider,
     source: String,
     models: Vec<Model>,
@@ -150,7 +238,8 @@ struct Saved {
     lists: Vec<Entry>,
 }
 
-/// Offer the previous lists at once. The first idle second checks them again.
+/// Read cached lists without identifying a user from cache data. Either
+/// live catalog discovery or the first quota poll can verify a binding.
 pub(super) fn restore(cx: &mut App) {
     let path = crate::history::private_dir("XDG_CACHE_HOME", ".cache")
         .ok()
@@ -160,55 +249,91 @@ pub(super) fn restore(cx: &mut App) {
         ..Default::default()
     });
     let task = cx.background_executor().spawn(async move {
-        let raw = std::fs::read(path?).ok()?;
+        use std::{io::Read, os::unix::fs::OpenOptionsExt};
+        let file = std::fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path?)
+            .ok()?;
+        if !file.metadata().ok()?.is_file() {
+            return None;
+        }
         // An older format reads as no list at all.
-        serde_json::from_slice::<Saved>(&raw).ok()
+        serde_json::from_reader::<_, Saved>(file.take(2 * 1024 * 1024)).ok()
     });
     cx.spawn(async move |cx| {
         let saved = task.await.unwrap_or_default();
         cx.update(|cx| {
-            let mut known = Vec::new();
             let catalogs = cx.global_mut::<Catalogs>();
             catalogs.restored = true;
-            if catalogs.last.is_none() {
-                catalogs.last = saved.last;
-            }
+            catalogs.remembered = saved.last;
             for entry in saved.lists {
-                let ix = entry.provider.slot();
-                if catalogs.lists[ix].is_none() && catalogs.problems[ix].is_none() {
-                    known.push(entry.provider);
-                    catalogs.read_at[ix] = entry.at;
-                    catalogs.lists[ix] = Some(Catalog {
-                        source: entry.source,
-                        models: entry.models,
-                    });
+                let p = entry.provider;
+                let ix = p.slot();
+                if entry.account.is_some() && catalogs.problems[ix].is_none() {
+                    catalogs.cached[ix] = Some(entry);
+                    catalogs.bind(p, catalogs.account[ix].clone());
                 }
-            }
-            for p in known {
-                insights::connected(p, true, cx);
             }
         });
     })
     .detach();
 }
 
+/// An explicit sign-in replaces every in-flight lookup for the old login.
+pub(super) fn starting_login(provider: Provider, cx: &mut App) {
+    let catalogs = cx.default_global::<Catalogs>();
+    let ix = provider.slot();
+    // Keep an existing signed-out message on the welcome page.
+    let previous = catalogs.problems[ix]
+        .take()
+        .filter(|problem| matches!(problem, Problem::Missing(_) | Problem::SignedOut(_)));
+    catalogs.invalidate(provider);
+    catalogs.problems[ix] = previous;
+    insights::connected(provider, false, None, cx);
+}
+
+pub(super) fn identified(provider: Provider, account: String, tx: &Handle, cx: &mut App) {
+    let catalogs = cx.default_global::<Catalogs>();
+    let ix = provider.slot();
+    if catalogs.account[ix].as_ref() == Some(&account) {
+        return;
+    }
+    catalogs.bind(provider, Some(account));
+    if catalogs.loading[ix].is_none()
+        && (catalogs.lists[ix].is_none() || now().saturating_sub(catalogs.read_at[ix]) > FRESH)
+    {
+        catalogs.request(provider, tx);
+    }
+}
+
 /// Returns whether this answer is already out of date.
-pub(super) fn receive(provider: Provider, result: Result<Catalog, Problem>, cx: &mut App) -> bool {
+pub(super) fn receive(
+    provider: Provider,
+    id: Uuid,
+    result: Result<Catalog, Problem>,
+    cx: &mut App,
+) -> bool {
     let ix = provider.slot();
     let catalogs = cx.default_global::<Catalogs>();
+    if catalogs.loading[ix] != Some(id) {
+        return false;
+    }
     if std::mem::take(&mut catalogs.again[ix]) {
-        catalogs.loading[ix] = false;
+        catalogs.loading[ix] = None;
         return true;
     }
+    let account = result.as_ref().ok().and_then(|list| list.account.clone());
     let connected = match &result {
         Ok(_) => Some(true),
         Err(Problem::Missing(_) | Problem::SignedOut(_)) => Some(false),
         Err(Problem::Other(_)) => None,
     };
     cx.update_global::<Catalogs, _>(|catalogs, cx| {
-        catalogs.loading[ix] = false;
+        catalogs.loading[ix] = None;
         match result {
             Ok(list) => {
+                catalogs.bind(provider, list.account.clone());
                 catalogs.problems[ix] = None;
                 catalogs.read_at[ix] = now();
                 catalogs.lists[ix] = Some(list);
@@ -216,7 +341,7 @@ pub(super) fn receive(provider: Provider, result: Result<Catalog, Problem>, cx: 
             Err(problem) => {
                 if connected == Some(false) {
                     // Nothing that this account offered can be used now.
-                    catalogs.lists[ix] = None;
+                    catalogs.invalidate(provider);
                 }
                 catalogs.problems[ix] = Some(problem);
             }
@@ -226,7 +351,7 @@ pub(super) fn receive(provider: Provider, result: Result<Catalog, Problem>, cx: 
         }
     });
     if let Some(connected) = connected {
-        insights::connected(provider, connected, cx);
+        insights::connected(provider, connected, account, cx);
     }
     false
 }
@@ -413,26 +538,22 @@ impl Desk {
     /// Read the lists that are missing or old, or all of them with `force`.
     pub(super) fn fetch_models(&mut self, force: bool, cx: &mut Context<Self>) {
         for provider in Provider::ALL {
+            if accounts::signing_in(provider, cx) {
+                continue;
+            }
             let catalogs = cx.default_global::<Catalogs>();
             let ix = provider.slot();
-            let stale = catalogs.lists[ix].is_none() || now() - catalogs.read_at[ix] > FRESH;
-            if !catalogs.loading[ix] && (force || stale) {
+            let stale =
+                catalogs.lists[ix].is_none() || now().saturating_sub(catalogs.read_at[ix]) > FRESH;
+            if catalogs.loading[ix].is_none() && (force || stale) {
                 self.fetch_model_list(provider, cx);
             }
         }
     }
     /// Ask one client again, even while an earlier answer is on its way.
     pub(super) fn fetch_model_list(&mut self, provider: Provider, cx: &mut Context<Self>) {
-        let ix = provider.slot();
-        let catalogs = cx.default_global::<Catalogs>();
-        if catalogs.loading[ix] {
-            catalogs.again[ix] = true;
-            return;
-        }
-        let sent = self.tx.send(Request::Models(provider)).is_ok();
-        catalogs.loading[ix] = sent;
-        if !sent {
-            catalogs.problems[ix] = Some(Problem::Other("The workspace has stopped".into()));
+        if !accounts::signing_in(provider, cx) {
+            cx.default_global::<Catalogs>().request(provider, &self.tx);
         }
         cx.notify();
     }
@@ -536,6 +657,9 @@ impl Desk {
     }
 
     fn choose(&mut self, choice: Choice, cx: &mut Context<Self>) {
+        if self.agents.provider(self.index) != choice.provider {
+            self.extensions = Default::default();
+        }
         self.agents.set_provider(self.index, choice.provider);
         self.models.picked.insert(self.index);
         self.models.choices.insert(self.index, choice.clone());
@@ -764,6 +888,13 @@ impl Desk {
             .is_some_and(|p| p != provider);
         let note = match &access {
             Access::Ready if elsewhere => Some("Starts a new session".to_owned()),
+            Access::Ready
+                if cx
+                    .try_global::<Catalogs>()
+                    .is_some_and(|lists| lists.problems[provider.slot()].is_some()) =>
+            {
+                Some("Last known models".to_owned())
+            }
             Access::Unknown => Some("Reading models".into()),
             Access::Trouble(reason) => Some(reason.clone()),
             _ => None,
@@ -901,7 +1032,7 @@ impl Desk {
         }
         let loading = cx
             .try_global::<Catalogs>()
-            .is_some_and(|c| c.loading.contains(&true));
+            .is_some_and(|c| c.loading.iter().any(Option::is_some));
         surface()
             .id("model-menu")
             .w(px(WIDTH))
@@ -1002,6 +1133,37 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn only_a_matching_live_identity_unlocks_cached_models_and_preferences() {
+        let p = Provider::Claude;
+        let i = p.slot();
+        let old = Choice {
+            provider: p,
+            model: "previous".into(),
+            effort: "high".into(),
+        };
+        for account in ["old", "new"] {
+            let mut catalogs = Catalogs {
+                remembered: Some(old.clone()),
+                ..Default::default()
+            };
+            catalogs.cached[i] = Some(Entry {
+                account: Some("old".into()),
+                provider: p,
+                source: "fixture".into(),
+                models: vec![model("previous", &["high"])],
+                at: now(),
+            });
+            catalogs.bind(p, None);
+            assert!(catalogs.models(p).is_empty() && catalogs.last.is_none());
+            catalogs.bind(p, Some(account.into()));
+            assert_eq!(catalogs.usable(&old).is_some(), account == "old");
+            assert_eq!(catalogs.last.is_some(), account == "old");
+            catalogs.bind(p, Some("another".into()));
+            assert!(catalogs.models(p).is_empty() && catalogs.last.is_none());
+        }
+    }
+
+    #[::core::prelude::v1::test]
     fn a_failed_check_keeps_the_list_and_a_lost_sign_in_does_not_offer_it() {
         let mut catalogs = Catalogs::default();
         let p = Provider::Claude;
@@ -1009,6 +1171,7 @@ mod tests {
         catalogs.problems[p.slot()] = Some(Problem::Other("offline".into()));
         assert!(matches!(catalogs.access(p), Access::Trouble(_)));
         catalogs.lists[p.slot()] = Some(Catalog {
+            account: None,
             source: "Fixture".into(),
             models: vec![model("claude-opus-5-6", &["low", "high"])],
         });

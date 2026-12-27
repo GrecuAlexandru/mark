@@ -140,7 +140,7 @@ pub(super) fn delta((added, removed): (usize, usize)) -> Option<Div> {
 }
 
 /// A patch as selectable text. The signs keep their meaning without color.
-pub(super) fn patch(id: String, body: &str) -> SelectableText {
+pub(in crate::ui) fn patch(id: String, body: &str) -> SelectableText {
     let mut highlights = Vec::new();
     let mut start = 0;
     for line in body.split_inclusive('\n') {

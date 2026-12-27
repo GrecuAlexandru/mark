@@ -15,6 +15,9 @@ pub struct Metrics {
     /// Unicode scalar values actually received as main assistant text.
     /// This counter never contributes to the provider's token ledger.
     pub visible_chars: u64,
+    /// True between a resume/compaction and the next context report.
+    /// The previous reading remains inspectable, marked as stale.
+    pub context_stale: bool,
     cursor: Usage,
 }
 
@@ -31,6 +34,7 @@ impl Metrics {
         self.first_text_ms = None;
         self.visible_chars = 0;
         self.last = Usage::default();
+        self.context_stale = resume && self.total.context_used.is_some();
         if !resume {
             self.cursor = Usage::default();
             self.total.context_used = None;
@@ -46,7 +50,9 @@ impl Metrics {
     /// An owner-requested visual review starts a separate client thread.
     /// Its tokens count once, while the parent keeps its context and resume cursor.
     pub fn start_review(&mut self) -> Clock {
+        let previous = self.context_stale;
         let mut clock = self.start(true);
+        self.context_stale = previous;
         clock.baseline = Usage::default();
         clock.independent = true;
         clock
@@ -136,11 +142,18 @@ impl Metrics {
         counter!(cache_write, usage.cumulative);
         counter!(reasoning_output, usage.cumulative);
         counter!(total, usage.cumulative);
-        counter!(compactions, false);
+        if usage.compactions > self.last.compactions {
+            if usage.compactions.unwrap_or_default() > 0 && !clock.independent {
+                self.context_stale = self.total.context_used.is_some();
+                self.last.context_used = None;
+            }
+            counter!(compactions, false);
+        }
         if usage.context_used.is_some() {
             self.last.context_used = usage.context_used;
             if !clock.independent {
                 self.total.context_used = usage.context_used;
+                self.context_stale = false;
             }
         }
         if usage.context_limit.is_some() {
@@ -175,6 +188,43 @@ mod tests {
         assert_eq!(m.total.total, Some(1350));
         assert_eq!(m.last.total, Some(50));
         assert_eq!(m.total.context_used, Some(620));
+    }
+    #[test]
+    fn compaction_and_interrupted_resume_wait_for_fresh_context() {
+        let mut m = Metrics::default();
+        let first = m.start(false);
+        m.report(&first, &report(90, 8, true));
+        assert!(!m.context_stale);
+        let compact = Usage {
+            compactions: Some(2),
+            ..Default::default()
+        };
+        m.report(&first, &compact);
+        m.report(&first, &compact);
+        assert!(m.context_stale);
+        assert_eq!(m.last.context_used, None);
+        assert_eq!(m.total.context_used, Some(90));
+        m.report(
+            &first,
+            &Usage {
+                context_used: Some(10),
+                ..report(100, 10, true)
+            },
+        );
+        assert!(!m.context_stale);
+        assert_eq!(m.total.compactions, Some(2));
+        assert_eq!(m.total.context_used, Some(10));
+        m.start_review();
+        assert!(!m.context_stale);
+        m.start(true);
+        assert!(m.context_stale);
+        let mut reopened: Metrics =
+            serde_json::from_slice(&serde_json::to_vec(&m).unwrap()).unwrap();
+        assert!(reopened.context_stale);
+        let next = reopened.start(true);
+        reopened.report(&next, &report(120, 22, true));
+        assert!(!reopened.context_stale);
+        assert_eq!(reopened.total.total, Some(142));
     }
     use super::*;
     fn report(input: u64, output: u64, cumulative: bool) -> Usage {

@@ -10,6 +10,7 @@ pub(super) fn count_label(n: usize, noun: &str) -> String {
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) enum Confirm {
+    Compact,
     Inspect(String),
     Check(String),
     Undo,
@@ -40,11 +41,18 @@ pub(super) struct Shape<'a> {
     can: [bool; 7],
     approval: Option<&'a (String, String)>,
     pending: Option<&'a String>,
+    participants: &'a [crate::flow::Participant],
+    tickets: &'a [(String, String)],
+    scheduled: bool,
+    uncertain: bool,
+    can_compact: bool,
+    goal: Option<&'a crate::engine::goals::Goal>,
+    goal_running: bool,
     workspace: Option<&'a String>,
     revisions: Vec<(&'a str, bool)>,
     choice: Option<&'a crate::flow::Choice>,
     provider: Option<Provider>,
-    visual: Option<&'a String>,
+    visual: Option<(&'a String, bool)>,
     empty: bool,
     metered: bool,
 }
@@ -64,6 +72,13 @@ impl<'a> Shape<'a> {
             ],
             approval: p.approval.as_ref(),
             pending: p.pending.as_ref(),
+            participants: &p.participants,
+            tickets: &p.tickets,
+            scheduled: p.scheduled,
+            uncertain: p.uncertain,
+            can_compact: p.can_compact,
+            goal: p.goal.as_deref(),
+            goal_running: p.goal_running,
             workspace: p.workspace.as_ref(),
             revisions: p
                 .revisions
@@ -72,7 +87,7 @@ impl<'a> Shape<'a> {
                 .collect(),
             choice: p.choice.as_ref(),
             provider: p.provider,
-            visual: p.visual.as_ref().map(|v| &v.ids[1]),
+            visual: p.visual.as_ref().map(|v| (&v.ids[1], v.historical())),
             empty: p.timeline.is_empty(),
             metered: p.metrics.is_some(),
         }
@@ -288,7 +303,9 @@ impl Desk {
                 // Archived, or replaced by a new task.
                 self.agents.thread = Conversation::default();
             } else if self.agents.thread.agent.as_ref().is_some_and(|agent| {
-                !agent.is_empty() && !panel.timeline.iter().any(|line| &line.agent == agent)
+                !agent.is_empty()
+                    && !panel.participants.iter().any(|child| &child.id == agent)
+                    && !panel.timeline.iter().any(|line| line.identity() == agent)
             }) {
                 self.agents.thread.show(None);
             }
@@ -342,7 +359,8 @@ impl Desk {
     }
 
     pub(super) fn command(&mut self, action: Action, cx: &mut Context<Self>) -> bool {
-        let sent = self.tx.send(self.model_request(action)).is_ok();
+        let request = self.request_with_extension(action);
+        let sent = self.tx.send(request).is_ok();
         if !sent {
             self.agents.error = Some("The worker closed. Restart Mark to reconnect.".into());
         }
@@ -362,6 +380,10 @@ impl Desk {
 
     /// Go on typing where the conversation takes text, or keep shortcuts alive.
     pub(super) fn restore_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.goal_editor.is_some() || self.git.is_some() || self.extensions.showing() {
+            self.focus.focus(window, cx);
+            return;
+        }
         let typing = self.is_chat()
             && self.agents.confirm.is_none()
             && self.capture.is_none()
@@ -392,15 +414,16 @@ impl Desk {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let to_child = matches!(action, Action::Child(..));
         if self.command(action, cx) {
-            // Programmatic field updates do not emit InputEvent::Change.
-            if self.loaded && !self.agents.reply.read(cx).value().is_empty() {
-                self.save_reply(self.index, String::new());
-            }
+            // The worker clears the durable draft only after accepting the
+            // command. Rejected messages return through Event::Unsent.
             self.agents
                 .reply
                 .update(cx, |s, cx| s.set_value("", window, cx));
-            self.agents.thread.show(None);
+            if !to_child {
+                self.agents.thread.show(None);
+            }
             self.agents.thread.latest();
         }
     }
@@ -443,7 +466,7 @@ impl Desk {
             return;
         };
         let msg = self.agents.reply.read(cx).value().to_string();
-        if msg.trim().is_empty() && target != Followup::Resume {
+        if msg.trim().is_empty() && (target != Followup::Resume || p.uncertain) {
             return;
         }
         let action = match target {

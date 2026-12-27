@@ -61,6 +61,7 @@ fn python(script: &str, dir: &Path) -> Command {
 async fn play_as(script: &str, allow: bool, edit: impl Fn(&mut Turn)) -> (Result<()>, Vec<Signal>) {
     let dir = tempfile::tempdir().unwrap();
     let mut turn = Turn {
+        options: Default::default(),
         provider: Provider::OpenCode,
         cwd: dir.path().canonicalize().unwrap(),
         prompt: "Review".into(),
@@ -158,8 +159,13 @@ say("m2", "Done.")
     assert_eq!(shell.text, "2 failed\nExit code 101");
     let edit = find("file", "src/main.rs");
     assert_eq!(edit.text, "@@ -1 +1 @@\n-before\n+after");
-    let child = find("subagent", "Subagent · Look at the menu");
-    assert_eq!((&*child.agent, &*child.status), ("Check layout", "done"));
+    let child = find("subagent", "Subagent · Check layout");
+    assert_eq!((&*child.agent, &*child.status), ("Check layout", "ended"));
+    assert_eq!(child.actor, "ses_child");
+    assert_eq!(
+        find("tool", "Delegate · Check layout").text,
+        "Layout is fine."
+    );
     let said: Vec<_> = rows
         .iter()
         .filter(|r| r.kind == "assistant")
@@ -181,6 +187,14 @@ say("m2", "Done.")
         })
         .collect();
     assert_eq!(main, "Looking now.Done.");
+    let answers = events
+        .iter()
+        .filter_map(|s| match s {
+            Signal::Answer(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(answers, ["Done."]);
     let usage = events
         .iter()
         .rev()
@@ -203,17 +217,85 @@ say("m2", "Done.")
     );
 }
 
+#[test]
+fn nested_children_keep_their_own_ids_and_never_bill_the_parent() {
+    let events = Mutex::new(Vec::new());
+    let emit = |signal| events.lock().unwrap().push(signal);
+    let mut feed = Feed::new(Path::new("/project"), "root", &emit);
+    let child = |id: &str, parent: &str| {
+        json!({"opencode/child-session":{
+            "id":id, "parentID":parent, "title":"Review"
+        }})
+    };
+    for (id, parent) in [("inner", "outer"), ("outer", "root")] {
+        let metadata = child(id, parent);
+        feed.update(
+            &json!({"_meta":metadata, "sessionUpdate":"agent_message_chunk",
+            "messageId":"same", "content":{"type":"text","text":id}}),
+        );
+        feed.update(&json!({"_meta":metadata, "sessionUpdate":"tool_call",
+            "toolCallId":"same","name":"shell","status":"in_progress","rawInput":{"command":id}}));
+        feed.update(
+            &json!({"_meta":metadata,"sessionUpdate":"usage_update","used":999,"size":1000}),
+        );
+    }
+    for metadata in [
+        child("inner", "wrong"),
+        child("root", "inner"),
+        child("", "root"),
+    ] {
+        feed.update(
+            &json!({"_meta":metadata, "sessionUpdate":"agent_message_chunk",
+            "messageId":"same","content":{"type":"text","text":"HIDDEN"}}),
+        );
+    }
+    for _ in 0..2 {
+        feed.update(&json!({"sessionUpdate":"compaction_update","compactionId":"fixed","status":"completed"}));
+    }
+    feed.finish(
+        &json!({"totalTokens":45,"inputTokens":u64::MAX,"cachedReadTokens":2}),
+        true,
+    );
+    let events = events.into_inner().unwrap();
+    assert!(!format!("{events:?}").contains("HIDDEN"));
+    assert!(!events.iter().any(|e| matches!(e, Signal::Text(_))));
+    let list = rows(&events);
+    for (id, parent) in [("outer", ""), ("inner", "outer")] {
+        let by = |kind| {
+            list.iter()
+                .find(|row| row.actor == id && row.kind == kind && row.parent == parent)
+                .unwrap()
+        };
+        assert_eq!(by("assistant").text, id);
+        assert_eq!(by("command").title, id);
+        assert_eq!(by("subagent").status, "ended");
+    }
+    let counts = events
+        .iter()
+        .filter_map(|e| match e {
+            Signal::Usage(u) => Some((u.context_used, u.input, u.total, u.compactions)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        counts,
+        [(None, None, None, Some(1)), (None, None, Some(45), Some(1))]
+    );
+}
+
 #[tokio::test]
-async fn declining_ends_the_turn_quietly_and_unknown_requests_are_never_shown() {
+async fn declining_does_not_authorize_another_turn_and_unknown_requests_are_never_shown() {
     let denied = format!(
         r#"{READY}
 call("a", "shell", "execute")
 assert ask(7, dict(toolCallId="a", name="shell", rawInput=dict(command="rm -r build")))=="reject"
 tool("a", "failed", content=[out("Rejected")])
+say("m1", "Incomplete")
 reply(prompt, stopReason="cancelled")"#
     );
     let (result, events) = play(&denied, false).await;
-    result.unwrap();
+    assert!(result.unwrap_err().to_string().contains("declined"));
+    assert!(!events.iter().any(|e| matches!(e, Signal::Answer(_))));
     assert!(
         rows(&events)
             .iter()
@@ -235,8 +317,24 @@ assert read()["error"]["code"]==-32601
 {END}"#
     );
     let (result, events) = play(&unknown, true).await;
-    result.unwrap();
+    assert!(result.unwrap_err().to_string().contains("declined"));
     assert!(!events.iter().any(|s| matches!(s, Signal::Approval(..))));
+}
+
+#[tokio::test]
+async fn retry_events_and_failures_only_keep_allowlisted_diagnostics() {
+    let script = format!(
+        r#"{READY}
+say("m1","unfinished")
+update("session_info_update",_meta={{"opencode/retry":dict(error=dict(message="HIDDEN",statusCode=429))}})
+send(id=prompt["id"],error=dict(code=-32001,message="HIDDEN",data=dict(statusCode=429)))
+"#
+    );
+    let (result, events) = play(&script, true).await;
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("rate limit") && !error.contains("HIDDEN"));
+    assert!(!format!("{events:?}").contains("HIDDEN"));
+    assert!(!events.iter().any(|e| matches!(e, Signal::Answer(_))));
 }
 
 #[tokio::test]

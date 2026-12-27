@@ -6,13 +6,17 @@ use crate::{
     meter::Metrics,
     subscriptions::{Book, Reading, now, reset, window as period},
 };
+use uuid::Uuid;
 
 #[derive(Default)]
 pub(super) struct Accounts {
     book: Book,
     enabled: bool,
     started: bool,
-    loading: [bool; COUNT],
+    loading: [Option<Uuid>; COUNT],
+    account: [Option<String>; COUNT],
+    prior_account: [Option<String>; COUNT],
+    switched_at: [Option<i64>; COUNT],
     pending: [bool; COUNT],
     newer: [bool; COUNT],
     unavailable: [bool; COUNT],
@@ -22,6 +26,47 @@ pub(super) struct Accounts {
     connected: [Option<bool>; COUNT],
 }
 impl Accounts {
+    fn readings(&self, p: Provider, time: i64) -> impl Iterator<Item = &Reading> {
+        self.book
+            .for_account(p, self.account[p.slot()].as_deref(), time)
+    }
+
+    fn bind(&mut self, p: Provider, account: Option<String>, connected: bool) {
+        let i = p.slot();
+        let changed = self.account[i] != account;
+        if changed || !connected {
+            if let Some(identity) = &account {
+                if self.prior_account[i]
+                    .as_ref()
+                    .is_some_and(|old| old != identity)
+                {
+                    self.switched_at[i] = Some(now());
+                }
+                self.prior_account[i] = Some(identity.clone());
+            }
+            self.account[i] = account;
+            self.loading[i] = None;
+            self.pending[i] = false;
+            self.newer[i] = false;
+            // Unattributed values cannot survive a change of login.
+            self.book
+                .0
+                .retain(|r| r.value.provider != p || r.value.account.is_some());
+        }
+        if changed || self.connected[i] != Some(connected) {
+            self.connected[i] = Some(connected);
+            self.unavailable[i] = false;
+            self.failures[i] = 0;
+            // A new sign-in must get its own reading. The next watch tick
+            // coalesces this request with any refresh already in flight.
+            self.retry_after[i] = if connected && self.loading[i].is_none() {
+                now()
+            } else {
+                0
+            };
+        }
+    }
+
     fn refresh(&mut self, tx: &Handle, only: Option<Provider>) {
         if !self.enabled {
             return;
@@ -35,26 +80,56 @@ impl Accounts {
             {
                 continue;
             }
-            if self.loading[i] {
+            if self.loading[i].is_some() {
                 self.pending[i] |= only.is_some();
                 continue;
             }
             self.retry_after[i] = 0;
             self.newer[i] = false;
-            self.loading[i] = tx.send(Request::ReadLimits(p)).is_ok();
+            let id = Uuid::new_v4();
+            self.loading[i] = tx.send(Request::ReadLimits(p, id)).is_ok().then_some(id);
         }
     }
 
     fn received(
         &mut self,
-        limits: Vec<Limit>,
-        polled: Option<Provider>,
+        mut limits: Vec<Limit>,
+        polled: Option<(Provider, Uuid)>,
     ) -> (Book, Option<Provider>) {
         let mut retry = None;
         let mut stale = false;
+        let time = now();
+        limits.retain(|r| Reading::usable(r, time));
+        if let Some((provider, id)) = polled {
+            let i = provider.slot();
+            if self.loading[i] != Some(id) {
+                return (Book::default(), None);
+            }
+            if let Some(first) = limits.first() {
+                let account = first.account.clone();
+                if limits
+                    .iter()
+                    .any(|r| r.provider != provider || r.account != account)
+                    || (self.account[i].is_some() && account.is_none())
+                {
+                    limits.clear();
+                } else if self.account[i] != account {
+                    // This is a fresh, authenticated poll. A push from a
+                    // previous login must not override its new identity.
+                    self.bind(provider, account, true);
+                }
+            }
+        } else {
+            // Streamed events can still arrive from another project whose
+            // previous account has a turn in flight.
+            limits.retain(|r| {
+                let i = r.provider.slot();
+                self.connected[i] != Some(false) && self.account[i] == r.account
+            });
+        }
         for (i, p) in PROVIDERS.into_iter().enumerate() {
-            if polled == Some(p) {
-                self.loading[i] = false;
+            if polled.is_some_and(|(provider, _)| provider == p) {
+                self.loading[i] = None;
                 stale = self.newer[i];
                 if !stale {
                     self.unavailable[i] = limits.is_empty();
@@ -73,7 +148,7 @@ impl Accounts {
                 self.unavailable[i] = false;
                 self.failures[i] = 0;
                 self.retry_after[i] = 0;
-                self.newer[i] = self.loading[i];
+                self.newer[i] = self.loading[i].is_some();
             }
         }
         let mut delta = Book::default();
@@ -86,22 +161,17 @@ impl Accounts {
 }
 impl Global for Accounts {}
 pub(super) fn enable(cx: &mut App) {
+    let mut book = Book::load();
+    book.0.retain(|r| r.value.account.is_some());
     cx.set_global(Accounts {
         enabled: true,
-        book: Book::load(),
+        book,
         ..Default::default()
     });
 }
 /// A sign-in was confirmed or lost.
-pub(super) fn connected(p: Provider, yes: bool, cx: &mut App) {
-    let i = p.slot();
-    let accounts = cx.global_mut::<Accounts>();
-    if accounts.connected[i] != Some(yes) {
-        accounts.connected[i] = Some(yes);
-        accounts.unavailable[i] = false;
-        accounts.failures[i] = 0;
-        accounts.retry_after[i] = 0;
-    }
+pub(super) fn connected(p: Provider, yes: bool, account: Option<String>, cx: &mut App) {
+    cx.default_global::<Accounts>().bind(p, account, yes);
 }
 const PROVIDERS: [Provider; COUNT] = Provider::ALL;
 const COUNT: usize = Provider::ALL.len();
@@ -135,7 +205,7 @@ pub(super) fn speed(m: &Metrics) -> String {
         .filter(|v| *v != 0. || m.visible_chars == 0)
         .map(|n| format!("{n:.1} tok/s"))
         .or_else(|| m.char_speed().map(|n| format!("{n:.1} char/s")))
-        .unwrap_or_else(|| "— tok/s".into())
+        .unwrap_or_else(|| "—".into())
 }
 pub(super) fn duration(n: Option<u64>) -> String {
     match n {
@@ -280,19 +350,27 @@ impl Desk {
                                 }
                             }
                         }
-                        if let Some(book) = cache {
+                        if let Some(mut book) = cache {
                             // Reading the shared file must not repaint an
                             // unchanged title bar every ten seconds.
                             let accounts = cx.global::<Accounts>();
+                            book.0.retain(|r| r.value.account.is_some());
                             let newer = PROVIDERS.map(|p| {
-                                let at = |b: &Book| b.for_provider(p, now()).map(|r| r.at).max();
+                                let at = |b: &Book| {
+                                    b.for_account(p, accounts.account[p.slot()].as_deref(), now())
+                                        .map(|r| r.at)
+                                        .max()
+                                };
                                 let cached = at(&book);
                                 cached > at(&accounts.book) && cached.is_some()
                             });
                             if newer.contains(&true) {
                                 let accounts = cx.global_mut::<Accounts>();
                                 for (i, p) in PROVIDERS.into_iter().enumerate() {
-                                    let cached = book.for_provider(p, now()).map(|r| r.at).max();
+                                    let cached = book
+                                        .for_account(p, accounts.account[i].as_deref(), now())
+                                        .map(|r| r.at)
+                                        .max();
                                     if newer[i] && cached.is_some_and(|at| now() - at < 30) {
                                         accounts.unavailable[i] = false;
                                         accounts.failures[i] = 0;
@@ -318,11 +396,21 @@ impl Desk {
     pub(super) fn update_limits(
         tx: &Handle,
         limits: Vec<Limit>,
-        polled: Option<Provider>,
+        polled: Option<(Provider, Uuid)>,
         cx: &mut Context<Self>,
     ) {
         let accounts = cx.global_mut::<Accounts>();
-        let (delta, retry) = accounts.received(limits, polled);
+        let (mut delta, retry) = accounts.received(limits, polled);
+        delta.0.retain(|r| r.value.account.is_some());
+        let identity = polled.and_then(|(provider, _)| {
+            delta
+                .0
+                .first()?
+                .value
+                .account
+                .clone()
+                .map(|account| (provider, account))
+        });
         if accounts.enabled && !delta.0.is_empty() {
             cx.background_executor()
                 .spawn(async move {
@@ -332,6 +420,9 @@ impl Desk {
         }
         if retry.is_some() {
             Self::refresh_usage(tx, retry, cx);
+        }
+        if let Some((provider, account)) = identity {
+            models::identified(provider, account, tx, cx);
         }
     }
 
@@ -389,7 +480,7 @@ impl Desk {
                 continue;
             }
             any = true;
-            let reports = accounts.book.for_provider(p, time).collect::<Vec<_>>();
+            let reports = accounts.readings(p, time).collect::<Vec<_>>();
             let mut group = row().gap(px(6.)).child(caption(accounts::account_name(p)));
             if waiting {
                 button = button.child(group.child(caption("Signing in").text_color(rgb(BODY))));
@@ -461,6 +552,7 @@ impl Desk {
             return div();
         };
         let used = context(&m);
+        let prefix = if m.context_stale { "~" } else { "" };
         let open = self.meter_open;
         div()
             .relative()
@@ -481,13 +573,20 @@ impl Desk {
                     .hover(|r| r.bg(rgb(SELECTED)))
                     .child(match used {
                         Some(n) => row().gap(px(6.)).child(bar(used).w(px(24.))).child(figures(
-                            format!("{n:.0}%"),
-                            if n >= 80. { tone(n) } else { MUTED },
+                            format!("{prefix}{n:.0}%"),
+                            if !m.context_stale && n >= 80. {
+                                tone(n)
+                            } else {
+                                MUTED
+                            },
                         )),
                         None => row().child(icon(IconName::Gauge, 14., MUTED)),
                     })
                     .when(!open, |r| {
                         let hint = match used {
+                            Some(n) if m.context_stale => {
+                                format!("Last context report was {n:.0}%")
+                            }
                             Some(n) => format!("{n:.0}% of the context window used"),
                             None => "Conversation usage".into(),
                         };
@@ -502,11 +601,15 @@ impl Desk {
             .when(open, |el| {
                 el.child(
                     deferred(
-                        div()
-                            .absolute()
-                            .bottom(px(ROW + 6.))
-                            .right_0()
-                            .child(appear("meter-in", self.meter(&m, p.meter_at.is_some(), cx))),
+                        div().absolute().bottom(px(ROW + 6.)).right_0().child(
+                            anchored()
+                                .anchor(Anchor::BottomRight)
+                                .snap_to_window_with_margin(px(8.))
+                                .child(appear(
+                                    "meter-in",
+                                    self.meter(&m, p.meter_at.is_some(), cx),
+                                )),
+                        ),
                     )
                     .with_priority(2),
                 )
@@ -516,6 +619,15 @@ impl Desk {
     fn meter(&self, m: &Metrics, live: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let total = &m.total;
         let used = context(m);
+        let guidance = if m.context_stale {
+            Some("Last report. Waiting for fresh context usage.")
+        } else if used.is_some_and(|pct| pct >= 80.) {
+            Some(
+                "Context is filling up. Keep the next request focused. Ctrl F finds older messages after compaction.",
+            )
+        } else {
+            None
+        };
         surface()
             .id("conversation-meter")
             .test_support()
@@ -539,13 +651,24 @@ impl Desk {
                     ),
             )
             .when(used.is_some(), |el| el.child(bar(used).w_full().my_1()))
-            .child(data("Compactions", number(total.compactions)))
+            .when_some(guidance, |r, hint| {
+                r.child(caption(hint).pt_1().line_height(px(17.)))
+            })
+            .when(total.compactions.is_some_and(|n| n > 0), |r| {
+                r.child(data("Compactions", number(total.compactions)))
+            })
             .child(separator().my_2())
             .child(data("Input", exact(total.input)))
-            .child(data("Cache reads", exact(total.cached_input)))
-            .child(data("Cache writes", exact(total.cache_write)))
+            .when(total.cached_input.is_some_and(|n| n > 0), |r| {
+                r.child(data("Cache reads", exact(total.cached_input)))
+            })
+            .when(total.cache_write.is_some_and(|n| n > 0), |r| {
+                r.child(data("Cache writes", exact(total.cache_write)))
+            })
             .child(data("Output", exact(total.output)))
-            .child(data("Reasoning", exact(total.reasoning_output)))
+            .when(total.reasoning_output.is_some_and(|n| n > 0), |r| {
+                r.child(data("Reasoning", exact(total.reasoning_output)))
+            })
             .child(data("Total tokens", exact(total.total)))
             .child(separator().my_2())
             .child(data("Turns", exact(Some(m.turns))))
@@ -554,9 +677,9 @@ impl Desk {
                 duration(Some(m.elapsed_ms)),
             ))
             .child(data("First reply", duration(m.first_text_ms)))
-            .child(data("Speed", speed(m)))
+            .child(data("Turn average", speed(m)))
             .child(
-                caption("A dash means the provider has not reported a value. Speed includes tools and approvals.")
+                caption("Client time includes tools and approvals. A dash means no report.")
                     .pt_2()
                     .line_height(px(17.)),
             )
@@ -565,25 +688,47 @@ impl Desk {
     fn plan_rows(&self, ix: usize, provider: Provider, cx: &Context<Self>) -> Div {
         let accounts = cx.global::<Accounts>();
         let time = now();
+        let switch = models::access(provider, cx) == accounts::Access::Ready;
         let mut rows = column().gap_2().child(
-            self.account_head(
-                provider,
-                action(("account-page", ix), "Open plan")
-                    .ghost()
-                    .text_color(rgb(MUTED))
-                    .mr(px(-8.))
-                    .on_click(move |_, _, cx| {
-                        cx.open_url(match provider {
-                            Provider::Codex => "https://chatgpt.com/codex/settings/usage",
-                            Provider::Claude => "https://claude.ai/settings/usage",
-                            Provider::OpenCode => "https://opencode.ai/console",
-                        })
-                    }),
-            ),
+            row()
+                .child(
+                    self.account_head(
+                        provider,
+                        action(("account-page", ix), "Open plan")
+                            .ghost()
+                            .text_color(rgb(MUTED))
+                            .mr(px(-4.))
+                            .on_click(move |_, _, cx| {
+                                cx.open_url(match provider {
+                                    Provider::Codex => "https://chatgpt.com/codex/settings/usage",
+                                    Provider::Claude => "https://claude.ai/settings/usage",
+                                    Provider::OpenCode => "https://opencode.ai/console",
+                                })
+                            }),
+                    )
+                    .flex_1(),
+                )
+                .when(switch, |head| {
+                    head.child(
+                        action(("switch-account", ix), "Switch…")
+                            .ghost()
+                            .text_color(rgb(BODY))
+                            .mr(px(-8.))
+                            .on_click(
+                                cx.listener(move |this, _, w, cx| this.connect(provider, w, cx)),
+                            ),
+                    )
+                }),
         );
+        if accounts.switched_at[ix].is_some_and(|at| time.saturating_sub(at) < 120) {
+            rows = rows.child(
+                caption("Sign-in changed. Start a new session to use this account.")
+                    .line_height(px(17.)),
+            );
+        }
         let mut any = false;
         let mut latest = None;
-        for r in accounts.book.for_provider(provider, time) {
+        for r in accounts.readings(provider, time) {
             any = true;
             latest = latest.max(Some(r.at));
             let v = &r.value;
@@ -629,7 +774,7 @@ impl Desk {
         let note = match (accounts.unavailable[ix], age) {
             (true, age) => {
                 let last = age.map_or(String::new(), |age| format!("Last report {age}. "));
-                let next = if accounts.loading[ix] {
+                let next = if accounts.loading[ix].is_some() {
                     "Checking again.".into()
                 } else {
                     format!("Next check in {wait}s.")
@@ -637,7 +782,9 @@ impl Desk {
                 Some((format!("{last}{next}"), AMBER))
             }
             (false, Some(age)) => Some((format!("Updated {age}"), MUTED)),
-            (false, None) if accounts.loading[ix] => Some(("Reading usage".into(), MUTED)),
+            (false, None) if accounts.loading[ix].is_some() => {
+                Some(("Reading usage".into(), MUTED))
+            }
             (false, None) => None,
         };
         rows.when(!any && note.is_none(), |r| {
@@ -647,7 +794,7 @@ impl Desk {
     }
 
     fn plans(&self, tall: f32, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let loading = cx.global::<Accounts>().loading.contains(&true);
+        let loading = cx.global::<Accounts>().loading.iter().any(Option::is_some);
         let mut list = column()
             .id("accounts")
             .gap_3()
@@ -690,6 +837,61 @@ impl Desk {
 mod tests {
     use super::*;
     #[::core::prelude::v1::test]
+    fn account_switch_rejects_late_pushes_and_previous_login_polls() {
+        let mut accounts = Accounts {
+            enabled: true,
+            ..Default::default()
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let p = Provider::Claude;
+        let quota = |id: &str, used| {
+            vec![Limit {
+                account: Some(id.into()),
+                provider: p,
+                label: "Claude".into(),
+                window_minutes: Some(300),
+                used_percent: Some(used),
+                resets_at: None,
+                status: String::new(),
+            }]
+        };
+        let mut poll = |accounts: &mut Accounts| {
+            accounts.refresh(&tx, Some(p));
+            let Request::ReadLimits(provider, id) = rx.try_recv().unwrap() else {
+                panic!("expected poll")
+            };
+            assert_eq!(provider, p);
+            Some((p, id))
+        };
+        accounts.bind(p, Some("first".into()), true);
+        accounts.received(quota("first", 93.), None);
+        let first = poll(&mut accounts);
+        accounts.bind(p, None, false);
+        accounts.bind(p, Some("second".into()), true);
+        assert!(accounts.switched_at[p.slot()].is_some());
+        let second = poll(&mut accounts);
+        for generation in [first, None] {
+            let (delta, retry) = accounts.received(quota("first", 98.), generation);
+            assert!(delta.0.is_empty() && retry.is_none());
+            assert_eq!(accounts.readings(p, now()).count(), 0);
+        }
+        accounts.received(quota("second", 9.), second);
+        assert_eq!(
+            accounts
+                .readings(p, now())
+                .next()
+                .unwrap()
+                .value
+                .used_percent,
+            Some(9.)
+        );
+        let invalid = poll(&mut accounts);
+        accounts.received(quota("unverified", 101.), invalid);
+        assert_eq!(accounts.account[p.slot()].as_deref(), Some("second"));
+        assert!(accounts.unavailable[p.slot()]);
+    }
+
+    #[::core::prelude::v1::test]
     fn provider_push_wins_over_pending_poll_and_turn_end_queues_one_followup() {
         let mut accounts = Accounts {
             enabled: true,
@@ -698,6 +900,7 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let quota = |used| {
             vec![Limit {
+                account: None,
                 provider: Provider::Codex,
                 label: "Codex".into(),
                 used_percent: Some(used),
@@ -709,30 +912,39 @@ mod tests {
         accounts.refresh(&tx, None);
         assert!(matches!(
             rx.try_recv(),
-            Ok(Request::ReadLimits(Provider::Codex))
+            Ok(Request::ReadLimits(Provider::Codex, _))
         ));
         assert!(matches!(
             rx.try_recv(),
-            Ok(Request::ReadLimits(Provider::Claude))
+            Ok(Request::ReadLimits(Provider::Claude, _))
         ));
         accounts.refresh(&tx, None);
         accounts.refresh(&tx, Some(Provider::Codex));
         accounts.refresh(&tx, Some(Provider::Codex));
         assert!(rx.try_recv().is_err());
         accounts.received(quota(37.), None);
-        accounts.received(vec![], Some(Provider::Claude));
+        accounts.received(
+            vec![],
+            Some((Provider::Claude, accounts.loading[1].unwrap())),
+        );
         assert_eq!(accounts.unavailable, [false, true, false]);
-        let (stale, followup) = accounts.received(quota(12.), Some(Provider::Codex));
+        let (stale, followup) = accounts.received(
+            quota(12.),
+            Some((Provider::Codex, accounts.loading[0].unwrap())),
+        );
         assert!(stale.0.is_empty());
         assert_eq!(followup, Some(Provider::Codex));
         assert_eq!(accounts.book.0[0].value.used_percent, Some(37.));
         accounts.refresh(&tx, followup);
         assert!(matches!(
             rx.try_recv(),
-            Ok(Request::ReadLimits(Provider::Codex))
+            Ok(Request::ReadLimits(Provider::Codex, _))
         ));
         assert!(rx.try_recv().is_err());
-        accounts.received(quota(39.), Some(Provider::Codex));
+        accounts.received(
+            quota(39.),
+            Some((Provider::Codex, accounts.loading[0].unwrap())),
+        );
         assert_eq!(accounts.book.0[0].value.used_percent, Some(39.));
     }
 
@@ -744,6 +956,7 @@ mod tests {
         };
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let quota = Limit {
+            account: None,
             provider: Provider::Claude,
             label: "Claude".into(),
             used_percent: Some(24.),
@@ -752,23 +965,34 @@ mod tests {
             status: String::new(),
         };
         accounts.received(vec![quota.clone()], None);
-        accounts.received(vec![], Some(Provider::Claude));
+        accounts.refresh(&tx, Some(Provider::Claude));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Request::ReadLimits(Provider::Claude, _))
+        ));
+        accounts.received(
+            vec![],
+            Some((Provider::Claude, accounts.loading[1].unwrap())),
+        );
         assert!(accounts.unavailable[1]);
         assert_eq!(accounts.book.0[0].value.used_percent, Some(24.));
         assert!(accounts.retry_after[1] > now());
         accounts.refresh(&tx, None);
         assert!(matches!(
             rx.try_recv(),
-            Ok(Request::ReadLimits(Provider::Codex))
+            Ok(Request::ReadLimits(Provider::Codex, _))
         ));
         assert!(rx.try_recv().is_err());
         accounts.retry_after[1] = now() - 1;
         accounts.refresh(&tx, Some(Provider::Claude));
         assert!(matches!(
             rx.try_recv(),
-            Ok(Request::ReadLimits(Provider::Claude))
+            Ok(Request::ReadLimits(Provider::Claude, _))
         ));
-        accounts.received(vec![], Some(Provider::Claude));
+        accounts.received(
+            vec![],
+            Some((Provider::Claude, accounts.loading[1].unwrap())),
+        );
         assert!(accounts.retry_after[1] >= now() + 59);
         accounts.received(vec![quota], None);
         assert_eq!(accounts.retry_after[1], 0);

@@ -38,6 +38,7 @@ pub(super) struct Workspace {
     slots: Vec<Slot>,
     workers: Workers,
     palette: Option<project_search::Palette>,
+    sources: Arc<crate::project::source::Cache>,
     loading: HashSet<PathBuf>,
     serial: u64,
     busy: bool,
@@ -104,6 +105,7 @@ impl Workspace {
             slots,
             workers,
             palette: None,
+            sources: Default::default(),
             loading: HashSet::new(),
             serial: 0,
             busy: false,
@@ -137,6 +139,12 @@ impl Workspace {
                     .collect(),
             },
         ];
+    }
+    #[cfg(all(test, feature = "ui-tests"))]
+    pub(super) fn stage_loaded(&mut self, first: Entry, second: Entry, desk: Entity<Desk>) {
+        self.stage(first, second, ["", ""]);
+        self.slots[1].desk = Some(desk);
+        self.slots[1].saved.clear();
     }
     #[cfg(all(test, feature = "ui-tests"))]
     pub(super) fn searching(&self) -> bool {
@@ -383,6 +391,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.close_palette(cx);
         let Some(slot) = self.slots.iter_mut().find(|s| s.entry.root == root) else {
             return;
         };
@@ -395,6 +404,7 @@ impl Workspace {
         }
         self.current.update(cx, |desk, _| {
             desk.front = false;
+            desk.extensions = Default::default();
             desk.agents.confirm = None;
             desk.models.open = false;
             desk.usage_open = false;
@@ -512,6 +522,7 @@ impl Desk {
             rail = rail.child(
                 sidebar::command("find-project", IconName::Search, "Search", "Ctrl P")
                     .on_click(cx.listener(|this, _, window, cx| {
+                        this.extensions = Default::default();
                         this.with_space(window, cx, |host, window, cx| {
                             host.open_palette(window, cx)
                         });

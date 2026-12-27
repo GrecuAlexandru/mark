@@ -435,6 +435,7 @@ impl Desk {
                             let action = match &request {
                                 Confirm::Inspect(_) => return,
                                 Confirm::Check(id) => Action::Check(id.clone()),
+                                Confirm::Compact => Action::Compact,
                                 Confirm::Undo => Action::Undo,
                                 Confirm::Archive => Action::New,
                             };
@@ -521,6 +522,11 @@ impl Desk {
         let p = self.agents.panels.get(&self.index)?;
         let (head, note, label, permitted): (_, String, _, _) = match intent {
             Confirm::Check(_) | Confirm::Inspect(_) => return None,
+            Confirm::Compact => (
+                "Compact context?",
+                "The provider will summarize this session using your subscription. Mark keeps the local transcript, goals and saved changes.".into(),
+                "Compact", p.can_compact,
+            ),
             Confirm::Undo => (
                 "Undo local changes?",
                 format!(

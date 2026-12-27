@@ -9,6 +9,8 @@ anyhow = "1"
 base64 = "0.23"
 blake3 = "1.8"
 gpui-kit = { version = "=1.1.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
+ignore = "0.4"
+regex = "1"
 image = { version = "0.25", default-features = false }
 ksni = { version = "0.4", default-features = false, features = ["zruntime"] }
 libc = "0.2"

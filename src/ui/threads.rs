@@ -172,6 +172,9 @@ impl Desk {
                 }
                 this.expand_active(window, cx);
                 this.finder = None;
+                this.goal_editor = None;
+                this.git = None;
+                this.extensions = Default::default();
                 this.agents.confirm = None;
                 this.jump_to(i, window, cx);
                 this.choose_agent(None, cx);
@@ -270,7 +273,7 @@ impl Desk {
         let (id, name, label, glyph, assignment, state) = match child {
             Some((ix, agent)) => (
                 ElementId::from(format!("thread-agent-{i}-{ix}")),
-                agent.name,
+                agent.id,
                 agent.name,
                 IconName::GitFork,
                 agent.assignment,
@@ -288,6 +291,9 @@ impl Desk {
         let selected = self.agents.thread.agent.as_deref() == Some(name);
         let state_name = activity_status(state).0;
         let mut hint = label.to_owned();
+        if let Some(seconds) = child.and_then(|(_, c)| c.elapsed) {
+            hint.push_str(&format!(" · {seconds}s observed"));
+        }
         if !state_name.is_empty() {
             hint.push_str(&format!(" · {state_name}"));
         }
@@ -300,7 +306,9 @@ impl Desk {
         item(id, label.to_owned(), selected)
             .aria_description(hint.clone())
             .h(px(26.))
-            .pl(px(INDENT))
+            .pl(px(
+                INDENT + child.map_or(0., |(_, c)| c.depth.min(5) as f32 * 12.)
+            ))
             .gap(px(6.))
             .text_size(px(META))
             .child(icon(glyph, 13., if selected { INK } else { MUTED }))
@@ -314,6 +322,9 @@ impl Desk {
                     return;
                 }
                 this.finder = None;
+                this.goal_editor = None;
+                this.git = None;
+                this.extensions = Default::default();
                 this.agents.confirm = None;
                 this.focus.focus(window, cx);
                 this.choose_agent(Some(target.clone()), cx);

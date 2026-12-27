@@ -53,6 +53,40 @@ pub(super) fn limit_arguments(cmd: &mut Command) {
     ]);
 }
 
+// AccountInfo can omit both fields. An organization alone describes many
+// people, so it is insufficient to identify a resumable account.
+fn identity(account: &Value) -> Option<String> {
+    let email = account["email"].as_str()?.trim();
+    if email.is_empty() {
+        return None;
+    }
+    account_id(
+        Provider::Claude,
+        &[email, account["organization"].as_str().unwrap_or_default()],
+    )
+}
+
+// Unknown slash commands can fall through to inference. SlashCommand.builtin
+// identifies a command owned by this CLI instance. Also reject an alias
+// collision or a duplicate definition from another source.
+// https://code.claude.com/docs/en/agent-sdk/typescript#slashcommand
+fn builtin(body: &Value, name: &str) -> bool {
+    let mut choices = body["commands"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|command| {
+            command["name"] == name
+                || command["aliases"]
+                    .as_array()
+                    .is_some_and(|aliases| aliases.iter().any(|a| a == name))
+        });
+    choices
+        .next()
+        .is_some_and(|c| c["name"] == name && c["builtin"] == true)
+        && choices.next().is_none()
+}
+
 async fn authenticate(pipe: &mut Pipe) -> Result<Value> {
     let id = Uuid::new_v4().to_string();
     pipe.send(json!({"type":"control_request","request_id":id,"request":{"subtype":"initialize"}}))
@@ -103,6 +137,12 @@ async fn authenticate(pipe: &mut Pipe) -> Result<Value> {
                     .into()
             )
         );
+        pipe.account = identity(account);
+        pipe.claude_compact = builtin(body, "compact");
+        pipe.claude_literal = version
+            .strip_prefix("2.1.")
+            .and_then(|patch| patch.parse::<u32>().ok())
+            .is_some_and(|patch| patch >= 248);
         return Ok(body.clone());
     }
 }
@@ -114,6 +154,7 @@ pub(super) async fn initialize(pipe: &mut Pipe) -> Result<Catalog> {
         .as_str()
         .unwrap_or_default();
     let mut catalog = Catalog {
+        account: pipe.account.clone(),
         source: format!("Claude Code {version} · {plan}"),
         models: Vec::new(),
     };
@@ -151,24 +192,8 @@ pub(super) async fn initialize(pipe: &mut Pipe) -> Result<Catalog> {
 
 pub(super) async fn limits(pipe: &mut Pipe) -> Result<Vec<Limit>> {
     let body = authenticate(pipe).await?;
-    // Unknown slash commands can fall through to inference. SlashCommand.builtin
-    // explicitly identifies an unshadowed command owned by this CLI instance.
-    // See https://code.claude.com/docs/en/agent-sdk/typescript#slashcommand
-    let mut choices = body["commands"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|command| {
-            command["name"] == "usage"
-                || command["aliases"]
-                    .as_array()
-                    .is_some_and(|aliases| aliases.iter().any(|a| a == "usage"))
-        });
     ensure!(
-        choices
-            .next()
-            .is_some_and(|c| c["name"] == "usage" && c["builtin"] == true)
-            && choices.next().is_none(),
+        builtin(&body, "usage"),
         "Claude Code did not confirm its built-in /usage command"
     );
     pipe.send(
@@ -195,6 +220,7 @@ pub(super) async fn limits(pipe: &mut Pipe) -> Result<Vec<Limit>> {
 
 struct Permission {
     id: String,
+    actor: String,
     input: Value,
     tool_id: Value,
 }
@@ -218,7 +244,7 @@ async fn approval(
     pipe: &mut Pipe,
     v: &Value,
     pending: &mut Approvals<Permission>,
-    agent: &str,
+    agent: &Actor,
     emit: Sink<'_>,
 ) -> Result<()> {
     let id = v["request_id"]
@@ -233,6 +259,7 @@ async fn approval(
     }
     let permission = Permission {
         id: id.into(),
+        actor: agent.id.clone(),
         input: request["input"].clone(),
         tool_id: request["tool_use_id"].clone(),
     };
@@ -272,10 +299,18 @@ async fn approval(
         ),
         _ => format!("Allow {name} once in this local project?\n{detail}"),
     };
-    if !agent.is_empty() {
-        description = format!("Subagent {agent}\n{description}");
+    if agent.name == agent.id && !agent.id.is_empty() {
+        description = format!("Subagent {}\n{description}", agent.id);
+    } else if !agent.id.is_empty() {
+        description = format!("Subagent {} · {}\n{description}", agent.name, agent.id);
     }
-    pending.ask(id.to_owned(), description, permission, emit)
+    pending.ask_for(
+        agent.id.clone(),
+        id.to_owned(),
+        description,
+        permission,
+        emit,
+    )
 }
 
 pub(super) fn display_text(s: &str) -> String {
@@ -350,7 +385,24 @@ fn file_output(data: &Value, fallback: &Value) -> String {
     }
 }
 
-fn tool(id: &str, name: &str, input: &Value, mut agent: String) -> Activity {
+#[derive(Clone, Default)]
+struct Actor {
+    id: String,
+    name: String,
+    parent: String,
+}
+
+impl Actor {
+    fn attach(&self, mut row: Activity) -> Activity {
+        row.actor.clone_from(&self.id);
+        row.agent.clone_from(&self.name);
+        row.parent.clone_from(&self.parent);
+        row
+    }
+}
+
+fn tool(id: &str, name: &str, input: &Value, owner: &Actor) -> Activity {
+    let mut agent = owner.clone();
     let text = String::new();
     let (kind, title) = match name {
         "Bash" => {
@@ -375,21 +427,24 @@ fn tool(id: &str, name: &str, input: &Value, mut agent: String) -> Activity {
             let role = field(input, "subagent_type").unwrap_or("general-purpose");
             let alias = field(input, "name").unwrap_or(role);
             let short = &id[id.ceil_char_boundary(id.len().saturating_sub(6))..];
-            agent = format!("{} · {short}", label(alias));
+            agent = Actor {
+                id: String::new(),
+                name: format!("{} · {short}", label(alias)),
+                parent: owner.id.clone(),
+            };
             let description = field(input, "description").unwrap_or("Subagent");
             ("subagent", label(&format!("{role} · {description}")))
         }
         _ => ("tool", label(name)),
     };
-    Activity {
+    agent.attach(Activity {
         key: format!("tool:{id}"),
         kind: kind.into(),
         title,
-        agent,
         text,
         status: "running".into(),
         ..Default::default()
-    }
+    })
 }
 
 #[derive(Default)]
@@ -397,44 +452,93 @@ struct Transcript {
     thoughts: HashMap<String, std::time::Instant>,
     tools: HashMap<String, Activity>,
     tasks: HashMap<String, String>,
+    // Tool, task and agent IDs can differ. The first dispatched child
+    // event pins the participant identity for the life of this tool call.
+    actors: HashMap<String, String>,
     streams: HashMap<String, (Activity, usize)>,
     next_text: usize,
     main_text: bool,
 }
 
 impl Transcript {
-    fn agent(&self, v: &Value) -> String {
+    fn permission_owner(&mut self, v: &Value) -> Actor {
+        for frame in [&v["request"], v] {
+            let actor = self.agent(frame);
+            if !actor.id.is_empty() {
+                return actor;
+            }
+        }
+        // Some client versions omit the requesting agent on permissions
+        // but include its tool ID. A delegation belongs to the caller.
+        let Some(row) = field(&v["request"], "tool_use_id").and_then(|id| self.tools.get(id))
+        else {
+            return Actor::default();
+        };
+        if row.kind == "subagent" {
+            let parent = &row.parent;
+            return self.agent(&json!({"agent_id":parent}));
+        }
+        Actor {
+            id: row.actor.clone(),
+            name: row.agent.clone(),
+            parent: row.parent.clone(),
+        }
+    }
+
+    fn agent(&mut self, v: &Value) -> Actor {
         let parent = field(v, "parent_tool_use_id");
         let child = field(v, "agent_id");
-        parent
-            .or_else(|| child.and_then(|id| self.tasks.get(id).map(String::as_str)))
-            .and_then(|id| self.tools.get(id))
-            .filter(|item| item.kind == "subagent")
-            .map(|item| item.agent.clone())
-            .unwrap_or_else(|| label(child.or(parent).unwrap_or_default()))
+        // A resumed child keeps its original parent_tool_use_id, even when
+        // the latest task has a new tool call. Prefer the SDK's stable ID.
+        let tool = child
+            .and_then(|id| self.tasks.get(id).map(String::as_str))
+            .or(parent)
+            .map(str::to_owned);
+        let Some(tool) = tool else {
+            let id = child.unwrap_or_default();
+            return Actor {
+                id: id.into(),
+                name: label(id),
+                parent: String::new(),
+            };
+        };
+        if let Some(child) = child {
+            self.tasks
+                .entry(child.into())
+                .or_insert_with(|| tool.clone());
+        }
+        let id = self
+            .actors
+            .entry(tool.clone())
+            .or_insert_with(|| child.unwrap_or(&tool).to_owned());
+        let row = self.tools.get(&tool).filter(|item| item.kind == "subagent");
+        Actor {
+            id: id.clone(),
+            name: row.map(|r| r.agent.clone()).unwrap_or_else(|| label(id)),
+            parent: row.map(|r| r.parent.clone()).unwrap_or_default(),
+        }
     }
 
     // The complete assistant frame acknowledges a *block*, not the whole turn.
     // A child's frame can arrive between any two main-session deltas.
-    fn text(&mut self, agent: &str, s: &str, delta: bool, emit: Sink<'_>) {
+    fn text(&mut self, agent: &Actor, s: &str, delta: bool, emit: Sink<'_>) {
         if s.is_empty() {
             return;
         }
-        let (mut row, streamed) = self.streams.remove(agent).unwrap_or_else(|| {
+        let (mut row, streamed) = self.streams.remove(&agent.id).unwrap_or_else(|| {
             self.next_text += 1;
             (
-                Activity {
+                agent.attach(Activity {
                     key: format!("text:{}", self.next_text),
                     kind: "assistant".into(),
                     title: "Claude".into(),
-                    agent: agent.into(),
                     status: "running".into(),
                     ..Activity::default()
-                },
+                }),
                 0,
             )
         });
-        if agent.is_empty() {
+        if agent.id.is_empty() {
             self.main_text = true;
             let fresh = if delta {
                 s
@@ -452,7 +556,7 @@ impl Transcript {
                 ..row.clone()
             }));
             self.streams
-                .insert(agent.into(), (row, streamed.saturating_add(s.len())));
+                .insert(agent.id.clone(), (row, streamed.saturating_add(s.len())));
         } else {
             row.status = "done".into();
             row.text = s.into();
@@ -469,18 +573,18 @@ impl Transcript {
     }
 
     /// The content of these blocks is private. How long one took is not.
-    fn thinking(&mut self, agent: &str, event: &Value, emit: Sink<'_>) {
+    fn thinking(&mut self, agent: &Actor, event: &Value, emit: Sink<'_>) {
         match event["type"].as_str() {
             Some("content_block_start") if event["content_block"]["type"] == "thinking" => {
                 self.thoughts
-                    .insert(agent.into(), std::time::Instant::now());
+                    .insert(agent.id.clone(), std::time::Instant::now());
             }
             Some("content_block_stop") => {
-                if let Some(since) = self.thoughts.remove(agent) {
+                if let Some(since) = self.thoughts.remove(&agent.id) {
                     self.next_text += 1;
                     let key = format!("thought:{}", self.next_text);
-                    if let Some(row) = thought(key, agent, since) {
-                        emit(Signal::Activity(row));
+                    if let Some(row) = thought(key, &agent.name, since) {
+                        emit(Signal::Activity(agent.attach(row)));
                     }
                 }
             }
@@ -488,7 +592,7 @@ impl Transcript {
         }
     }
 
-    fn assistant(&mut self, v: &Value, agent: &str, emit: Sink<'_>) {
+    fn assistant(&mut self, v: &Value, agent: &Actor, emit: Sink<'_>) {
         for part in v["message"]["content"].as_array().into_iter().flatten() {
             match part["type"].as_str() {
                 Some("text") => {
@@ -501,9 +605,15 @@ impl Transcript {
                         continue;
                     };
                     emit(Signal::Status(format!("Claude · {}", label(name))));
-                    if let Some(id) = field(part, "id") {
-                        let row = tool(id, name, &part["input"], agent.into());
-                        emit(Signal::Activity(row.clone()));
+                    if let Some(id) = field(part, "id")
+                        && !self.tools.contains_key(id)
+                    {
+                        let row = tool(id, name, &part["input"], agent);
+                        // The request can be refused before an agent exists.
+                        // Publish the delegation once the SDK identifies it.
+                        if row.kind != "subagent" {
+                            emit(Signal::Activity(row.clone()));
+                        }
                         self.tools.insert(id.into(), row);
                     }
                 }
@@ -532,7 +642,7 @@ impl Transcript {
             let Some(item) = self.tools.get_mut(id) else {
                 continue;
             };
-            if item.kind != "subagent" && !agent.is_empty() && item.agent != agent {
+            if item.kind != "subagent" && !agent.id.is_empty() && item.actor != agent.id {
                 continue;
             }
             let failed = part["is_error"] == true || data["interrupted"] == true;
@@ -553,6 +663,19 @@ impl Transcript {
                 "done"
             }
             .into();
+            if item.kind == "subagent" {
+                let agent_id = field(data, "agentId");
+                if let Some(alias) = agent_id {
+                    self.tasks
+                        .entry(alias.into())
+                        .or_insert_with(|| id.to_owned());
+                }
+                item.actor.clone_from(
+                    self.actors
+                        .entry(id.into())
+                        .or_insert_with(|| agent_id.unwrap_or(id).to_owned()),
+                );
+            }
             let mut row = item.clone();
             let output = match item.kind.as_str() {
                 "command" if data["isImage"] == true => "Image output".into(),
@@ -590,6 +713,9 @@ impl Transcript {
             .unwrap_or(run)
             .to_owned();
         if v["subtype"] == "task_started" {
+            if field(v, "run_id").is_some() && self.tasks.contains_key(run) {
+                return;
+            }
             self.tasks.insert(task.into(), id.clone());
             self.tasks.insert(run.into(), id.clone());
         }
@@ -600,13 +726,35 @@ impl Transcript {
                 _ if field(v, "subagent_type").is_some() => "Agent",
                 _ => return,
             };
-            let mut row = tool(&id, name, v, String::new());
+            let mut row = tool(&id, name, v, &self.agent(v));
             if name == "Bash" {
                 row.title = label(field(v, "description").unwrap_or(name));
             }
             self.tools.insert(id.clone(), row);
         }
+        let parent = field(v, "parent_task_id").filter(|p| *p != task).map(|p| {
+            self.tasks
+                .get(p)
+                .and_then(|t| self.actors.get(t))
+                .cloned()
+                .unwrap_or_else(|| p.to_owned())
+        });
         let item = self.tools.get_mut(&id).unwrap();
+        if item.kind == "subagent" {
+            item.actor.clone_from(
+                self.actors
+                    .entry(id.clone())
+                    .or_insert_with(|| task.to_owned()),
+            );
+            if let Some(parent) = parent {
+                item.parent = parent;
+            }
+        } else if let Some(parent) = parent
+            && item.actor.is_empty()
+        {
+            item.agent = label(&parent);
+            item.actor = parent;
+        }
         let patch = &v["patch"];
         match field(v, "status").or_else(|| field(patch, "status")) {
             Some("failed" | "killed" | "stopped") => item.status = "failed".into(),
@@ -634,22 +782,61 @@ pub(super) async fn run(
     emit: Sink<'_>,
     controls: &mut Controls,
 ) -> Result<()> {
-    let mut blocks = vec![json!({"type":"text","text":t.prompt})];
-    blocks.extend(images.iter().map(|png| {
-        json!({"type":"image","source":{
-            "type":"base64","media_type":"image/png","data":png
-        }})
-    }));
-    pipe.send(
-        json!({"type":"user","message":{"role":"user","content":blocks},
-        "parent_tool_use_id":null}),
-    )
-    .await?;
+    ensure!(
+        matches!(
+            t.options.operation,
+            NativeOperation::Message | NativeOperation::Compact
+        ),
+        "Claude Code does not support this operation. Nothing was sent."
+    );
+    let compact = matches!(t.options.operation, NativeOperation::Compact);
+    let input = if compact {
+        ensure!(
+            pipe.claude_compact,
+            "Claude Code did not confirm its built-in /compact command. Nothing was sent."
+        );
+        ensure!(
+            t.session.is_some()
+                && images.is_empty()
+                && t.options.skill.is_none()
+                && t.options.mcp.is_none(),
+            "Choose a saved Claude session without attachments to compact"
+        );
+        json!({"type":"user","message":{"role":"user","content":"/compact"},"parent_tool_use_id":null})
+    } else {
+        // Earlier clients can interpret pasted text as an implicit command
+        // or @file attachment. Plain messages remain available on them.
+        // https://code.claude.com/docs/en/agent-sdk/typescript#sdkusermessage
+        ensure!(
+            pipe.claude_literal
+                || (!t.prompt.trim_start().starts_with('/') && !t.prompt.contains('@')),
+            "Update Claude Code to 2.1.248 or later for literal slash and @ messages. Nothing was sent."
+        );
+        let mut blocks = vec![json!({"type":"text","text":t.prompt})];
+        blocks.extend(images.iter().map(|png| {
+            json!({"type":"image","source":{
+                "type":"base64","media_type":"image/png","data":png
+            }})
+        }));
+        let mut input = json!({"type":"user","message":{"role":"user","content":blocks}, "parent_tool_use_id":null});
+        if pipe.claude_literal {
+            input["client_composed"] = json!(true);
+        }
+        input
+    };
+    tokio::select! {
+        biased;
+        _ = cancel_before_start(controls, emit) => bail!("Stopped before sending"),
+        result = before_send(t, emit) => result?,
+    }
+    pipe.send(input).await?;
     let mut session: Option<String> = None;
     let mut pending = Approvals::<Permission>::new();
     let mut transcript = Transcript::default();
     let mut usage = usage::Claude::default();
     let mut initialized = false;
+    let mut compacted = false;
+    let mut seen = HashSet::new();
     let start_limit = tokio::time::Instant::now() + Duration::from_secs(60);
     loop {
         let v = tokio::select! {
@@ -661,6 +848,7 @@ pub(super) async fn run(
                         else {emit(Signal::Status("Approval expired".into()));}
                     }
                     Some(Control::Steer(_)) => emit(Signal::Status("Claude has no verified live steering. Send a follow-up when it finishes.".into())),
+                    Some(Control::Child { .. }) => emit(Signal::Status("Claude Code does not expose direct control of this subagent.".into())),
                     Some(Control::Stop) | None => {
                         pipe.send(json!({"type":"control_request","request_id":Uuid::new_v4().to_string(),
                              "request":{"subtype":"interrupt"}})).await?;
@@ -669,8 +857,18 @@ pub(super) async fn run(
                 }
                 continue;
             }
-            msg=pipe.next()=> msg?,
+            msg=pipe.read_event(!pending.pending.is_empty())=> msg?,
         };
+        if v["isReplay"] == true {
+            continue;
+        }
+        // Deltas may legitimately contain the same text twice. Only dedupe
+        // notifications identified as the very same SDK event.
+        if let Some(uuid) = field(&v, "uuid").filter(|s| s.len() <= 128)
+            && !seen.insert(uuid.to_owned())
+        {
+            continue;
+        }
         if let Some(id) = v["session_id"].as_str().filter(|s| !s.is_empty()) {
             ensure!(
                 identifier(id)
@@ -683,14 +881,12 @@ pub(super) async fn run(
                 emit(Signal::Session(id.into()));
             }
         }
-        if v["isReplay"] == true {
-            continue;
-        }
-        if initialized && v["parent_tool_use_id"].is_null() && v["agent_id"].is_null() {
+        let root = v["parent_tool_use_id"].is_null() && v["agent_id"].is_null();
+        if initialized && root {
             usage.observe(&v, &t.model, emit);
         }
         match v["type"].as_str() {
-            Some("system") if v["subtype"] == "init" => {
+            Some("system") if root && v["subtype"] == "init" => {
                 ensure!(v["model"] == t.model, "Claude changed the requested model");
                 ensure!(
                     v["cwd"]
@@ -723,8 +919,25 @@ pub(super) async fn run(
                     Some("task_started" | "task_progress" | "task_updated" | "task_notification")
                 ) =>
             {
-                transcript.task(&v, emit)
+                transcript.task(&v, emit);
+                if let Some(task) = field(&v, "task_id")
+                    && let Some(tool) = transcript.tasks.get(task)
+                    && let Some(row) = transcript.tools.get(tool)
+                    && row.kind == "subagent"
+                    && row.status != "running"
+                {
+                    pending.cancel(
+                        |p| p.actor == task || &p.actor == tool || p.actor == row.actor,
+                        emit,
+                    );
+                }
             }
+            Some("system") if root && v["subtype"] == "compact_boundary" => {
+                compacted |= field(&v, "uuid").is_some();
+            }
+            Some("system") if v["subtype"] == "session_writes_lost" => bail!(
+                "Claude Code could not save session changes. Free disk space and inspect local edits before starting a new session."
+            ),
             Some("system") if v["subtype"] == "status" => {
                 ensure!(
                     v["permissionMode"]
@@ -734,7 +947,11 @@ pub(super) async fn run(
                 );
             }
             Some("control_request") => {
-                let agent = transcript.agent(&v["request"]);
+                ensure!(
+                    !compact,
+                    "Claude requested a tool during compaction. Check the session before continuing."
+                );
+                let agent = transcript.permission_owner(&v);
                 approval(pipe, &v, &mut pending, &agent, emit).await?;
             }
             Some("control_cancel_request") => pending.cancel(|p| v["request_id"] == p.id, emit),
@@ -742,7 +959,7 @@ pub(super) async fn run(
                 let event = &v["event"];
                 let agent = transcript.agent(&v);
                 if event["type"] == "message_start" || event["type"] == "content_block_start" {
-                    transcript.finish_text(&agent, emit);
+                    transcript.finish_text(&agent.id, emit);
                 }
                 transcript.thinking(&agent, event, emit);
                 if event["type"] == "content_block_delta"
@@ -754,13 +971,13 @@ pub(super) async fn run(
             }
             Some("assistant") => {
                 let agent = transcript.agent(&v);
-                if agent.is_empty()
+                if agent.id.is_empty()
                     && let Some(limits) = usage::claude_report(&v["usage_report"])
                 {
                     emit(Signal::Limits(limits));
                 }
                 ensure!(
-                    !agent.is_empty()
+                    !agent.id.is_empty()
                         || v["message"]["model"]
                             .as_str()
                             .is_none_or(|name| name == t.model),
@@ -772,6 +989,7 @@ pub(super) async fn run(
             Some("tool_progress") => {
                 if let Some(item) = field(&v, "tool_use_id").and_then(|id| transcript.tools.get(id))
                     && item.status == "running"
+                    && (item.kind != "subagent" || !item.actor.is_empty())
                     && let Some(seconds) = v["elapsed_time_seconds"].as_f64()
                 {
                     emit(Signal::Activity(Activity {
@@ -781,7 +999,7 @@ pub(super) async fn run(
                     }));
                 }
             }
-            Some("rate_limit_event") => {
+            Some("rate_limit_event") if root => {
                 if let Some(window) = usage::claude_limit(&v["rate_limit_info"]) {
                     emit(Signal::Limits(vec![window]));
                 }
@@ -792,31 +1010,57 @@ pub(super) async fn run(
                     )));
                 }
             }
-            Some("result") => {
-                ensure!(
-                    v["subtype"] == "success" && v["is_error"] == false,
-                    "Claude {}: {}",
-                    v["subtype"].as_str().unwrap_or("failed"),
-                    label(
-                        v["result"]
-                            .as_str()
-                            .or_else(|| v["errors"][0].as_str())
-                            .unwrap_or("check Claude Code status")
-                    )
-                );
+            Some("result") if root => {
+                match v["api_error_status"].as_u64() {
+                    Some(401) => bail!(Problem::SignedOut(
+                        "Claude sign-in expired. Reconnect your Claude account.".into()
+                    )),
+                    Some(403) => bail!(
+                        "Claude denied access. Check this account and model before continuing."
+                    ),
+                    Some(429) => bail!(
+                        "Claude rate limit reached. Check the reset time under Accounts before continuing."
+                    ),
+                    Some(500..=599) => bail!(
+                        "Claude is temporarily unavailable. Inspect local edits before continuing."
+                    ),
+                    _ => {}
+                }
+                if v["subtype"] != "success" || v["is_error"] != false {
+                    bail!(
+                        "{}",
+                        match v["subtype"].as_str() {
+                            Some("error_max_turns") =>
+                                "Claude reached the turn limit. Check unfinished work.",
+                            Some("error_max_budget_usd") => "Claude reached its configured budget.",
+                            Some("error_max_structured_output_retries") =>
+                                "Claude did not produce the requested format.",
+                            _ =>
+                                "Claude did not finish. Check the connection and local changes before continuing.",
+                        }
+                    );
+                }
                 ensure!(
                     initialized && session.is_some(),
                     "Claude did not verify the session and model"
+                );
+                ensure!(
+                    !compact || (compacted && v["local_command"] == "compact"),
+                    "Claude did not confirm compaction. Inspect the session before retrying."
                 );
                 ensure!(
                     pending.pending.is_empty()
                         && v["permission_denials"].as_array().is_none_or(Vec::is_empty),
                     "Claude ended with unresolved or denied tool requests. Inspect the local files"
                 );
-                if !transcript.main_text
-                    && let Some(s) = v["result"].as_str()
+                if !compact
+                    && v["local_command"].is_null()
+                    && let Some(s) = v["result"].as_str().filter(|s| !s.trim().is_empty())
                 {
-                    transcript.text("", s, false, emit);
+                    if !transcript.main_text {
+                        transcript.text(&Actor::default(), s, false, emit);
+                    }
+                    emit(Signal::Answer(s.into()));
                 }
                 for agent in transcript.streams.keys().cloned().collect::<Vec<_>>() {
                     transcript.finish_text(&agent, emit);

@@ -1,18 +1,115 @@
 use super::*;
 
+mod agents;
+mod extensions;
+mod goals;
+#[cfg(test)]
+mod offline;
+mod runtime;
+
+use agents::Feed;
+
 #[cfg(test)]
 #[path = "codex_tests.rs"]
 mod tests;
 
 fn rpc_ok(value: &Value) -> Result<()> {
     if let Some(error) = value.get("error") {
-        bail!(
-            "Codex: {}",
-            label(error["message"].as_str().unwrap_or("request failed"))
-        );
+        return Err(provider_error(error));
     }
-    ensure!(value.get("result").is_some(), "Missing Codex result");
+    ensure!(value["result"].is_object(), "Missing Codex result");
     Ok(())
+}
+
+// Never print transport payloads, headers or upstream error bodies.
+fn provider_error(error: &Value) -> anyhow::Error {
+    let info = error
+        .get("codexErrorInfo")
+        .unwrap_or(&error["data"]["codexErrorInfo"]);
+    let kind = info
+        .as_str()
+        .or_else(|| info.as_object()?.keys().next().map(String::as_str));
+    let code = kind.and_then(|key| info[key]["httpStatusCode"].as_u64());
+    match (kind, code) {
+        (Some("unauthorized"), _) | (_, Some(401)) => {
+            Problem::SignedOut("Codex sign-in expired. Reconnect your ChatGPT account.".into())
+                .into()
+        }
+        (Some("rateLimitExceeded" | "usageLimitExceeded" | "sessionBudgetExceeded"), _)
+        | (_, Some(429)) => anyhow::anyhow!(
+            "Codex usage limit reached. Check the reset time in Accounts before continuing."
+        ),
+        (Some("modelNotFound"), _) => anyhow::anyhow!(
+            "This Codex model is unavailable for the current account. Refresh the model list."
+        ),
+        (Some("contextWindowExceeded"), _) => anyhow::anyhow!(
+            "The Codex context is full. Compact this conversation or start a new one."
+        ),
+        (
+            Some(
+                "responseStreamDisconnected"
+                | "responseStreamConnectionFailed"
+                | "httpConnectionFailed"
+                | "responseTooManyFailedAttempts",
+            ),
+            _,
+        ) => anyhow::anyhow!(
+            "Codex lost its connection. Check the local changes and conversation before resuming."
+        ),
+        (
+            Some(
+                "serverOverloaded"
+                | "internalServerError"
+                | "flexUnavailable"
+                | "policyCapacityUnavailable",
+            ),
+            _,
+        )
+        | (_, Some(500..=599)) => anyhow::anyhow!(
+            "Codex is temporarily unavailable. Check the conversation before retrying."
+        ),
+        (Some("badRequest"), _) | (_, Some(400)) => anyhow::anyhow!(
+            "Codex rejected the request. Check the model, attachments and operation."
+        ),
+        (
+            Some(
+                "inferenceHookDenied"
+                | "cyberPolicy"
+                | "bioPolicy"
+                | "misalignmentPolicyViolation"
+                | "tooManyDenials",
+            ),
+            _,
+        )
+        | (_, Some(403)) => anyhow::anyhow!(
+            "Codex blocked the request. Review the instruction and provider restrictions."
+        ),
+        (
+            Some(
+                "apiKeySpendLimitExceeded"
+                | "projectSpendLimitExceeded"
+                | "organizationSpendLimitExceeded",
+            ),
+            _,
+        ) => anyhow::anyhow!(
+            "The provider reported a spending limit. Check the selected subscription account."
+        ),
+        (Some("sandboxError"), _) => anyhow::anyhow!(
+            "Codex could not run in its sandbox. Check the checkout and client installation."
+        ),
+        (Some("activeTurnNotSteerable"), _) => anyhow::anyhow!(
+            "Codex cannot steer this operation. Wait for it to finish before sending a follow-up."
+        ),
+        _ => anyhow::anyhow!(match error["code"].as_i64() {
+            Some(-32601) =>
+                "This Codex client does not support the requested operation. Check its version.",
+            Some(-32602) =>
+                "Codex rejected the parameters. Check the conversation and installed client version.",
+            Some(-32001) => "Codex is busy. Check the conversation before trying again.",
+            _ =>
+                "Codex request failed. Check the conversation, sign-in and client version before retrying.",
+        }),
+    }
 }
 
 async fn unsupported(pipe: &mut Pipe, id: &Value) -> Result<()> {
@@ -31,6 +128,8 @@ async fn call(pipe: &mut Pipe, id: u64, method: &str, params: Value) -> Result<V
         if v.get("method").is_some() {
             if let Some(id) = v.get("id") {
                 unsupported(pipe, id).await?;
+            } else if v["method"] == "account/updated" && id > 2 {
+                check_account_event(&v["params"])?;
             }
         } else if v["id"] == id {
             rpc_ok(&v)?;
@@ -39,13 +138,29 @@ async fn call(pipe: &mut Pipe, id: u64, method: &str, params: Value) -> Result<V
     }
 }
 
+fn check_account_event(params: &Value) -> Result<()> {
+    // Same-owner routing readiness can finish after the account handshake.
+    // Other account changes must use a fresh authenticated pipe.
+    ensure!(
+        params["authMode"] == "chatgpt" && params["reason"] == "workspaceRoutingReady",
+        Problem::SignedOut(
+            "Codex account changed. Refresh Accounts and check the conversation before resuming."
+                .into()
+        )
+    );
+    Ok(())
+}
+
 async fn authenticate(pipe: &mut Pipe) -> Result<()> {
     call(
         pipe,
         1,
         "initialize",
         json!({
-            "clientInfo":{"name":"mark","title":"Mark","version":env!("CARGO_PKG_VERSION")}
+            "clientInfo":{"name":"mark","title":"Mark","version":env!("CARGO_PKG_VERSION")},
+            // Opt in for the nullable canAcceptDirectInput field on loaded
+            // threads. Raw model events remain disabled.
+            "capabilities":{"experimentalApi":true,"requestAttestation":false}
         }),
     )
     .await?;
@@ -62,12 +177,26 @@ async fn authenticate(pipe: &mut Pipe) -> Result<()> {
             .into()
         )
     );
+    pipe.account = account_id(
+        Provider::Codex,
+        &[
+            string(&account["userId"]),
+            string(&account["account"]["workspaceName"]),
+            string(&account["account"]["email"]),
+        ],
+    );
     Ok(())
 }
 
 pub(super) async fn limits(pipe: &mut Pipe) -> Result<Vec<Limit>> {
     authenticate(pipe).await?;
-    let reply = call(pipe, 3, "account/rateLimits/read", Value::Null).await?;
+    let reply = call(
+        pipe,
+        3,
+        "account/rateLimits/read",
+        json!({"excludeResetCreditDetails":true}),
+    )
+    .await?;
     Ok(usage::codex_limits(&reply))
 }
 
@@ -75,6 +204,7 @@ pub(super) async fn initialize(pipe: &mut Pipe) -> Result<Catalog> {
     authenticate(pipe).await?;
     let mut list = Catalog {
         source: "Codex · ChatGPT".into(),
+        account: pipe.account.clone(),
         models: vec![],
     };
     let mut cursor = Value::Null;
@@ -92,14 +222,19 @@ pub(super) async fn initialize(pipe: &mut Pipe) -> Result<Catalog> {
             .as_array()
             .context("Unsupported Codex model catalog")?
         {
-            let Some(name) = entry["model"].as_str() else {
+            let Some(name) = entry["model"].as_str().filter(|name| identifier(name)) else {
                 continue;
             };
             let efforts = entry["supportedReasoningEfforts"]
                 .as_array()
                 .into_iter()
                 .flatten()
-                .filter_map(|e| e["reasoningEffort"].as_str().map(String::from))
+                .filter_map(|e| {
+                    e["reasoningEffort"]
+                        .as_str()
+                        .filter(|s| identifier(s))
+                        .map(String::from)
+                })
                 .collect();
             let images = entry["inputModalities"]
                 .as_array()
@@ -164,10 +299,154 @@ pub(super) async fn start_thread(pipe: &mut Pipe, t: &Turn) -> Result<String> {
         "Codex resumed a different thread"
     );
     ensure!(
+        reply["thread"]["parentThreadId"].is_null()
+            && reply["thread"]["canAcceptDirectInput"] != false
+            && reply["thread"]["cwd"]
+                .as_str()
+                .is_none_or(|cwd| Path::new(cwd) == t.cwd)
+            && reply["thread"]["modelProvider"]
+                .as_str()
+                .is_none_or(|p| p == "openai"),
+        "Codex did not return the requested local root thread"
+    );
+    ensure!(
         reply["thread"]["status"]["type"] != "active",
         "Codex already has an active turn. Reconcile it before continuing"
     );
     Ok(id.into())
+}
+
+async fn prepare(pipe: &mut Pipe, t: &Turn, emit: Sink<'_>) -> Result<String> {
+    let native = !matches!(t.options.operation, NativeOperation::Message);
+    if native || t.options.reconcile_goal || t.options.reconcile_dispatch.is_some() {
+        let id = t
+            .session
+            .as_deref()
+            .filter(|id| identifier(id))
+            .context("This action requires an existing Codex conversation")?;
+        if t.options.reconcile_goal
+            || matches!(
+                t.options.operation,
+                NativeOperation::Goal { .. }
+                    | NativeOperation::ClearGoal
+                    | NativeOperation::CompleteGoal
+            )
+        {
+            goals::reconcile(pipe, id, t, emit).await?;
+        }
+    }
+    if let Some((name, path)) = &t.options.skill {
+        emit(Signal::Status(format!("Checking skill · {name}")));
+        extensions::skill(pipe, &t.cwd, name, path).await?;
+    }
+    let thread = start_thread(pipe, t).await?;
+    if let Some((server, tool)) = &t.options.mcp {
+        emit(Signal::Status(format!("Checking MCP · {server} · {tool}")));
+        extensions::mcp(pipe, &thread, server, tool).await?;
+    }
+    if let Some(previous) = t.options.reconcile_dispatch {
+        // clientUserMessageId is correlation evidence, not an idempotency
+        // token. Only an independent new instruction can follow this read.
+        ensure!(
+            t.options.dispatch_id.is_some_and(|id| id != previous),
+            "This message may already have run. Enter a new instruction."
+        );
+        let page = call(
+            pipe,
+            29,
+            "thread/turns/list",
+            json!({"threadId":thread, "limit":2, "sortDirection":"desc", "itemsView":"full"}),
+        )
+        .await?;
+        let data = page["data"]
+            .as_array()
+            .context("Codex could not confirm the prior turn")?;
+        ensure!(
+            data.iter().all(|turn| matches!(
+                string(&turn["status"]),
+                "completed" | "interrupted" | "failed"
+            )),
+            "Codex still reports an unsettled turn. Check the conversation before continuing."
+        );
+        let id = previous.to_string();
+        let found = data.iter().find(|turn| {
+            array(&turn["items"])
+                .iter()
+                .any(|item| item["type"] == "userMessage" && item["clientId"] == id)
+        });
+        let text = if let Some(turn) = found {
+            format!(
+                "Codex recorded the previous message as {}. It was not resent.",
+                string(&turn["status"])
+            )
+        } else {
+            "Codex did not confirm the earlier message. Only your new instruction will be sent."
+                .into()
+        };
+        emit(Signal::Status(text));
+    }
+    Ok(thread)
+}
+
+fn dispatch(t: &Turn, thread: &str, images: &[String]) -> Result<Value> {
+    let (method, params) = match &t.options.operation {
+        NativeOperation::Message => {
+            let mut input = vec![json!({"type":"text","text":t.prompt,"text_elements":[]})];
+            input.extend(
+                images.iter().map(
+                    |png| json!({"type":"image","url":format!("data:image/png;base64,{png}")}),
+                ),
+            );
+            if let Some((name, path)) = &t.options.skill {
+                ensure!(
+                    !name.trim().is_empty()
+                        && path.is_absolute()
+                        && path.canonicalize().is_ok_and(|p| p == *path)
+                        && path.is_file(),
+                    "The selected skill changed or is unavailable. Select it again."
+                );
+                input.push(json!({"type":"skill","name":name,"path":path}));
+            }
+            let mut params = json!({
+                "threadId":thread,"input":input,"cwd":t.cwd,"model":t.model,"effort":t.effort,"summary":"auto",
+                "approvalPolicy":"on-request","approvalsReviewer":"user",
+                "sandboxPolicy":{"type":"workspaceWrite","writableRoots":[],"networkAccess":false,
+                  "excludeSlashTmp":true,"excludeTmpdirEnvVar":true}
+            });
+            if let Some(dispatch) = t.options.dispatch_id {
+                params["clientUserMessageId"] = json!(dispatch.to_string());
+            }
+            ("turn/start", params)
+        }
+        NativeOperation::Compact => ("thread/compact/start", json!({"threadId":thread})),
+        NativeOperation::Goal {
+            objective,
+            token_budget,
+            max_turns,
+        } => {
+            ensure!(
+                *max_turns > 0
+                    && *token_budget > 0
+                    && *token_budget <= i64::MAX as u64
+                    && (1..=4_000).contains(&objective.trim().chars().count()),
+                "A Codex goal needs an objective up to 4,000 characters and positive limits."
+            );
+            (
+                "thread/goal/set",
+                json!({"threadId":thread,"origin":"user",
+                "objective":objective.trim(),"status":"active","tokenBudget":token_budget}),
+            )
+        }
+        NativeOperation::CompleteGoal => (
+            "thread/goal/set",
+            json!({"threadId":thread,"origin":"user","status":"complete"}),
+        ),
+        NativeOperation::ClearGoal => (
+            "thread/goal/clear",
+            json!({"threadId":thread,"origin":"user"}),
+        ),
+    };
+    Ok(json!({"id":31,"method":method,"params":params}))
 }
 
 pub(super) async fn run(
@@ -180,403 +459,22 @@ pub(super) async fn run(
     let thread = tokio::select! {
         biased;
         _ = super::cancel_before_start(controls, emit) => bail!("Stopped before sending"),
-        r = timeout(Duration::from_secs(30), start_thread(pipe, t)) => r.context("Codex thread handshake timed out")??,
+        r = timeout(Duration::from_secs(30), prepare(pipe, t, emit)) => r.context("Codex thread handshake timed out")??,
     };
     emit(Signal::Session(thread.clone()));
-    let mut input = vec![json!({"type":"text","text":t.prompt,"text_elements":[]})];
-    input.extend(
-        images
-            .iter()
-            .map(|png| json!({"type":"image","url":format!("data:image/png;base64,{png}")})),
-    );
-    pipe.send(json!({"id":31,"method":"turn/start","params":{
-        "threadId":thread,"input":input,"cwd":t.cwd,"model":t.model,"effort":t.effort,"summary":"auto",
-        "approvalPolicy":"on-request","approvalsReviewer":"user",
-        "sandboxPolicy":{"type":"workspaceWrite","writableRoots":[],"networkAccess":false,
-          "excludeSlashTmp":true,"excludeTmpdirEnvVar":true}
-    }}))
-    .await?;
-    let mut turn = String::new();
-    let mut feed = Feed::new(&thread, emit);
-    let mut steering = HashMap::<u64, String>::new();
-    let mut next = 32u64;
-    let start_limit = tokio::time::Instant::now() + Duration::from_secs(45);
-    loop {
-        let msg = tokio::select! {
-            _ = tokio::time::sleep_until(start_limit), if turn.is_empty() => bail!("Codex did not confirm turn start. Verify session before retrying"),
-            control = controls.recv() => {
-                match control {
-                    Some(Control::Decide(key, allow)) => {
-                        if let Some(Approval { id, .. }) = feed.pending.resolve(&key,emit) {
-                            let decision = if allow {"accept"} else {"decline"};
-                            pipe.send(json!({"id":id,"result":{"decision":decision}})).await?;
-                        } else { emit(Signal::Status("Approval expired".into())); }
-                    }
-                    Some(Control::Steer(text)) if !turn.is_empty() && !text.trim().is_empty() => {
-                        next+=1;
-                        pipe.send(json!({"id":next,"method":"turn/steer","params":{
-                            "threadId":thread,"expectedTurnId":turn,"input":[{"type":"text","text":text}]
-                        }})).await?;
-                        steering.insert(next, turn.clone());
-                    }
-                    Some(Control::Steer(_)) => emit(Signal::Status("No active turn. Steering was not delivered.".into())),
-                    Some(Control::Stop) | None => {
-                        if !turn.is_empty(){
-                            pipe.send(json!({"id":next+1,"method":"turn/interrupt",
-                                "params":{"threadId":thread,"turnId":turn}})).await?;
-                        }
-                        bail!("Codex stopped. Check the local files before resuming");
-                    }
-                }
-                continue;
-            },
-            v = pipe.next() => v?,
-        };
-        let Some(method) = msg["method"].as_str() else {
-            if msg["id"] == 31 {
-                rpc_ok(&msg)?;
-                let id = msg["result"]["turn"]["id"]
-                    .as_str()
-                    .context("Missing Codex turn ID")?;
-                ensure!(
-                    identifier(id) && (turn.is_empty() || turn == id),
-                    "Unexpected Codex turn"
-                );
-                turn = id.into();
-                emit(Signal::Steerable);
-                emit(Signal::Status(format!(
-                    "Codex · {} · {}",
-                    t.model, t.effort
-                )));
-            } else if let Some(id) = msg["id"].as_u64().and_then(|id| steering.remove(&id)) {
-                let text = if msg["result"]["turnId"] == id {
-                    "Steering delivered"
-                } else {
-                    "Steering declined or stale. Send a new follow-up."
-                };
-                emit(Signal::Status(text.into()));
-            }
-            continue;
-        };
-        let p = &msg["params"];
-        if let Some(id) = msg.get("id") {
-            if feed.active(p, &turn) {
-                feed.request(pipe, method, p, id, &t.cwd).await?;
-            } else {
-                unsupported(pipe, id).await?;
-            }
-            continue;
-        }
-        match method {
-            "account/rateLimits/updated" => {
-                let limits = usage::codex_limits(p);
-                if !limits.is_empty() {
-                    emit(Signal::Limits(limits));
-                }
-            }
-            "account/updated" if p["authMode"].as_str().is_some_and(|s| s != "chatgpt") => {
-                bail!("Codex account changed")
-            }
-            "turn/started" if p["threadId"] == thread && turn.is_empty() => {
-                let id = p["turn"]["id"].as_str().context("Missing turn ID")?;
-                ensure!(identifier(id), "Invalid turn ID");
-                turn = id.into();
-            }
-            "turn/completed"
-                if !turn.is_empty() && p["threadId"] == thread && p["turn"]["id"] == turn =>
-            {
-                ensure!(
-                    feed.pending.pending.is_empty(),
-                    "Codex completed with unresolved approvals"
-                );
-                if !steering.is_empty() {
-                    emit(Signal::Status("Steering delivery not confirmed".into()));
-                }
-                ensure!(
-                    p["turn"]["status"] == "completed",
-                    "Codex {}: {}",
-                    p["turn"]["status"].as_str().unwrap_or("ended"),
-                    label(
-                        p["turn"]["error"]["message"]
-                            .as_str()
-                            .unwrap_or("check the local files")
-                    )
-                );
-                return Ok(());
-            }
-            _ if !turn.is_empty() => feed.notify(method, p, &turn, &t.cwd)?,
-            _ => {}
-        }
+    let request = dispatch(t, &thread, images)?;
+    tokio::select! {
+        biased;
+        _ = super::cancel_before_start(controls, emit) => bail!("Stopped before sending"),
+        r = before_send(t, emit) => r?,
     }
+    let mut runtime = runtime::Runtime::new(&thread, t, emit);
+    let result = runtime.drive(pipe, controls, request).await;
+    runtime.finish(pipe, result.is_err()).await;
+    result
 }
 
-struct Approval {
-    id: Value,
-    thread: String,
-}
-
-struct Agent {
-    parent: String,
-    name: String,
-    task: String,
-    turn: Option<String>,
-    ended: HashSet<String>,
-}
-
-// Each app-server process owns one root turn. Never resume or inject a turn to
-// observe a subagent. Only native spawn records can extend this routing table.
-struct Feed<'a> {
-    root: &'a str,
-    emit: Sink<'a>,
-    children: HashMap<String, Agent>,
-    pending: Approvals<Approval>,
-    text_bytes: HashMap<String, usize>,
-    file_output: HashSet<String>,
-    summary_parts: HashMap<String, u64>,
-    thoughts: HashMap<String, std::time::Instant>,
-    commands: HashMap<String, String>,
-    usage: usage::Codex,
-}
-
-impl<'a> Feed<'a> {
-    fn new(root: &'a str, emit: Sink<'a>) -> Self {
-        Self {
-            root,
-            emit,
-            children: HashMap::new(),
-            pending: Approvals::new(),
-            text_bytes: HashMap::new(),
-            file_output: HashSet::new(),
-            summary_parts: HashMap::new(),
-            thoughts: HashMap::new(),
-            commands: HashMap::new(),
-            usage: usage::Codex::default(),
-        }
-    }
-
-    fn active(&self, p: &Value, root_turn: &str) -> bool {
-        let (Some(thread), Some(turn)) = (p["threadId"].as_str(), p["turnId"].as_str()) else {
-            return false;
-        };
-        !root_turn.is_empty()
-            && if thread == self.root {
-                turn == root_turn
-            } else {
-                self.children.get(thread).and_then(|a| a.turn.as_deref()) == Some(turn)
-            }
-    }
-
-    async fn request(
-        &mut self,
-        pipe: &mut Pipe,
-        method: &str,
-        p: &Value,
-        id: &Value,
-        cwd: &Path,
-    ) -> Result<()> {
-        let emit = self.emit;
-        let thread = string(&p["threadId"]);
-        match method {
-            "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
-                let command = string(&p["command"]);
-                let allowed = !command.is_empty()
-                    && command.len() <= 1500
-                    && method == "item/commandExecution/requestApproval"
-                    && p["networkApprovalContext"].is_null()
-                    && (p.get("kind").is_none() || p["kind"] == "command")
-                    && p["cwd"].as_str().is_some_and(|dir| {
-                        Path::new(dir).is_absolute()
-                            && Path::new(dir)
-                                .canonicalize()
-                                .is_ok_and(|d| d.starts_with(cwd))
-                    });
-                if !allowed {
-                    pipe.send(json!({"id":id,"result":{"decision":"decline"}}))
-                        .await?;
-                    emit(Signal::Status(
-                        "Declined an unsupported command or extended write request".into(),
-                    ));
-                    return Ok(());
-                }
-                let who = self
-                    .children
-                    .get(thread)
-                    .map(|a| format!("Subagent {} · {thread}\n", a.name))
-                    .unwrap_or_default();
-                self.pending.ask(
-                    id.to_string(),
-                    format!(
-                        "{who}Run once with network access in {}?\n{command}",
-                        string(&p["cwd"])
-                    ),
-                    Approval {
-                        id: id.clone(),
-                        thread: thread.into(),
-                    },
-                    emit,
-                )?;
-            }
-            "item/permissions/requestApproval" => {
-                pipe.send(json!({"id":id,"result":{"permissions":{},"scope":"turn"}}))
-                    .await?;
-                emit(Signal::Status(
-                    "Declined additional filesystem or network access".into(),
-                ));
-            }
-            _ => {
-                unsupported(pipe, id).await?;
-                emit(Signal::Status(format!(
-                    "Unsupported Codex request · {}",
-                    label(method)
-                )));
-            }
-        }
-        Ok(())
-    }
-
-    fn register(&mut self, parent: &str, id: &str, name: &str, task: &str) {
-        if id == self.root
-            || !identifier(id)
-            || (parent != self.root && !self.children.get(parent).is_some_and(|a| a.turn.is_some()))
-        {
-            return;
-        }
-        let child = self.children.entry(id.into()).or_insert_with(|| Agent {
-            parent: parent.into(),
-            name: id.into(),
-            task: String::new(),
-            turn: None,
-            ended: HashSet::new(),
-        });
-        if child.parent != parent {
-            return;
-        }
-        if !name.is_empty() {
-            child.name = label(name);
-        }
-        if !task.is_empty() && (child.task.is_empty() || name.is_empty()) {
-            child.task = label(task);
-        }
-        self.state(id, "running", "");
-    }
-
-    fn state(&mut self, id: &str, status: &str, text: &str) {
-        let Some(a) = self.children.get_mut(id) else {
-            return;
-        };
-        if status != "running" {
-            if let Some(turn) = a.turn.take() {
-                a.ended.insert(turn);
-            }
-            self.pending.cancel(|req| req.thread == id, self.emit);
-        }
-        let title = if a.task.is_empty() {
-            "Subagent".into()
-        } else {
-            format!("Subagent · {}", a.task)
-        };
-        (self.emit)(Signal::Activity(Activity {
-            key: format!("agent/{id}"),
-            kind: "subagent".into(),
-            title,
-            agent: a.name.clone(),
-            text: text.into(),
-            status: status.into(),
-            ..Default::default()
-        }));
-    }
-
-    fn notify(&mut self, method: &str, p: &Value, turn: &str, cwd: &Path) -> Result<()> {
-        let id = string(&p["threadId"]);
-        match method {
-            "thread/started" => {
-                let t = &p["thread"];
-                let source = &t["source"]["subAgent"]["thread_spawn"];
-                let parent = t["parentThreadId"]
-                    .as_str()
-                    .unwrap_or_else(|| string(&source["parent_thread_id"]));
-                if !parent.is_empty()
-                    && source["parent_thread_id"]
-                        .as_str()
-                        .is_none_or(|s| s == parent)
-                    && t["cwd"].as_str().is_some_and(|s| Path::new(s) == cwd)
-                    && t["modelProvider"].as_str().is_none_or(|s| s == "openai")
-                {
-                    self.register(
-                        parent,
-                        string(&t["id"]),
-                        t["agentNickname"]
-                            .as_str()
-                            .unwrap_or_else(|| string(&source["agent_nickname"])),
-                        string(&t["agentRole"]),
-                    );
-                }
-            }
-            "turn/started" => {
-                let started = &p["turn"];
-                let key = string(&started["id"]);
-                if let Some(a) = self.children.get_mut(id)
-                    && identifier(key)
-                    && a.turn.is_none()
-                    && !a.ended.contains(key)
-                    && started["rootTurnId"].as_str().is_none_or(|s| s == turn)
-                {
-                    a.turn = Some(key.into());
-                    self.state(id, "running", "");
-                }
-            }
-            "turn/completed" => {
-                if self
-                    .children
-                    .get(id)
-                    .and_then(|a| a.turn.as_deref())
-                    .is_some_and(|s| p["turn"]["id"] == s)
-                {
-                    self.state(
-                        id,
-                        status(&p["turn"], true),
-                        string(&p["turn"]["error"]["message"]),
-                    );
-                }
-            }
-            "thread/closed" => {
-                self.state(id, "ended", "");
-                self.children.remove(id);
-            }
-            "thread/status/changed" => match string(&p["status"]["type"]) {
-                "active" => self.state(id, "running", ""),
-                "systemError" => self.state(id, "failed", ""),
-                "idle" if self.children.get(id).is_some_and(|a| a.turn.is_some()) => {
-                    self.state(id, "done", "")
-                }
-                _ => {}
-            },
-            "serverRequest/resolved" => self.pending.cancel(
-                |req| req.thread == id && req.id == p["requestId"],
-                self.emit,
-            ),
-            _ if !self.active(p, turn) => {}
-            "thread/tokenUsage/updated" if id == self.root => {
-                self.usage.snapshot(&p["tokenUsage"], self.emit)
-            }
-            "model/rerouted" => bail!("Codex rerouted to another model. Stopped the attempt"),
-            "error" => {
-                let reason = label(p["error"]["message"].as_str().unwrap_or("Codex error"));
-                if p["willRetry"] == true {
-                    (self.emit)(Signal::Status(format!("Retrying · {reason}")))
-                } else if id == self.root {
-                    bail!("{reason}")
-                } else {
-                    self.state(id, "failed", &reason)
-                }
-            }
-            "turn/plan/updated" => self.item(method, p, id),
-            _ if method.starts_with("item/") => self.item(method, p, id),
-            _ => {}
-        }
-        Ok(())
-    }
-
+impl Feed<'_> {
     fn item(&mut self, method: &str, p: &Value, thread: &str) {
         // Do not copy raw reasoning deltas into a timeline row, even temporarily.
         if method.starts_with("item/reasoning/")
@@ -600,24 +498,46 @@ impl<'a> Feed<'a> {
             (method, string(&p["itemId"]))
         };
         let mut key = format!("item/{thread}/{}/{id}", string(&p["turnId"]));
-        if key.len() > 300 {
+        if key.len() > 300 || id.contains('/') {
             key = blake3::hash(key.as_bytes()).to_string();
+        }
+        // Deltas have no sequence number. Equal consecutive text can be
+        // intentional. Suppress duplicate lifecycle events and late output
+        // after a terminal item, preserving the authoritative final text.
+        if !id.is_empty() {
+            if self.completed.contains(&key) {
+                return;
+            }
+            if complete {
+                self.started.remove(&key);
+                self.completed.insert(key.clone());
+            } else if update && !self.started.insert(key.clone()) {
+                return;
+            }
         }
         let mut row = Activity {
             key,
             status: status(i, complete).into(),
-            agent: self
-                .children
-                .get(thread)
-                .map(|a| a.name.clone())
-                .unwrap_or_default(),
             ..Default::default()
         };
+        self.scope(thread, &mut row);
         if !update {
             row.append = true;
             row.text = string(&p["delta"]).into();
         }
         let (category, title) = match kind {
+            "userMessage" if thread != self.root && complete && i["clientId"].is_null() => {
+                row.text = array(&i["content"])
+                    .iter()
+                    .filter(|v| v["type"] == "text")
+                    .filter_map(|v| v["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if row.text.is_empty() {
+                    return;
+                }
+                ("system", "Agent instruction".into())
+            }
             "agentMessage" | "item/agentMessage/delta" => {
                 if update {
                     row.text = string(&i["text"]).into();
@@ -631,6 +551,14 @@ impl<'a> Feed<'a> {
                         let sent = self.text_bytes.remove(&row.key).unwrap_or_default();
                         if let Some(tail) = row.text.get(sent..).filter(|s| !s.is_empty()) {
                             (self.emit)(Signal::Text(tail.into()));
+                        }
+                        if matches!(string(&i["phase"]), "final_answer" | "finalAnswer")
+                            && !id.is_empty()
+                            && i["delivery"].is_null()
+                            && i["moderation"]["moderated"] != true
+                            && !row.text.is_empty()
+                        {
+                            (self.emit)(Signal::Answer(row.text.clone()));
                         }
                     }
                 }
@@ -670,7 +598,27 @@ impl<'a> Feed<'a> {
                 for change in array(changes) {
                     let path = string(&change["path"]);
                     let action = string(&change["kind"]["type"]);
-                    let display = if let Some(to) = change["kind"]["move_path"].as_str() {
+                    let moved = change["kind"]["move_path"]
+                        .as_str()
+                        .or_else(|| change["kind"]["movePath"].as_str());
+                    if complete
+                        && i["status"] == "completed"
+                        && row.status == "done"
+                        && !id.is_empty()
+                        && !path.is_empty()
+                        && matches!(action, "add" | "update" | "delete")
+                        && let Some(diff) = change["diff"].as_str()
+                    {
+                        (self.emit)(Signal::Proof(crate::checkout::Proof {
+                            agent: thread.into(),
+                            item: row.key.clone(),
+                            path: path.into(),
+                            kind: action.into(),
+                            moved_to: moved.map(String::from),
+                            diff: diff.into(),
+                        }));
+                    }
+                    let display = if let Some(to) = moved {
                         format!("{path} → {to}")
                     } else {
                         path.to_owned()
@@ -690,6 +638,9 @@ impl<'a> Feed<'a> {
                     (self.emit)(Signal::Activity(Activity {
                         key: format!("{}/output", row.key),
                         status: row.status.clone(),
+                        actor: row.actor.clone(),
+                        parent: row.parent.clone(),
+                        agent: row.agent.clone(),
                         ..Default::default()
                     }))
                 }
@@ -731,9 +682,7 @@ impl<'a> Feed<'a> {
                     "dynamicToolCall" => &i["contentItems"],
                     _ => &i["output"],
                 };
-                row.text = if let Some(error) = i["error"]["message"].as_str() {
-                    error.into()
-                } else if let Some(s) = output.as_str() {
+                row.text = if let Some(s) = output.as_str() {
                     s.into()
                 } else {
                     array(output)
@@ -742,6 +691,11 @@ impl<'a> Feed<'a> {
                         .collect::<Vec<_>>()
                         .join("\n")
                 };
+                if row.text.is_empty() && i["error"].is_object() {
+                    row.status = "failed".into();
+                    row.text =
+                        "Tool call failed. Check the selected tool and its availability.".into();
+                }
                 ("tool", label(&format!("{source} {tool}")))
             }
             "item/reasoning/summaryPartAdded" | "item/reasoning/summaryTextDelta" | "reasoning" => {
@@ -763,9 +717,10 @@ impl<'a> Feed<'a> {
                     row.text = parts.join("\n\n");
                     if complete {
                         if self.summary_parts.remove(&row.key).is_none() && row.text.is_empty() {
-                            if let Some(row) =
+                            if let Some(mut row) =
                                 since.and_then(|since| thought(row.key, &row.agent, since))
                             {
+                                self.scope(thread, &mut row);
                                 (self.emit)(Signal::Activity(row));
                             }
                             return;
@@ -830,8 +785,9 @@ impl<'a> Feed<'a> {
                 ("plan", label(p["explanation"].as_str().unwrap_or("Plan")))
             }
             "contextCompaction" if thread == self.root => {
-                if complete {
-                    self.usage.compacted(id, self.emit);
+                if complete && !id.is_empty() && row.status == "done" {
+                    self.compacted = true;
+                    self.usage.compacted(&row.key, self.emit);
                 }
                 return;
             }
@@ -842,6 +798,13 @@ impl<'a> Feed<'a> {
             ),
             "subAgentActivity" => {
                 let id = string(&i["agentThreadId"]);
+                if self
+                    .children
+                    .get(id)
+                    .is_some_and(|agent| agent.parent != thread)
+                {
+                    return;
+                }
                 match string(&i["kind"]) {
                     "started" => self.register(thread, id, string(&i["agentPath"]), ""),
                     "interacted" => self.state(id, "running", ""),
@@ -859,6 +822,17 @@ impl<'a> Feed<'a> {
         };
         row.kind = category.into();
         row.title = title;
+        if self.measure_progress
+            && complete
+            && matches!(category, "assistant" | "command" | "file" | "tool")
+            && (!row.text.is_empty() || category != "assistant")
+        {
+            let progress = self.progress.get_or_insert_with(blake3::Hasher::new);
+            for field in [category, &row.title, &row.text] {
+                progress.update(&(field.len() as u64).to_le_bytes());
+                progress.update(field.as_bytes());
+            }
+        }
         (self.emit)(Signal::Activity(row));
     }
 
@@ -876,8 +850,17 @@ impl<'a> Feed<'a> {
         row.text = prompt.into();
         if let Some(states) = item["agentsStates"].as_object() {
             for (id, s) in states {
-                let message = string(&s["message"]);
-                if self.children.contains_key(id) {
+                let message = if matches!(string(&s["status"]), "errored" | "notFound") {
+                    "Subagent unavailable or failed. Review its latest activity."
+                } else {
+                    string(&s["message"])
+                };
+                if self
+                    .children
+                    .get(id)
+                    .is_some_and(|agent| agent.parent == thread)
+                    && (targets.iter().any(|target| target == id) || operation == "listAgents")
+                {
                     self.state(id, status(s, false), message);
                 } else if !message.is_empty() {
                     row.text.push_str(&format!("\n{id} · {message}"));
@@ -904,10 +887,14 @@ impl<'a> Feed<'a> {
             .map(|id| self.children.get(id).map(|a| a.name.as_str()).unwrap_or(id))
             .collect::<Vec<_>>()
             .join(", ");
-        if !names.is_empty() {
-            row.agent = names;
+        // A collaboration call belongs to its sender. Assigning all of its
+        // recipients as one display name creates a fictitious child.
+        row.kind = if thread == self.root {
+            "subagent"
+        } else {
+            "tool"
         }
-        row.kind = "subagent".into();
+        .into();
         row.title = match operation {
             "spawnAgent" => "Spawn subagent",
             "wait" => "Wait for subagents",
@@ -918,6 +905,9 @@ impl<'a> Feed<'a> {
             _ => "Message to subagent",
         }
         .into();
+        if !names.is_empty() {
+            row.title.push_str(&format!(" · {}", label(&names)));
+        }
         (self.emit)(Signal::Activity(row));
     }
 }
@@ -937,7 +927,8 @@ fn status(item: &Value, complete: bool) -> &'static str {
         _ if item["success"] == false || item["exitCode"].as_i64().is_some_and(|n| n != 0) => {
             "failed"
         }
-        "completed" | "shutdown" => "done",
+        "completed" => "done",
+        "shutdown" => "ended",
         _ if complete => "done",
         _ => "running",
     }

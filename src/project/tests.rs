@@ -229,3 +229,63 @@ fn invalid_refresh_cannot_erase_the_last_good_catalog() -> Result<()> {
     assert_eq!(p.items[0].slug, "toggle");
     Ok(())
 }
+
+#[test]
+fn references_are_explicit_static_metadata_and_never_executed() -> Result<()> {
+    let dir = example()?;
+    let root = dir.path();
+    let map = root.join("examples.ts");
+    let profile = r#"
+inventory = "catalog.json"
+[references]
+path = "examples.ts"
+export = "links"
+group = "Inputs"
+object_provider = "Studio"
+acronyms = ["api"]
+rules = [{provider="Public", href="https://example.invalid/{path}"}]
+"#;
+    fs::write(
+        &map,
+        r#"
+        const group = {toggle: {title: "Switch", href: "https://example.invalid/toggle"}};
+        export const links = {...group};
+        throw new Error("never execute");
+    "#,
+    )?;
+    let project = load(root, profile)?;
+    let item = &project.items[0];
+    let link = item.reference.as_ref().unwrap();
+    assert_eq!(link.provider, "Studio");
+    assert_eq!(link.title, "Switch");
+    assert_eq!(link.href, "https://example.invalid/toggle");
+    assert!(!project.show_components());
+    let configured = project.profile.unwrap();
+    fs::write(
+        &map,
+        r#"export const links = {"toggle": "controls/api-editor"}"#,
+    )?;
+    let updated = configured.read_inventory()?.remove(0).reference.unwrap();
+    assert_eq!(updated.provider, "Public");
+    assert_eq!(updated.title, "API Editor");
+    assert_eq!(updated.href, "https://example.invalid/controls/api-editor");
+    for invalid in [
+        r#"const links = { toggle: run() }"#,
+        r#"const links = { ...links }"#,
+        r#"const links = { toggle: "../private" }"#,
+        r#"const links = { toggle: "a", toggle: "b" }"#,
+        r#"const links = { toggle: { title: "Hidden", href:"file:///etc/profile" } }"#,
+        r#"const links = {}"#,
+        r#"const links = { toggle: "one", missing: "two" }"#,
+    ] {
+        fs::write(&map, invalid)?;
+        assert!(configured.read_inventory().is_err(), "{invalid}");
+    }
+    fs::remove_file(&map)?;
+    symlink("model.ts", &map)?;
+    assert!(configured.read_inventory().is_err());
+    let generic = load(root, r#"inventory="catalog.json""#)?;
+    assert!(generic.items[0].reference.is_none());
+    assert!(Project::folder(root)?.items.is_empty());
+    Ok(())
+}

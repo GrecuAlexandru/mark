@@ -9,6 +9,10 @@ use std::{
 };
 
 mod inventory;
+mod references;
+mod sensitive;
+pub(crate) use sensitive::sensitive;
+pub(crate) mod source;
 #[cfg(test)]
 mod tests;
 
@@ -26,6 +30,8 @@ pub struct Profile {
     pub root: PathBuf,
     #[serde(default)]
     pub inventory: PathBuf,
+    #[serde(default)]
+    pub references: Option<references::References>,
     #[serde(default = "default_preview")]
     pub preview: String,
     #[serde(default)]
@@ -39,6 +45,8 @@ pub struct Profile {
     #[serde(default)]
     pub ready: Option<String>,
     #[serde(default)]
+    pub visual_target: Option<String>,
+    #[serde(default)]
     pub routes: std::collections::BTreeMap<String, Route>,
     pub dark: Option<String>,
     pub light: Option<String>,
@@ -46,6 +54,8 @@ pub struct Profile {
     pub checks: crate::checks::Checks,
     #[serde(default)]
     pub agents: Agents,
+    #[serde(default)]
+    pub extensions: crate::extensions::Config,
     #[serde(default)]
     pub ui: ProjectUi,
 }
@@ -121,6 +131,16 @@ pub struct Item {
     pub group: String,
     #[serde(default)]
     pub description: String,
+    /// Only a trusted profile can opt in to reading a reference map.
+    #[serde(skip)]
+    pub reference: Option<Reference>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Reference {
+    pub provider: String,
+    pub title: String,
+    pub href: String,
 }
 
 #[derive(Clone, Debug)]
@@ -197,6 +217,7 @@ impl Project {
         Self {
             profile: None,
             items: vec![Item {
+                reference: None,
                 slug: "signal".into(),
                 title: "Signal mixer".into(),
                 group: "Fixture".into(),
@@ -314,6 +335,7 @@ impl Item {
             title: "New chat".into(),
             group: "Conversation".into(),
             description: String::new(),
+            reference: None,
         })
     }
 }

@@ -23,6 +23,10 @@ pub enum Phase {
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Line {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub actor: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub parent: String,
     pub key: String,
     pub kind: String,
     pub title: String,
@@ -36,6 +40,40 @@ pub struct Line {
     #[serde(default, skip_serializing_if = "is_zero")]
     pub at: i64,
 }
+impl Line {
+    // Older, name-only transcripts stay readable.
+    pub fn identity(&self) -> &str {
+        if self.actor.is_empty() {
+            &self.agent
+        } else {
+            &self.actor
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Participant {
+    pub id: String,
+    pub parent: String,
+    pub name: String,
+    pub assignment: String,
+    pub status: String,
+    pub started: i64,
+    pub ended: Option<i64>,
+    // Live addresses must never survive a restart.
+    #[serde(skip)]
+    pub target: Option<ChildTarget>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChildTarget {
+    pub epoch: uuid::Uuid,
+    pub thread: String,
+    pub turn: String,
+    pub direct: bool,
+}
+
 fn is_zero(at: &i64) -> bool {
     *at == 0
 }
@@ -89,6 +127,13 @@ pub struct Choice {
 }
 #[derive(Clone, Debug, Default)]
 pub struct Panel {
+    pub goal: Option<Box<crate::engine::goals::Goal>>,
+    pub goal_running: bool,
+    pub participants: Vec<Participant>,
+    pub tickets: Vec<(String, String)>,
+    pub scheduled: bool,
+    pub uncertain: bool,
+    pub can_compact: bool,
     pub choice: Option<Choice>,
     pub meter_at: Option<std::time::Instant>,
     pub visual: Option<Box<crate::visual::Report>>,
@@ -121,6 +166,10 @@ pub struct Version {
 }
 #[derive(Debug)]
 pub enum Action {
+    WithExtension(Box<(Action, crate::extensions::Selection)>),
+    Goal(Option<String>, crate::engine::goals::Edit),
+    Child(ChildTarget, Option<String>),
+    Compact,
     Chat(Provider, String),
     Enqueue(String),
     Dequeue,
