@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" />
+  <title>Signal mixer</title>
+  <link rel="stylesheet" href="mix.css" />
+  <main>
+    <header><b>STUDIO &nbsp;/&nbsp; 01</b><span>STEREO</span></header>
+    <h1>Signal mixer</h1>
+    <div class="bars" aria-hidden="true"></div>
+    <label for="gain">Gain <output for="gain"></output></label>
+    <input id="gain" type="range" min="0" max="100" value="50" />
+    <footer>
+      <button type="button" aria-pressed="false">Mute</button
+      ><span id="mode"></span>
+    </footer>
+  </main>
+  <script type="importmap">
+    { "imports": { "@mix/model": "./model.js" } }
+  </script>
+  <script type="module">
+    import { step, mode } from "@mix/model";
+    const $ = (selector) => document.querySelector(selector);
+    const gain = $("#gain"),
+      button = $("button");
+    gain.step = step;
+    $("#mode").textContent = mode;
+    for (let i = 0; i < 36; i++) {
+      const bar = document.createElement("i");
+      bar.style.height =
+        18 + 74 * Math.abs(Math.sin(i * 0.27) * Math.cos(i * 0.81)) + "%";
+      $(".bars").append(bar);
+    }
+    function paint() {
+      $("output").textContent = gain.value + "%";
+      document
+        .querySelectorAll("i")
+        .forEach((el, i) =>
+          el.classList.toggle(
+            "on",
+            i < gain.value * 0.36 && button.ariaPressed === "false",
+          ),
+        );
+    }
+    button.onclick = () => {
+      button.ariaPressed = String(button.ariaPressed !== "true");
+      paint();
+    };
+    gain.oninput = paint;
+    paint();
+  </script>
+</html>

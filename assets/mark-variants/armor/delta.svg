@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="384" height="384" viewBox="0 0 128 128">
+  <title>Mark · Delta</title>
+  <path fill="#f84738" d="M16.66 19H102.68L91.14 39H5.11Z"/>
+  <path fill="#f84738" transform="rotate(120 64 60)" d="M16.66 19H102.68L91.14 39H5.11Z"/>
+  <path fill="#f84738" transform="rotate(240 64 60)" d="M16.66 19H102.68L91.14 39H5.11Z"/>
+  <path fill="#b1222f" d="M16.66 19L28.21 39H5.11Z"/>
+  <path fill="#b1222f" transform="rotate(120 64 60)" d="M16.66 19L28.21 39H5.11Z"/>
+  <path fill="#b1222f" transform="rotate(240 64 60)" d="M16.66 19L28.21 39H5.11Z"/>
+  <path fill="#ffcb70" d="M41.48 47H86.52L64 86Z"/>
+</svg>

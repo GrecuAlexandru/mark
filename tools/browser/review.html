@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Mark · Compare</title>
+    <link rel="stylesheet" href="review.css" />
+    <script type="module" src="review.js"></script>
+  </head>
+  <body>
+    <header>
+      <div class="identity">
+        <strong>
+          <span class="logo" aria-hidden="true"><!-- mark-symbol --></span>
+          Mark
+        </strong>
+        <h1>Preparing review…</h1>
+      </div>
+      <div class="controls">
+        <div class="layout" role="group" aria-label="Layout">
+          <button
+            aria-pressed="true"
+            data-view="both"
+            title="Compare both revisions"
+          >
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <rect x="3" y="4" width="18" height="16" rx="3" />
+              <path d="M12 4v16" />
+            </svg>
+            Both
+          </button>
+          <button
+            aria-pressed="false"
+            data-view="A"
+            title="Show only revision A"
+          >
+            A
+          </button>
+          <button
+            aria-pressed="false"
+            data-view="B"
+            title="Show only revision B"
+          >
+            B
+          </button>
+        </div>
+        <button
+          id="swap"
+          aria-label="Swap"
+          title="Swap sides without resetting state"
+        >
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M4 8h16l-4-4M20 16H4l4 4" />
+          </svg>
+          <span>Swap</span>
+        </button>
+        <div class="viewport">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M3 5v14M21 5v14M6 12h12m-9-3-3 3 3 3m6-6 3 3-3 3" />
+          </svg>
+          <select
+            id="width"
+            aria-label="Viewport width"
+            title="Viewport width in pixels"
+          >
+            <option value="">Fit</option>
+            <option>320</option>
+            <option>375</option>
+            <option>1280</option>
+          </select>
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="m6 9 6 6 6-6" />
+          </svg>
+        </div>
+        <div class="preferences" role="group" aria-label="Preview settings">
+          <button
+            id="theme"
+            disabled
+            aria-pressed="false"
+            aria-label="Dark"
+            title="Emulate dark system preference"
+          >
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M20.7 14.3A9 9 0 0 1 9.7 3.3a9 9 0 1 0 11 11Z" />
+            </svg>
+            <span>Dark</span>
+          </button>
+          <button
+            id="motion"
+            disabled
+            aria-pressed="false"
+            aria-label="Reduce motion"
+            title="Reduce motion in both previews"
+          >
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <circle cx="15" cy="12" r="6.5" />
+              <path d="M2 12h3M4 7h2M4 17h2" />
+            </svg>
+            <span>Reduce motion</span>
+          </button>
+          <button
+            id="reset"
+            disabled
+            aria-label="Reset"
+            title="Reset both previews"
+          >
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M4 4v6h6M4 10a8.3 8.3 0 1 1 .8 6" />
+            </svg>
+            <span>Reset</span>
+          </button>
+        </div>
+        <button
+          id="pin"
+          aria-pressed="false"
+          disabled
+          title="Pin a note to a point in either preview"
+        >
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path
+              d="M5 4h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-9l-5 4v-4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Z"
+            />
+            <path d="M9 11h6m-3-3v6" />
+          </svg>
+          Pin note
+        </button>
+      </div>
+    </header>
+    <main></main>
+    <div class="statusbar">
+      <span class="owner">
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <path d="m4 3 16 7-7 3-3 7ZM13 13l7 7" />
+        </svg>
+        You’re in control
+      </span>
+      <span id="status" role="status">Loading both previews…</span>
+      <button id="attach" hidden disabled title="Attach the current preview to the next agent follow-up on this revision" aria-pressed="false">Attach view</button>
+    </div>
+    <template>
+      <section>
+        <h2 class="label">
+          <b></b>
+          <span class="revision"></span>
+          <code></code>
+          <small></small>
+        </h2>
+        <div class="scroller">
+          <div class="surface">
+            <iframe
+              sandbox="allow-scripts allow-same-origin allow-forms"
+              referrerpolicy="no-referrer"
+            ></iframe>
+            <button
+              class="target"
+              aria-label="Pin a note in this preview"
+              aria-describedby="status"
+              hidden
+            >
+              <svg class="crosshair" viewBox="0 0 32 32" aria-hidden="true">
+                <circle cx="16" cy="16" r="9" />
+                <path d="M16 1v10m0 10v10M1 16h10m10 0h10" />
+                <circle cx="16" cy="16" r="1" />
+              </svg>
+            </button>
+          </div>
+        </div>
+      </section>
+    </template>
+    <dialog aria-labelledby="note-title" aria-describedby="point">
+      <form>
+        <h2 id="note-title"></h2>
+        <p id="point"></p>
+        <textarea
+          aria-label="Note"
+          placeholder="What would you change?"
+          required
+          maxlength="2000"
+          autofocus
+        ></textarea>
+        <footer>
+          <button type="button" id="cancel">Cancel</button>
+          <button type="submit">Save note</button>
+        </footer>
+      </form>
+    </dialog>
+  </body>
+</html>

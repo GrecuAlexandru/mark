@@ -1,0 +1,7 @@
+/target/
+**/node_modules/
+/.mark-tools/
+*.local.toml
+/mark-ade.md
+*.log
+.env*

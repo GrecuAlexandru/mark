@@ -1,0 +1,279 @@
+//! Main-session accounting. A provider can repeat, correct, or omit a snapshot.
+//! Recalculate the contribution from a fixed baseline for each turn.
+use crate::harness::Usage;
+use serde::{Deserialize, Serialize};
+use std::time::Instant;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Metrics {
+    pub turns: u64,
+    pub total: Usage,
+    pub last: Usage,
+    pub elapsed_ms: u64,
+    pub first_text_ms: Option<u64>,
+    /// Unicode scalar values actually received as main assistant text.
+    /// This counter never contributes to the provider's token ledger.
+    pub visible_chars: u64,
+    cursor: Usage,
+}
+
+pub struct Clock {
+    pub(crate) started: Instant,
+    before: Usage,
+    baseline: Usage,
+    independent: bool,
+}
+impl Metrics {
+    pub fn start(&mut self, resume: bool) -> Clock {
+        self.turns = self.turns.saturating_add(1);
+        self.elapsed_ms = 0;
+        self.first_text_ms = None;
+        self.visible_chars = 0;
+        self.last = Usage::default();
+        if !resume {
+            self.cursor = Usage::default();
+            self.total.context_used = None;
+            self.total.context_limit = None;
+        }
+        Clock {
+            started: Instant::now(),
+            before: self.total.clone(),
+            baseline: self.cursor.clone(),
+            independent: false,
+        }
+    }
+    /// An owner-requested visual review starts a separate client thread.
+    /// Its tokens count once, while the parent keeps its context and resume cursor.
+    pub fn start_review(&mut self) -> Clock {
+        let mut clock = self.start(true);
+        clock.baseline = Usage::default();
+        clock.independent = true;
+        clock
+    }
+    pub fn tick(&mut self, clock: &Clock) {
+        self.elapsed_ms = clock.started.elapsed().as_millis() as u64;
+    }
+    pub fn observe_text(&mut self, text: &str) {
+        if !text.is_empty() {
+            self.first_text_ms.get_or_insert(self.elapsed_ms);
+            self.visible_chars = self
+                .visible_chars
+                .saturating_add(text.chars().count() as u64);
+        }
+    }
+
+    /// A separate live rate for clients that only send tokens after generation.
+    pub fn char_speed(&self) -> Option<f64> {
+        (self.visible_chars > 0 && self.elapsed_ms > 0)
+            .then_some(1000. * self.visible_chars as f64 / self.elapsed_ms as f64)
+    }
+    pub fn speed(&self) -> Option<f64> {
+        (self.elapsed_ms > 0)
+            .then(|| {
+                self.last
+                    .output
+                    .map(|n| 1000. * n as f64 / self.elapsed_ms as f64)
+            })
+            .flatten()
+    }
+    pub fn report(&mut self, clock: &Clock, usage: &Usage) {
+        self.tick(clock);
+        // A replay can be newer than the turn baseline and still older than
+        // the most recently accepted snapshot. Reject the whole stale frame,
+        // including its context gauge. A smaller *context* alone is valid.
+        let cursor = if clock.independent {
+            &self.last
+        } else {
+            &self.cursor
+        };
+        if usage.cumulative
+            && usage
+                .total
+                .zip(cursor.total)
+                .is_some_and(|(new, old)| new < old)
+        {
+            return;
+        }
+        macro_rules! counter {
+            ($field:ident, $thread:expr) => {
+                if let Some(value) = usage.$field {
+                    let delta = if $thread {
+                        let prev = clock.baseline.$field.unwrap_or_default();
+                        // A regressing cumulative counter is a stale or reset
+                        // snapshot. Do not bill the entire thread a second time.
+                        value.checked_sub(prev)
+                    } else {
+                        Some(value)
+                    };
+                    if let Some(delta) = delta
+                        && (!$thread
+                            || (if clock.independent {
+                                self.last.$field
+                            } else {
+                                self.cursor.$field
+                            })
+                            .is_none_or(|old| value >= old))
+                    {
+                        self.last.$field = Some(delta);
+                        self.total.$field = Some(
+                            clock
+                                .before
+                                .$field
+                                .unwrap_or_default()
+                                .saturating_add(delta),
+                        );
+                        if !clock.independent {
+                            self.cursor.$field = Some(value);
+                        }
+                    }
+                }
+            };
+        }
+        counter!(input, usage.cumulative);
+        counter!(output, usage.cumulative);
+        counter!(cached_input, usage.cumulative);
+        counter!(cache_write, usage.cumulative);
+        counter!(reasoning_output, usage.cumulative);
+        counter!(total, usage.cumulative);
+        counter!(compactions, false);
+        if usage.context_used.is_some() {
+            self.last.context_used = usage.context_used;
+            if !clock.independent {
+                self.total.context_used = usage.context_used;
+            }
+        }
+        if usage.context_limit.is_some() {
+            self.last.context_limit = usage.context_limit;
+            if !clock.independent {
+                self.total.context_limit = usage.context_limit;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn side_review_does_not_replace_the_parent_resume_baseline() {
+        let mut m = Metrics::default();
+        let count = |total, ctx| Usage {
+            total: Some(total),
+            context_used: Some(ctx),
+            cumulative: true,
+            ..Default::default()
+        };
+        let parent = m.start(false);
+        m.report(&parent, &count(900, 600));
+        let reviewer = m.start_review();
+        m.report(&reviewer, &count(400, 200));
+        m.report(&reviewer, &count(300, 120));
+        assert_eq!(m.total.total, Some(1300));
+        assert_eq!(m.total.context_used, Some(600));
+        let back = m.start(true);
+        m.report(&back, &count(950, 620));
+        assert_eq!(m.total.total, Some(1350));
+        assert_eq!(m.last.total, Some(50));
+        assert_eq!(m.total.context_used, Some(620));
+    }
+    use super::*;
+    fn report(input: u64, output: u64, cumulative: bool) -> Usage {
+        Usage {
+            input: Some(input),
+            output: Some(output),
+            total: Some(input + output),
+            context_used: Some(input),
+            compactions: Some(1),
+            cumulative,
+            ..Default::default()
+        }
+    }
+    #[test]
+    fn reconnect_rejects_replayed_intermediate_counts_but_accepts_smaller_context() {
+        let mut m = Metrics::default();
+        let clock = m.start(false);
+        m.report(&clock, &report(50, 20, true));
+        let clock = m.start(true);
+        m.report(&clock, &report(100, 40, true));
+        m.report(&clock, &report(80, 30, true));
+        assert_eq!(m.total.total, Some(140));
+        assert_eq!(m.total.context_used, Some(100));
+        assert_eq!(m.last.output, Some(20));
+        let mut m: Metrics = serde_json::from_slice(&serde_json::to_vec(&m).unwrap()).unwrap();
+        let clock = m.start(true);
+        m.report(
+            &clock,
+            &Usage {
+                context_used: Some(4),
+                ..report(115, 42, true)
+            },
+        );
+        assert_eq!(m.total.total, Some(157));
+        assert_eq!(m.last.total, Some(17));
+        assert_eq!(m.total.context_used, Some(4));
+    }
+
+    #[test]
+    fn text_rate_is_separate_from_tokens_and_resets_on_follow_up() {
+        let mut m = Metrics::default();
+        let clock = m.start(false);
+        m.elapsed_ms = 250;
+        m.observe_text("");
+        assert_eq!(m.first_text_ms, None);
+        m.observe_text("One");
+        m.elapsed_ms = 500;
+        m.observe_text("✓");
+        assert_eq!(m.first_text_ms, Some(250));
+        assert_eq!(m.visible_chars, 4);
+        assert_eq!(m.char_speed(), Some(8.));
+        assert_eq!(m.speed(), None);
+        assert_eq!(m.total.total, None);
+        m.report(&clock, &report(15, 3, false));
+        m.elapsed_ms = 1000;
+        assert_eq!(m.speed(), Some(3.));
+        m.start(true);
+        assert_eq!(m.char_speed(), None);
+        assert_eq!(m.visible_chars, 0);
+        assert_eq!(m.total.total, Some(18));
+    }
+
+    #[test]
+    fn repeated_turn_and_resume_usage_survive_storage_and_provider_switch() {
+        let mut m = Metrics::default();
+        let clock = m.start(false);
+        for _ in 0..3 {
+            m.report(&clock, &report(100, 30, true));
+        }
+        m.report(
+            &clock,
+            &Usage {
+                context_limit: Some(1000),
+                ..Default::default()
+            },
+        );
+        assert_eq!(m.total.total, Some(130));
+        assert_eq!(m.total.compactions, Some(1));
+        let mut m: Metrics = serde_json::from_str(&serde_json::to_string(&m).unwrap()).unwrap();
+        let clock = m.start(true);
+        m.report(&clock, &report(240, 70, true));
+        m.report(&clock, &report(42, 1, true));
+        assert_eq!(m.total.total, Some(310));
+        assert_eq!(m.last.output, Some(40));
+        m.elapsed_ms = 2000;
+        assert_eq!(m.speed(), Some(20.0));
+        assert_eq!(m.total.context_limit, Some(1000));
+        let clock = m.start(false);
+        assert!(m.total.context_limit.is_none());
+        m.report(&clock, &report(50, 5, false));
+        m.report(&clock, &report(65, 7, false));
+        assert_eq!(m.total.total, Some(382));
+        let clock = m.start(true);
+        m.report(&clock, &report(42, 15, false));
+        assert_eq!(m.last.total, Some(57));
+        assert_eq!(m.total.total, Some(439));
+        assert_eq!(m.total.compactions, Some(4));
+        assert_eq!(m.turns, 4);
+        assert_eq!(m.total.cached_input, None);
+        assert_eq!(m.total.context_used, Some(42));
+    }
+}

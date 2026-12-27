@@ -1,0 +1,10 @@
+:root {
+  --accent: #8945b9;
+  --wave: #d8a2ff;
+}
+.bars i {
+  border-radius: 0;
+}
+main {
+  border-radius: 8px;
+}

@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="384" height="384" viewBox="0 0 128 128">
+  <title>Mark · Visor</title>
+  <path fill="#acb9c9" d="M33 13H95L89 38H39Z"/>
+  <path fill="#f2f4f6" d="M15 31L33 13L41 36H87L95 13L113 31V53L88 61H40L15 53Z"/>
+  <path fill="#86e5f1" d="M15 61L50 71L56 81L26 76Z"/>
+  <path fill="#86e5f1" transform="translate(128 0) scale(-1 1)" d="M15 61L50 71L56 81L26 76Z"/>
+  <path fill="#f2f4f6" d="M20 83L41 87L50 99H78L87 87L108 83L83 116H45Z"/>
+</svg>

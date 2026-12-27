@@ -1,0 +1,742 @@
+//! Everything docked below a conversation: a pending decision, the draft, and
+//! the one field used for first messages, follow-ups and review briefs.
+use super::agent::{Confirm, Followup, active, editable};
+use super::*;
+use gpui::component::menu::DropdownMenu;
+
+const STARTERS: [(&str, IconName, &str); 3] = [
+    (
+        "Explore project",
+        IconName::Search,
+        "Give me a short tour of this project. Point to its entry points, conventions and test commands. Keep the files unchanged.",
+    ),
+    (
+        "Plan a change",
+        IconName::ListChecks,
+        "Help me plan the following change before editing any files. Identify the affected code, tradeoffs and the smallest useful test.\n\n",
+    ),
+    (
+        "Review code",
+        IconName::FileCode,
+        "Review the following code for correctness, edge cases and missing tests. Include file references and explain the impact of each issue. Leave the files unchanged.\n\n",
+    ),
+];
+
+/// The primary control of the composer. Round when its icon says it all.
+fn send(id: &'static str, glyph: IconName, name: &'static str, hint: &'static str) -> Button {
+    Button::new(id)
+        .primary()
+        .icon(Icon::new(glyph).size(px(16.)))
+        .size(px(ROW))
+        .p_0()
+        .rounded(px(ROW / 2.))
+        .cursor_pointer()
+        .tooltip(hint)
+        .accessibility_label(name)
+}
+
+impl Desk {
+    /// An unsent conversation: the field, and nothing to read first.
+    pub(super) fn fresh_view(&mut self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let welcome = self
+            .project
+            .profile
+            .as_ref()
+            .map(|p| p.ui.welcome.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let status = self
+            .agents
+            .panels
+            .get(&self.index)
+            .filter(|p| !p.status.is_empty())
+            .map(|p| {
+                text(p.status.clone(), UI, agent::status(p).1)
+                    .id("agent-status")
+                    .role(Role::Status)
+                    .aria_label(p.status.clone())
+                    .test_support()
+            });
+        column()
+            .size_full()
+            .justify_center()
+            // Optically centered: the title bar already weighs on the top.
+            .pb(px(2. * chrome::HEIGHT))
+            .child(
+                measure()
+                    .gap_3()
+                    .children(self.welcome_accounts(cx))
+                    .when_some(welcome.filter(|_| !self.unconnected(cx)), |el, s| {
+                        el.child(heading(s).pb_1())
+                    })
+                    .children(status)
+                    .children(self.problem(cx))
+                    .child(self.composer(window, cx)),
+            )
+    }
+
+    pub(super) fn dock(&mut self, window: &Window, cx: &mut Context<Self>) -> Div {
+        measure()
+            .flex_shrink_0()
+            .gap_2()
+            .pt_1()
+            .pb_4()
+            .children(self.approval(cx))
+            .children(self.problem(cx))
+            .children(self.draft_bar(cx))
+            .child(if self.view_only() {
+                self.retired(cx).into_any_element()
+            } else {
+                self.composer(window, cx)
+            })
+    }
+
+    /// Whether this conversation belongs to the retired private-copy workflow.
+    pub(super) fn view_only(&self) -> bool {
+        self.agents
+            .panels
+            .get(&self.index)
+            .is_some_and(|p| p.legacy && !active(p.phase))
+    }
+    /// There is nothing to type here, so there is no field that refuses it.
+    fn retired(&self, cx: &Context<Self>) -> Div {
+        row()
+            .h(px(40.))
+            .flex_shrink_0()
+            .child(
+                caption("View only. This conversation worked in a private copy.")
+                    .id("view-only")
+                    .test_support()
+                    .aria_label("View only")
+                    .flex_1()
+                    .min_w_0()
+                    .truncate(),
+            )
+            .when(self.is_chat(), |r| {
+                r.child(
+                    action("replace-chat", "New chat")
+                        .on_click(cx.listener(|this, _, window, cx| this.new_chat(window, cx))),
+                )
+            })
+    }
+
+    /// Something this window could not do. It stays until dismissed.
+    fn problem(&self, cx: &Context<Self>) -> Option<Div> {
+        let error = self
+            .agents
+            .error
+            .as_ref()
+            .or(self.save_error.as_ref())?
+            .clone();
+        Some(
+            row()
+                .items_start()
+                .flex_shrink_0()
+                .child(icon(IconName::CircleAlert, 14., WARN).mt(px(3.)))
+                .child(
+                    text(error, UI, WARN)
+                        .min_w_0()
+                        .flex_1()
+                        .line_height(px(20.)),
+                )
+                .child(
+                    tool("dismiss-error", IconName::X, "Dismiss").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            if this.agents.error.take().is_none() {
+                                this.save_error = None;
+                            }
+                            cx.notify();
+                        },
+                    )),
+                ),
+        )
+    }
+
+    /// A decision blocks the agent, so it sits where the next message would go.
+    fn approval(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let index = self.index;
+        let (id, question) = self.agents.panels.get(&index)?.approval.clone()?;
+        let answer = |allow: bool| {
+            let id = id.clone();
+            action(
+                if allow { "approve" } else { "deny" },
+                if allow { "Allow once" } else { "Deny" },
+            )
+            .when(allow, |b| b.primary())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                // Answer only the exact request shown when this was drawn.
+                if index == this.index
+                    && this
+                        .agents
+                        .panels
+                        .get(&index)
+                        .and_then(|p| p.approval.as_ref())
+                        .is_some_and(|(key, _)| key == &id)
+                {
+                    this.command(Action::Decide(id.clone(), allow), cx);
+                }
+            }))
+        };
+        Some(
+            column()
+                .id("approval")
+                .role(Role::Alert)
+                .aria_label("Permission request")
+                .test_support()
+                .gap_2()
+                .p_3()
+                .bg(rgb(RAISED))
+                .border_1()
+                .border_color(rgb(0x5a4a2e))
+                .rounded(px(RADIUS_L))
+                .child(
+                    row()
+                        .child(icon(IconName::ShieldCheck, 15., AMBER))
+                        .child(title("Permission request").text_size(px(UI))),
+                )
+                .child(
+                    div()
+                        .id("approval-question")
+                        .max_h(px(180.))
+                        .overflow_y_scroll()
+                        .child(text(question, UI, INK).line_height(px(20.))),
+                )
+                .child(row().justify_end().child(answer(false)).child(answer(true)))
+                .into_any_element(),
+        )
+    }
+
+    pub(super) fn stop_button(&self, p: &Panel, cx: &Context<Self>) -> Button {
+        let checks = p.phase == Phase::Checking;
+        let name = if checks { "Stop checks" } else { "Stop agent" };
+        Button::new("stop-agent")
+            .primary()
+            .child(div().size(px(10.)).rounded(px(2.)).bg(rgb(BASE)))
+            .size(px(ROW))
+            .p_0()
+            .rounded(px(ROW / 2.))
+            .cursor_pointer()
+            .tooltip(name)
+            .accessibility_label(name)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.command(Action::Stop, cx);
+            }))
+    }
+
+    /// Rarely needed ways to start, kept behind one button.
+    fn compose_menu(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let desk = cx.weak_entity();
+        tool("compose-menu", IconName::Plus, "More options")
+            .size(px(ROW))
+            .rounded(px(ROW / 2.))
+            .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, cx| {
+                let Some(view) = desk.upgrade() else {
+                    return menu;
+                };
+                view.read(cx)
+                    .compose_actions(menu.min_w(px(212.)), &desk, cx)
+            })
+    }
+
+    fn compose_actions(
+        &self,
+        mut menu: gpui::component::menu::PopupMenu,
+        desk: &WeakEntity<Self>,
+        cx: &App,
+    ) -> gpui::component::menu::PopupMenu {
+        use chrome::menu_item;
+        let fresh = !self.has_task();
+        if self.is_chat() {
+            let field = if fresh {
+                &self.brief
+            } else {
+                &self.agents.reply
+            };
+            let empty = field.read(cx).value().is_empty();
+            for (label, glyph, body) in STARTERS {
+                menu = menu.item(
+                    menu_item(label, desk, move |this, window, cx| {
+                        this.insert(body, window, cx)
+                    })
+                    .icon(glyph)
+                    .disabled(!empty || !self.loaded),
+                );
+            }
+            return menu;
+        }
+        if fresh {
+            return menu
+                .item(
+                    menu_item("Save baseline", desk, |this, _, cx| {
+                        this.command(Action::Manual, cx);
+                    })
+                    .icon(IconName::FolderPlus)
+                    .disabled(self.busy()),
+                )
+                .item(
+                    menu_item("Check agent setup", desk, |this, _, cx| {
+                        let provider = this.agents.provider(this.index);
+                        this.command(Action::Discover(provider), cx);
+                    })
+                    .icon(IconName::Activity),
+                );
+        }
+        let brief = self.agents.edit_brief;
+        menu.item(
+            menu_item(
+                if brief {
+                    "Write to the agent"
+                } else {
+                    "Edit review brief"
+                },
+                desk,
+                |this, window, cx| this.switch_composer(window, cx),
+            )
+            .icon(if brief {
+                IconName::MessageSquare
+            } else {
+                IconName::NotebookPen
+            }),
+        )
+    }
+
+    fn insert(&mut self, body: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let field = if self.has_task() {
+            &self.agents.reply
+        } else {
+            &self.brief
+        };
+        if self.loaded && field.read(cx).value().is_empty() {
+            field.update(cx, |field, cx| field.set_value(body.to_owned(), window, cx));
+        }
+        self.focus_composer(window, cx);
+        cx.notify();
+    }
+
+    /// Put an earlier message back in the field. Nothing is sent.
+    pub(super) fn reuse(&mut self, body: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.agents.edit_brief = false;
+        let current = self.agents.reply.read(cx).value().to_string();
+        let next = if current.trim().is_empty() {
+            body.to_owned()
+        } else {
+            format!("{}\n\n{body}", current.trim_end())
+        };
+        self.agents
+            .reply
+            .update(cx, |field, cx| field.set_value(next.clone(), window, cx));
+        // Programmatic updates do not emit a change event.
+        self.save_reply(self.index, next);
+        self.focus_composer(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn switch_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.agents.edit_brief = !self.agents.edit_brief;
+        self.focus_composer(window, cx);
+        cx.notify();
+    }
+
+    fn queued(&self, message: &str, cx: &Context<Self>) -> Div {
+        let open = self.agents.thread.pending_open;
+        column()
+            .px_3()
+            .pt_2()
+            .gap_1()
+            .child(
+                row()
+                    .child(icon(IconName::Clock, 14., MUTED))
+                    .child(caption("Next"))
+                    .child(
+                        div()
+                            .id("queued-message")
+                            .role(Role::Button)
+                            .aria_label("Queued message")
+                            .aria_expanded(open)
+                            .test_support()
+                            .cursor_pointer()
+                            .min_w_0()
+                            .flex_1()
+                            .child(if open {
+                                text(message.to_owned(), UI, BODY)
+                                    .id("queued-text")
+                                    .max_h(px(120.))
+                                    .overflow_y_scroll()
+                                    .line_height(px(20.))
+                                    .into_any_element()
+                            } else {
+                                text(
+                                    message.lines().next().unwrap_or_default().to_owned(),
+                                    UI,
+                                    BODY,
+                                )
+                                .truncate()
+                                .into_any_element()
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.agents.thread.pending_open = !this.agents.thread.pending_open;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        tool("dequeue", IconName::X, "Remove from the queue").on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.command(Action::Dequeue, cx);
+                                this.agents.thread.pending_open = false;
+                            }),
+                        ),
+                    ),
+            )
+            .child(separator())
+    }
+
+    /// Where the work happens. This states a fact and offers no choice,
+    /// because there is only one execution mode.
+    fn environment(&self) -> impl IntoElement + use<> {
+        let folder = self
+            .project
+            .profile
+            .as_ref()
+            .map(|p| p.root.display().to_string())
+            .unwrap_or_default();
+        let hint = format!(
+            "Agents edit {folder} directly on its current branch. Every conversation in this project shares these files."
+        );
+        row()
+            .id("environment")
+            .gap(px(6.))
+            .h(px(ROW))
+            .px(px(6.))
+            .child(icon(IconName::Folder, 14., MUTED))
+            .child(caption("Local"))
+            .test_support()
+            .aria_label("Works in the local checkout")
+            .tooltip(move |window, cx| Tooltip::new(hint.clone()).max_w(px(280.)).build(window, cx))
+    }
+
+    fn composer(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let brief = !self.has_task() || self.agents.edit_brief;
+        let field = if brief {
+            &self.brief
+        } else {
+            &self.agents.reply
+        };
+        let focused = field.read(cx).focus_handle(cx).is_focused(window);
+        let empty = field.read(cx).value().trim().is_empty();
+        let agents = self.project.profile.is_some();
+        let panel = self.agents.panels.get(&self.index);
+        let target = panel
+            .filter(|_| self.has_task())
+            .and_then(|p| self.followup_target(p));
+        let input = Textarea::new(field)
+            .appearance(false)
+            .bordered(false)
+            .text_size(px(READ))
+            .line_height(px(22.))
+            .disabled(brief && !self.loaded)
+            .accessibility_id(if brief { "brief" } else { "reply" })
+            .aria_label(match (brief, self.is_chat()) {
+                (true, false) => "Review brief",
+                (true, true) => "Message",
+                _ => "Agent instructions",
+            });
+        let mut bar = row().gap_1().px_2().pb_2().h(px(ROW + 8.)).flex_shrink_0();
+        if agents {
+            bar = bar.child(self.compose_menu(cx)).child(self.environment());
+        }
+        bar = bar.child(div().flex_1());
+        // A finished session can go on without a message. The offer stays
+        // quiet, and typing replaces it without moving the other controls.
+        if !brief && empty && self.settled(target) {
+            bar = bar.child(
+                self.resume_button()
+                    .ghost()
+                    .text_color(rgb(MUTED))
+                    .on_click(cx.listener(|this, _, window, cx| this.submit_followup(window, cx))),
+            );
+        }
+        if self.has_task() {
+            bar = bar.child(self.meter_button(cx));
+        }
+        if agents && self.may_choose_model() {
+            bar = bar.child(self.picker(cx));
+        } else if let Some(choice) = panel.and_then(|p| p.choice.as_ref()) {
+            bar = bar.child(
+                caption(match models::effort_label(&choice.effort) {
+                    Some(effort) => format!("{} {effort}", self.model_name(choice, cx)),
+                    None => self.model_name(choice, cx),
+                })
+                .px_2(),
+            );
+        }
+        bar = if brief {
+            self.first_actions(bar, empty, cx)
+        } else {
+            self.next_actions(bar, target, empty, cx)
+        };
+        let queued = panel
+            .and_then(|p| p.pending.as_ref())
+            .map(|message| self.queued(message, cx));
+        let aside = self
+            .agents
+            .thread
+            .agent
+            .as_ref()
+            .is_some_and(|name| !name.is_empty())
+            && !brief;
+        column()
+            .id("composer")
+            .test_support()
+            .w_full()
+            .flex_shrink_0()
+            .rounded(px(RADIUS_L))
+            .border_1()
+            .border_color(rgb(if focused { 0x4c4c4c } else { EDGE }))
+            .bg(rgb(RAISED))
+            .children(queued)
+            .when(aside, |el| {
+                el.child(
+                    caption("Messages go to the orchestrator.")
+                        .px(px(14.))
+                        .pt_2(),
+                )
+            })
+            .child(
+                div()
+                    .px(px(6.))
+                    .pt(px(6.))
+                    .pb_1()
+                    .text_size(px(READ))
+                    .line_height(px(22.))
+                    .child(input),
+            )
+            .child(bar)
+            .into_any_element()
+    }
+
+    /// Sending something new, or preparing a component task.
+    fn first_actions(&self, bar: Div, empty: bool, cx: &mut Context<Self>) -> Div {
+        if self.has_task() {
+            return bar
+                .child(action("switch-brief", "Done").on_click(
+                    cx.listener(|this, _, window, cx| this.switch_composer(window, cx)),
+                ));
+        }
+        if self.project.profile.is_none() {
+            return bar;
+        }
+        let blocked = empty || !self.loaded || (!self.is_chat() && self.busy());
+        let id = if self.is_chat() {
+            "send-chat"
+        } else {
+            "create-draft"
+        };
+        bar.child(
+            send(
+                id,
+                IconName::ArrowUp,
+                "Send",
+                if self.is_chat() {
+                    "Send  Enter\nNew line  Shift Enter"
+                } else {
+                    "Start editing the local checkout from this brief  Ctrl Enter"
+                },
+            )
+            .ml_1()
+            .disabled(blocked)
+            .on_click(cx.listener(|this, _, window, cx| this.submit_first(window, cx))),
+        )
+    }
+
+    /// The controls always describe what this session can do right now.
+    fn next_actions(
+        &self,
+        mut bar: Div,
+        target: Option<Followup>,
+        empty: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let p = &self.agents.panels[&self.index];
+        let provider = self.agents.provider(self.index);
+        if self.is_chat()
+            && p.phase == Phase::Failed
+            && p.pending.is_none()
+            && target == Some(Followup::Resume)
+            && let Some(current) = p.provider
+        {
+            bar = bar.child(
+                action(
+                    "recover-chat",
+                    format!("New {} session", agent::provider_name(current)),
+                )
+                .ghost()
+                .tooltip("Send this message with the original objective in the same local checkout, without resuming the failed session")
+                .disabled(empty)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    let msg = this.agents.reply.read(cx).value().to_string();
+                    if !msg.trim().is_empty()
+                        && this.agents.panels.get(&this.index).is_some_and(|p| {
+                            p.phase == Phase::Failed
+                                && p.provider == Some(current)
+                                && p.pending.is_none()
+                        })
+                    {
+                        this.send_message(Action::Continue(current, msg), window, cx);
+                    }
+                })),
+            );
+        }
+        if !self.is_chat()
+            && editable(p)
+            && p.workspace.is_some()
+            && p.pending.is_none()
+            && !self.busy()
+        {
+            bar = bar.child(
+                action(
+                    "review-agent",
+                    format!("Review with {}", agent::provider_name(provider)),
+                )
+                .ghost()
+                .tooltip("Send these instructions to a new reviewer session in the local checkout")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    let mut msg = this.agents.reply.read(cx).value().to_string();
+                    if msg.trim().is_empty() {
+                        msg =
+                            "Review the local edits against the brief. Improve it only if needed."
+                                .into();
+                    }
+                    this.send_message(Action::Continue(provider, msg), window, cx);
+                })),
+            );
+        }
+        if target == Some(Followup::Steer) && p.can_queue && p.pending.is_none() && !empty {
+            bar = bar.child(
+                action("queue", "Queue")
+                    .ghost()
+                    .tooltip("Send after the current turn finishes")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let msg = this.agents.reply.read(cx).value().to_string();
+                        if !msg.trim().is_empty()
+                            && this
+                                .agents
+                                .panels
+                                .get(&this.index)
+                                .is_some_and(|p| p.can_queue && p.pending.is_none())
+                        {
+                            this.send_message(Action::Enqueue(msg), window, cx);
+                        }
+                    })),
+            );
+        }
+        let running = matches!(p.phase, Phase::Running | Phase::Queued | Phase::Checking);
+        let submit = cx.listener(|this, _: &ClickEvent, window: &mut Window, cx| {
+            this.submit_followup(window, cx)
+        });
+        let primary = match target {
+            Some(Followup::Steer) => Some(send(
+                "steer",
+                IconName::ArrowUp,
+                "Steer",
+                "Send now to the running agent  Enter",
+            )),
+            Some(Followup::Queue) => Some(send(
+                "queue",
+                IconName::ArrowUp,
+                "Queue",
+                "Send after the current turn finishes  Enter",
+            )),
+            Some(Followup::Resume)
+                if p.phase == Phase::Paused || (empty && !self.settled(target)) =>
+            {
+                Some(self.resume_button().primary())
+            }
+            Some(Followup::Resume) => Some(send(
+                if empty { "send-reply" } else { "resume-agent" },
+                IconName::ArrowUp,
+                "Send",
+                "Send  Enter",
+            )),
+            Some(Followup::Start(_)) => Some(
+                action("start-session", "New session")
+                    .primary()
+                    .tooltip("Start a new session in the local checkout  Enter"),
+            ),
+            None => None,
+        };
+        // One round button at a time: stop while there is nothing to send.
+        let idle = empty && (target != Some(Followup::Resume) || self.settled(target));
+        if running && (idle || primary.is_none()) {
+            return bar.child(self.stop_button(p, cx).ml_1());
+        }
+        if running {
+            bar = bar.child(
+                tool("stop-agent", IconName::Square, "Stop agent")
+                    .size(px(ROW))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.command(Action::Stop, cx);
+                    })),
+            );
+        }
+        match primary {
+            Some(button) => bar.child(button.ml_1().disabled(idle).on_click(submit)),
+            None if self.busy() => bar,
+            None => bar.child(
+                caption(if p.approval.is_some() {
+                    "Waiting for your decision"
+                } else if active(p.phase) {
+                    "Waiting for the agent"
+                } else if p.phase == Phase::Applied {
+                    "Applied locally"
+                } else if p.phase == Phase::Conflict {
+                    "Resolve the conflict to continue"
+                } else {
+                    "No active session"
+                })
+                .px_2(),
+            ),
+        }
+    }
+
+    /// The last turn finished, so nothing is waiting to be resumed.
+    fn settled(&self, target: Option<Followup>) -> bool {
+        target == Some(Followup::Resume)
+            && self
+                .agents
+                .panels
+                .get(&self.index)
+                .is_some_and(|p| p.phase == Phase::Ready)
+    }
+    fn resume_button(&self) -> Button {
+        let other = self
+            .agents
+            .panels
+            .get(&self.index)
+            .and_then(|p| p.provider)
+            .filter(|p| *p != self.agents.provider(self.index));
+        action(
+            "resume-agent",
+            match other {
+                Some(p) => format!("Resume {}", agent::provider_name(p)),
+                None => "Resume".into(),
+            },
+        )
+        .tooltip("Continue this session without a new message")
+    }
+
+    pub(super) fn may_choose_model(&self) -> bool {
+        self.agents.panels.get(&self.index).is_none_or(|p| {
+            !active(p.phase) && !matches!(p.phase, Phase::Applied | Phase::Conflict)
+        })
+    }
+
+    pub(super) fn can_archive(&self, i: usize) -> bool {
+        self.agents.panels.get(&i).is_some_and(|p| {
+            p.phase != Phase::Idle && !active(p.phase) && p.phase != Phase::Conflict
+        }) && !self.busy()
+    }
+    pub(super) fn ask_archive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.can_archive(self.index) {
+            self.ask(Confirm::Archive, window, cx);
+        }
+    }
+}

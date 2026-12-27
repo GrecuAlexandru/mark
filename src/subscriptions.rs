@@ -1,0 +1,254 @@
+//! Only the normalized counters and reset times go to disk. Never store a
+//! provider envelope, credentials, the status line's prompt or local paths.
+use crate::{
+    harness::{self, Limit, Provider},
+    history,
+};
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::File,
+    io::Read,
+    os::unix::fs::OpenOptionsExt,
+    path::Path,
+    time::{SystemTime, UNIX_EPOCH},
+};
+use tempfile::NamedTempFile;
+
+pub fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Reading {
+    pub value: Limit,
+    pub at: i64,
+}
+
+impl Reading {
+    fn valid(&self, time: i64) -> bool {
+        self.at <= time + 60
+            && time.saturating_sub(self.at) < 86400 * 7
+            && self.value.resets_at.is_none_or(|t| t > time)
+            && self
+                .value
+                .used_percent
+                .is_none_or(|p| p.is_finite() && (0.0..=100.).contains(&p))
+            && self.value.label.len() <= 96
+            && self.value.status.len() <= 96
+    }
+    pub fn stale(&self, time: i64) -> bool {
+        time.saturating_sub(self.at) > 900
+    }
+}
+
+#[derive(Default, Clone, Debug, Serialize, Deserialize)]
+pub struct Book(pub Vec<Reading>);
+impl Book {
+    pub fn merge(&mut self, values: Vec<Reading>, time: i64) {
+        self.0.retain(|v| v.valid(time));
+        for v in values.into_iter().filter(|v| v.valid(time)) {
+            if let Some(old) = self.0.iter_mut().find(|other| {
+                other.value.provider == v.value.provider
+                    && other.value.window_minutes == v.value.window_minutes
+                    && other.value.label == v.value.label
+            }) {
+                if old.at <= v.at {
+                    *old = v;
+                }
+            } else if self.0.len() < 64 {
+                self.0.push(v);
+            }
+        }
+        self.0.sort_by_key(|r| {
+            (
+                r.value.label != format!("{:?}", r.value.provider),
+                r.value.window_minutes.unwrap_or(u64::MAX),
+            )
+        });
+    }
+    pub fn for_provider(&self, p: Provider, time: i64) -> impl Iterator<Item = &Reading> {
+        self.0
+            .iter()
+            .filter(move |r| r.value.provider == p && r.valid(time))
+    }
+    pub fn ingest(&mut self, values: Vec<Limit>, time: i64) {
+        self.merge(
+            values
+                .into_iter()
+                .map(|value| Reading { value, at: time })
+                .collect(),
+            time,
+        );
+    }
+    fn read(path: &Path) -> Result<Self> {
+        let file = match File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path.join("usage.json"))
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(e.into()),
+        };
+        ensure!(file.metadata()?.is_file(), "Expected a usage file");
+        let saved: Self = serde_json::from_reader(file.take(65536))?;
+        let mut book = Self::default();
+        book.merge(saved.0, now());
+        Ok(book)
+    }
+    pub fn load() -> Self {
+        history::private_dir("XDG_STATE_HOME", ".local/state")
+            .and_then(|path| Self::read(&path))
+            .unwrap_or_default()
+    }
+    fn write(&self, path: &Path) -> Result<()> {
+        let guard = File::open(path)?;
+        guard.lock()?;
+        let mut all = Self::read(path).unwrap_or_default();
+        all.merge(self.0.clone(), now());
+        let mut tmp = NamedTempFile::new_in(path)?;
+        serde_json::to_writer(&mut tmp, &all)?;
+        tmp.persist(path.join("usage.json"))?;
+        Ok(())
+    }
+    pub fn save(&self) -> Result<()> {
+        self.write(&history::private_dir("XDG_STATE_HOME", ".local/state")?)
+    }
+}
+
+fn statusline(data: &serde_json::Value) -> Vec<Limit> {
+    [("five_hour", 300), ("seven_day", 10080)]
+        .into_iter()
+        .filter_map(|(name, minutes)| {
+            let window = &data["rate_limits"][name];
+            let pct = window["used_percentage"].as_f64()?;
+            if !(0.0..=100.0).contains(&pct) {
+                return None;
+            }
+            Some(Limit {
+                provider: Provider::Claude,
+                window_minutes: Some(minutes),
+                label: "Claude".into(),
+                used_percent: Some(pct),
+                resets_at: window["resets_at"].as_i64(),
+                status: String::new(),
+            })
+        })
+        .collect()
+}
+
+/// Opt-in sidecar for users who already run the official Claude status line.
+pub fn record_statusline() -> Result<()> {
+    let v: serde_json::Value = serde_json::from_reader(std::io::stdin().lock().take(1024 * 1024))
+        .context("Expected Claude status line JSON on stdin")?;
+    let values = statusline(&v);
+    if !values.is_empty() {
+        let mut fresh = Book::default();
+        fresh.ingest(values, now());
+        fresh.save()?;
+    }
+    Ok(())
+}
+
+pub fn report() -> Result<()> {
+    let mut book = Book::load();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let read = harness::subscription_limits;
+    let (a, b, c) = rt.block_on(async {
+        tokio::join!(
+            read(Provider::Codex),
+            read(Provider::Claude),
+            read(Provider::OpenCode)
+        )
+    });
+    let mut fresh = false;
+    for (p, result) in Provider::ALL.into_iter().zip([a, b, c]) {
+        match result {
+            Ok(rows) => {
+                fresh |= !rows.is_empty();
+                book.ingest(rows, now());
+            }
+            Err(e) => eprintln!("{p:?} · Live usage unavailable · {e:#}"),
+        }
+    }
+    book.save()?;
+    for p in Provider::ALL {
+        let mut rows = book.for_provider(p, now()).peekable();
+        if rows.peek().is_none() {
+            println!("{p:?} · no current report");
+        }
+        for row in rows {
+            let item = &row.value;
+            let pct = item
+                .used_percent
+                .map(|n| format!("{n:.1}% used"))
+                .unwrap_or_else(|| item.status.clone());
+            let age = now().saturating_sub(row.at);
+            println!(
+                "{} · {} · {} · {}s ago · {}",
+                item.label,
+                window(item),
+                pct,
+                age,
+                reset(item, now())
+            );
+        }
+    }
+    ensure!(fresh, "No provider returned a fresh report");
+    Ok(())
+}
+
+pub fn window(limit: &Limit) -> String {
+    match limit.window_minutes {
+        Some(0) | None => "Plan".into(),
+        Some(n) if n % 1440 == 0 => format!("{}d", n / 1440),
+        Some(n) if n % 60 == 0 => format!("{}h", n / 60),
+        Some(n) => format!("{n}m"),
+    }
+}
+
+pub fn reset(limit: &Limit, time: i64) -> String {
+    match limit.resets_at.map(|t| t.saturating_sub(time)) {
+        Some(s) if s >= 86400 => format!("Resets in {}d {}h", s / 86400, (s % 86400) / 3600),
+        Some(s) if s >= 3600 => format!("Resets in {}h {}m", s / 3600, (s % 3600) / 60),
+        Some(s) if s > 0 => format!("Resets in {}m", (s + 59) / 60),
+        Some(_) => "Awaiting update".into(),
+        None => "Reset unknown".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_status_line_quotas_survive_and_expired_windows_disappear() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let time = now();
+        let data = serde_json::json!({"cwd":"/private","prompt":"sensitive","rate_limits":{"five_hour":{"used_percentage":36,"resets_at":time+60},"seven_day":{"used_percentage":89.4,"resets_at":time+9000}}});
+        let mut book = Book::default();
+        book.ingest(statusline(&data), time);
+        book.write(dir.path())?;
+        let source = std::fs::read_to_string(dir.path().join("usage.json"))?;
+        assert!(!source.contains("sensitive") && !source.contains("/private"));
+        let mut restored = Book::read(dir.path())?;
+        restored.ingest(statusline(&data), time - 1);
+        assert_eq!(restored.0.len(), 2);
+        assert_eq!(restored.0[0].at, time);
+        assert_eq!(
+            restored.for_provider(Provider::Claude, time + 61).count(),
+            1
+        );
+        assert_eq!(
+            restored.for_provider(Provider::Claude, time + 9000).count(),
+            0
+        );
+        assert_eq!(restored.for_provider(Provider::Codex, time).count(), 0);
+        Ok(())
+    }
+}

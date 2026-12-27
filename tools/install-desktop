@@ -1,0 +1,44 @@
+#!/usr/bin/env python3
+"""Install Mark's launcher and scalable icon for the current desktop user."""
+import os
+from pathlib import Path
+import shutil
+import subprocess
+
+root = Path(__file__).resolve().parents[1]
+data = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
+launcher = data / "applications/mark.desktop"
+icon = data / "icons/hicolor/scalable/apps/mark.svg"
+
+# Desktop entries decode string escapes before unquoting the Exec argument.
+command = str(root / "run")
+if "\n" in command or "\r" in command:
+    raise SystemExit("The launcher path must fit on one line.")
+for char in ('\\', '"', '$', '`'):
+    command = command.replace(char, '\\' + char)
+command = command.replace('\\', '\\\\').replace('%', '%%')
+
+icon.parent.mkdir(parents=True, exist_ok=True)
+launcher.parent.mkdir(parents=True, exist_ok=True)
+shutil.copyfile(root / "assets/mark.svg", icon)
+launcher.write_text(f"""[Desktop Entry]
+Type=Application
+Name=Mark
+Comment=Develop and compare UI components with coding agents
+Exec="{command}"
+Icon={icon}
+StartupWMClass=mark
+Terminal=false
+Categories=Development;
+""", encoding="utf-8")
+if shutil.which("kbuildsycoca6"):
+    subprocess.run(["kbuildsycoca6"], check=True)
+# A running Plasma shell only looks in icon folders that existed when it
+# started, so it is asked to read its icons again.
+if shutil.which("dbus-send"):
+    subprocess.run(
+        ["dbus-send", "--session", "--type=signal", "/KIconLoader",
+         "org.kde.KIconLoader.iconChanged", "int32:0"],
+        check=False,
+    )
+print(f"Installed {launcher} and {icon}")

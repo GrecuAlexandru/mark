@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Optional pinned Node and pnpm for x86-64 Linux. Leave the user's PATH alone.
+set -euo pipefail
+cd "$(dirname "$(readlink -f "$0")")/.."
+mkdir -p target/runtime
+cp tools/runtime/package*.json target/runtime/
+npm ci --prefix target/runtime --ignore-scripts --no-audit --no-fund
+ln -sfn ../@pnpm/exe.linux-x64/pnpm target/runtime/node_modules/.bin/pnpm
+export PATH="$PWD/target/runtime/node_modules/.bin:$PATH"
+npm ci --prefix tools/browser --ignore-scripts --no-audit --no-fund
+node tools/browser/node_modules/playwright-core/cli.js install chromium

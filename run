@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$(readlink -f "$0")")"
+export PATH="$PWD/target/runtime/node_modules/.bin:$PATH"
+if [[ -z "${VK_DRIVER_FILES:-}${VK_ICD_FILENAMES:-}${GPUI_DEVICE_ID:-}" && -s target/runtime/vulkan ]]; then
+  read -r driver < target/runtime/vulkan
+  if [[ -f "$driver" ]]; then export VK_DRIVER_FILES="$driver"; fi
+fi
+if [[ -x target/release/mark && target/release/mark -nt target/debug/mark ]]; then exec target/release/mark "$@"; fi
+if [[ -x target/debug/mark ]]; then exec target/debug/mark "$@"; fi
+if [[ -x .mark-tools/cargo-local ]]; then exec .mark-tools/cargo-local run --locked -- "$@"; fi
+exec cargo run --locked -- "$@"
