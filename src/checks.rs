@@ -87,8 +87,9 @@ pub(crate) fn isolated(cwd: &Path, network: bool) -> Result<Command> {
             "/tmp",
             "--tmpfs",
             "/run",
-        ])
-        .arg("--bind")
+        ]);
+    crate::privacy::isolate(&mut cmd, None, Some(cwd))?;
+    cmd.arg("--bind")
         .arg(cwd)
         .arg(cwd)
         .arg("--chdir")
@@ -151,7 +152,7 @@ async fn install(root: &Path) -> Result<tempfile::TempDir> {
     cmd.env("XDG_CACHE_HOME", home_path("XDG_CACHE_HOME", ".cache")?)
         .arg("--bind")
         .arg(&store_copy)
-        .arg(&store_copy)
+        .arg("/tmp/home/.local/share/pnpm/store")
         .args([
             "pnpm",
             "install",
@@ -160,8 +161,8 @@ async fn install(root: &Path) -> Result<tempfile::TempDir> {
             "--ignore-scripts",
             "--config.package-import-method=clone-or-copy",
             "--store-dir",
-        ])
-        .arg(store_copy);
+            "/tmp/home/.local/share/pnpm/store",
+        ]);
     checked(cmd, "Install offline dependencies").await?;
     Ok(slot)
 }

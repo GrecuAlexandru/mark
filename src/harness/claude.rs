@@ -4,6 +4,15 @@ use super::*;
 #[path = "claude_tests.rs"]
 mod tests;
 
+#[cfg(test)]
+#[path = "claude/offline.rs"]
+mod offline;
+
+// Passed to the isolated process only. The client owns the context
+// threshold, summary and continuation, including on resumed sessions.
+pub(super) const SETTINGS: &str =
+    r#"{"disableAllHooks":true,"autoMemoryEnabled":false,"autoCompactEnabled":true}"#;
+
 pub(super) fn arguments(cmd: &mut Command, turn: Option<&Turn>) {
     cmd.args([
         "-p",
@@ -19,8 +28,32 @@ pub(super) fn arguments(cmd: &mut Command, turn: Option<&Turn>) {
         "--permission-prompt-tool",
         "stdio",
         "--tools",
-        "Read,Edit,Write,Glob,Grep,Bash,Agent",
     ]);
+    if turn.is_some_and(|t| t.options.read_only) {
+        // Inline PNG blocks need no file reader, shell, or delegated agents.
+        // The enclosing command also enforces --restricted --strict-mcp-config.
+        cmd.args([
+            "",
+            "--disallowedTools",
+            "mcp__*",
+            "--no-session-persistence",
+        ]);
+    } else if turn.is_some_and(|t| matches!(t.options.operation, NativeOperation::Compact)) {
+        // The built-in summary updates history, but needs no coding tools.
+        cmd.args(["", "--disallowedTools", "mcp__*"]);
+    } else if turn.is_some_and(|t| t.options.full_access()) {
+        // --restricted refuses bypassPermissions. Pre-authorize ordinary
+        // tools and validate any Bash or Agent requests sent over stdio.
+        // Claude may launch Agent without a callback. The process-level
+        // CLAUDE_CODE_DISABLE_BACKGROUND_TASKS setting keeps it foreground.
+        cmd.args([
+            "Read,Edit,Write,Glob,Grep,Bash,Agent,NotebookEdit,WebFetch,WebSearch",
+            "--allowedTools",
+            "Read,Edit,Write,Glob,Grep,NotebookEdit,WebFetch,WebSearch",
+        ]);
+    } else {
+        cmd.arg("Read,Edit,Write,Glob,Grep,Bash,Agent");
+    }
     if let Some(t) = turn {
         cmd.arg("--model")
             .arg(&t.model)
@@ -60,10 +93,13 @@ fn identity(account: &Value) -> Option<String> {
     if email.is_empty() {
         return None;
     }
-    account_id(
-        Provider::Claude,
-        &[email, account["organization"].as_str().unwrap_or_default()],
-    )
+    // AccountInfo supplies a display label. Preserve the case-insensitive
+    // identity used by existing Claude histories independently of opaque IDs.
+    let organization = account["organization"]
+        .as_str()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    account_id(Provider::Claude, &[email, &organization])
 }
 
 // Unknown slash commands can fall through to inference. SlashCommand.builtin
@@ -107,10 +143,10 @@ async fn authenticate(pipe: &mut Pipe) -> Result<Value> {
         let version = body["claude_code_version"]
             .as_str()
             .context("Missing Claude Code version")?;
-        ensure!(
-            version.starts_with("2.1."),
-            "Unsupported Claude control protocol ({version}). Verify this version first"
-        );
+        let patch = version
+            .strip_prefix("2.1.")
+            .and_then(|patch| patch.parse::<u32>().ok())
+            .context("Unsupported Claude control protocol. Verify this client version first.")?;
         ensure!(
             matches!(
                 body["current_permission_mode"].as_str(),
@@ -139,10 +175,7 @@ async fn authenticate(pipe: &mut Pipe) -> Result<Value> {
         );
         pipe.account = identity(account);
         pipe.claude_compact = builtin(body, "compact");
-        pipe.claude_literal = version
-            .strip_prefix("2.1.")
-            .and_then(|patch| patch.parse::<u32>().ok())
-            .is_some_and(|patch| patch >= 248);
+        pipe.claude_literal = patch >= 248;
         return Ok(body.clone());
     }
 }
@@ -220,6 +253,7 @@ pub(super) async fn limits(pipe: &mut Pipe) -> Result<Vec<Limit>> {
 
 struct Permission {
     id: String,
+    delegation: Option<String>,
     actor: String,
     input: Value,
     tool_id: Value,
@@ -244,31 +278,61 @@ async fn approval(
     pipe: &mut Pipe,
     v: &Value,
     pending: &mut Approvals<Permission>,
-    agent: &Actor,
+    transcript: &Transcript,
+    options: &TurnOptions,
     emit: Sink<'_>,
 ) -> Result<()> {
-    let id = v["request_id"]
-        .as_str()
-        .context("Missing Claude approval ID")?;
+    let id = field(v, "request_id")
+        .filter(|id| id.len() <= 256)
+        .context("Missing or invalid Claude approval ID")?;
+    if (options.read_only || options.full_access()) && !pending.seen.insert(id.into()) {
+        return Ok(());
+    }
     let request = &v["request"];
     if request["subtype"] != "can_use_tool" {
+        emit(Signal::Denied);
         return pipe
             .send(json!({"type":"control_response","response":{
             "subtype":"error","request_id":id,"error":"Unsupported request in Mark"}}))
             .await;
     }
-    let permission = Permission {
+    let mut permission = Permission {
         id: id.into(),
-        actor: agent.id.clone(),
+        delegation: None,
+        actor: String::new(),
         input: request["input"].clone(),
         tool_id: request["tool_use_id"].clone(),
     };
+    if options.read_only {
+        emit(Signal::Denied);
+        emit(Signal::Status(
+            "Declined tool access during read-only visual review".into(),
+        ));
+        return permission.answer(pipe, false).await;
+    }
+    let Some((agent, delegation)) = transcript.permission_owner(v) else {
+        emit(Signal::Denied);
+        emit(Signal::Status(
+            "Declined a stale or ambiguous Claude tool request".into(),
+        ));
+        return permission.answer(pipe, false).await;
+    };
+    permission.actor.clone_from(&agent.id);
+    permission.delegation = delegation;
     let name = request["tool_name"].as_str().unwrap_or_default();
     let input = &permission.input;
     let description = match name {
-        "Bash" if input["dangerouslyDisableSandbox"] != true => input["command"].as_str(),
+        "Bash"
+            if input["dangerouslyDisableSandbox"].is_null()
+                || input["dangerouslyDisableSandbox"] == false =>
+        {
+            input["command"].as_str()
+        }
         "Edit" | "Read" | "Write" => input["file_path"].as_str(),
         "Glob" | "Grep" => input["pattern"].as_str(),
+        "NotebookEdit" if options.full_access() => input["notebook_path"].as_str(),
+        "WebFetch" if options.full_access() => input["url"].as_str(),
+        "WebSearch" if options.full_access() => input["query"].as_str(),
         // A foreground Agent inherits the same restricted client and local checkout.
         // Never grant a request to change its execution or permission boundary.
         "Agent" | "Task"
@@ -285,12 +349,21 @@ async fn approval(
         }
         _ => None,
     };
-    let Some(detail) = description.filter(|d| !d.is_empty() && d.len() <= 1500) else {
+    let Some(detail) = description.filter(|d| {
+        !d.trim().is_empty()
+            && (options.full_access() || d.len() <= 1500)
+            && field(request, "tool_use_id").is_some()
+    }) else {
+        emit(Signal::Denied);
         emit(Signal::Status(
             "Declined an unsupported Claude tool request".into(),
         ));
         return permission.answer(pipe, false).await;
     };
+    if options.full_access() {
+        // Reply for this exact request, without modifying persistent policy.
+        return permission.answer(pipe, true).await;
+    }
     let mut description = match name {
         "Bash" => format!("Run once with network access in this local project?\n{detail}"),
         "Agent" | "Task" => format!(
@@ -409,11 +482,13 @@ fn tool(id: &str, name: &str, input: &Value, owner: &Actor) -> Activity {
             let command = field(input, "command").unwrap_or(name);
             ("command", command.to_owned())
         }
-        "Read" | "Edit" | "Write" => (
+        "Read" | "Edit" | "Write" | "NotebookEdit" => (
             "file",
             label(&format!(
                 "{name} {}",
-                field(input, "file_path").unwrap_or_default()
+                field(input, "file_path")
+                    .or_else(|| field(input, "notebook_path"))
+                    .unwrap_or_default()
             )),
         ),
         "Glob" | "Grep" => (
@@ -455,34 +530,124 @@ struct Transcript {
     // Tool, task and agent IDs can differ. The first dispatched child
     // event pins the participant identity for the life of this tool call.
     actors: HashMap<String, String>,
+    // Keep an old launch distinct from the current run of the same child.
+    // The SDK can still use the original launch as parent_tool_use_id.
+    superseded: HashMap<String, String>,
+    // Bind each observed tool call to the launch that actually issued it.
+    callers: HashMap<String, String>,
+    // A result can precede its start frame. It still closes the tool ID.
+    orphaned_results: HashSet<String>,
     streams: HashMap<String, (Activity, usize)>,
     next_text: usize,
     main_text: bool,
 }
 
 impl Transcript {
-    fn permission_owner(&mut self, v: &Value) -> Actor {
-        for frame in [&v["request"], v] {
-            let actor = self.agent(frame);
-            if !actor.id.is_empty() {
-                return actor;
+    fn delegation<'a>(&'a self, id: &'a str) -> Option<&'a str> {
+        self.tasks.get(id).map(String::as_str).or_else(|| {
+            (self.actors.contains_key(id)
+                || self.tools.get(id).is_some_and(|r| r.kind == "subagent"))
+            .then_some(id)
+        })
+    }
+
+    fn live(&self, tool: &str) -> bool {
+        !self.superseded.contains_key(tool)
+            && !self.orphaned_results.contains(tool)
+            && self.tools.get(tool).is_none_or(|r| r.status == "running")
+    }
+
+    fn expired(&self, p: &Permission) -> bool {
+        p.tool_id.as_str().is_some_and(|id| !self.live(id))
+            || p.delegation.as_deref().is_some_and(|id| !self.live(id))
+            || self.delegation(&p.actor).is_some_and(|id| !self.live(id))
+    }
+
+    // A control request is evidence about its caller, never a lifecycle
+    // update. Do not let a conflicting request rebind a task or tool alias.
+    fn permission_owner(&self, v: &Value) -> Option<(Actor, Option<String>)> {
+        let request = &v["request"];
+        let claim = |key: &str| {
+            let mut value = None;
+            for frame in [request, v] {
+                if frame[key].is_null() {
+                    continue;
+                }
+                let id = field(frame, key)?;
+                if value.is_some_and(|known| known != id) {
+                    return None;
+                }
+                value = Some(id);
+            }
+            Some(value)
+        };
+        let agent = claim("agent_id")?;
+        let task = claim("task_id")?;
+        let run = claim("run_id")?;
+        let parent = claim("parent_tool_use_id")?;
+        let id = field(request, "tool_use_id")?;
+        if claim("tool_use_id")? != Some(id) || !self.live(id) {
+            return None;
+        }
+        // A delegation belongs to its caller, not the child it will start.
+        let caller = self
+            .tools
+            .get(id)
+            .map(|row| {
+                if row.kind == "subagent" {
+                    row.parent.as_str()
+                } else {
+                    row.actor.as_str()
+                }
+            })
+            .filter(|s| !s.is_empty());
+        let mut launch = self.callers.get(id).map(String::as_str);
+        for alias in [agent, task, run, caller].into_iter().flatten() {
+            if let Some(tool) = self.delegation(alias) {
+                if launch.is_some_and(|known| known != tool) {
+                    return None;
+                }
+                launch = Some(tool);
             }
         }
-        // Some client versions omit the requesting agent on permissions
-        // but include its tool ID. A delegation belongs to the caller.
-        let Some(row) = field(&v["request"], "tool_use_id").and_then(|id| self.tools.get(id))
-        else {
-            return Actor::default();
-        };
-        if row.kind == "subagent" {
-            let parent = &row.parent;
-            return self.agent(&json!({"agent_id":parent}));
+        if let Some(parent) = parent {
+            if let Some(current) = launch {
+                // A resumed child may still point at its original parent.
+                // Only accept that link if both launches are the same task.
+                if current != parent
+                    && self
+                        .superseded
+                        .get(parent)
+                        .and_then(|task| self.tasks.get(task))
+                        .is_none_or(|latest| latest != current)
+                {
+                    return None;
+                }
+            } else {
+                launch = Some(parent);
+            }
         }
-        Actor {
-            id: row.actor.clone(),
-            name: row.agent.clone(),
-            parent: row.parent.clone(),
+        if launch.is_some_and(|tool| !self.live(tool)) {
+            return None;
         }
+        // can_use_tool may precede the first task or assistant frame.
+        let actor = launch
+            .and_then(|tool| self.actors.get(tool).map(String::as_str))
+            .or(agent)
+            .or(task)
+            .or(caller)
+            .or(launch)
+            .or(run)
+            .unwrap_or_default();
+        let row = launch.and_then(|tool| self.tools.get(tool));
+        Some((
+            Actor {
+                id: actor.into(),
+                name: row.map(|r| r.agent.clone()).unwrap_or_else(|| label(actor)),
+                parent: row.map(|r| r.parent.clone()).unwrap_or_default(),
+            },
+            launch.map(str::to_owned),
+        ))
     }
 
     fn agent(&mut self, v: &Value) -> Actor {
@@ -608,6 +773,9 @@ impl Transcript {
                     if let Some(id) = field(part, "id")
                         && !self.tools.contains_key(id)
                     {
+                        if let Some(owner) = self.delegation(&agent.id).map(str::to_owned) {
+                            self.callers.insert(id.into(), owner);
+                        }
                         let row = tool(id, name, &part["input"], agent);
                         // The request can be refused before an agent exists.
                         // Publish the delegation once the SDK identifies it.
@@ -639,18 +807,24 @@ impl Transcript {
             let Some(id) = field(part, "tool_use_id") else {
                 continue;
             };
-            let Some(item) = self.tools.get_mut(id) else {
-                continue;
-            };
-            if item.kind != "subagent" && !agent.id.is_empty() && item.actor != agent.id {
-                continue;
-            }
             let failed = part["is_error"] == true || data["interrupted"] == true;
             let background = match data["status"].as_str() {
                 Some("async_launched") => field(data, "agentId"),
                 Some("remote_launched") => field(data, "taskId"),
                 _ => field(data, "backgroundTaskId"),
             };
+            let Some(item) = self.tools.get_mut(id) else {
+                if failed || background.is_none() {
+                    self.orphaned_results.insert(id.into());
+                    if let Some(alias) = field(data, "agentId") {
+                        self.tasks.entry(alias.into()).or_insert_with(|| id.into());
+                    }
+                }
+                continue;
+            };
+            if item.kind != "subagent" && !agent.id.is_empty() && item.actor != agent.id {
+                continue;
+            }
             if item.status == "failed" || (item.status == "done" && background.is_some()) {
                 continue;
             }
@@ -712,12 +886,26 @@ impl Transcript {
             .or_else(|| self.tasks.get(run).map(String::as_str))
             .unwrap_or(run)
             .to_owned();
+        let patch = &v["patch"];
+        let status = field(v, "status").or_else(|| field(patch, "status"));
         if v["subtype"] == "task_started" {
             if field(v, "run_id").is_some() && self.tasks.contains_key(run) {
                 return;
             }
-            self.tasks.insert(task.into(), id.clone());
+            if let Some(old) = self.tasks.insert(task.into(), id.clone())
+                && old != id
+            {
+                self.superseded.insert(old, task.into());
+            }
             self.tasks.insert(run.into(), id.clone());
+        }
+        if matches!(status, Some("failed" | "killed" | "stopped" | "completed")) {
+            // A late result for an old run must never replace a newer launch.
+            self.tasks.entry(task.into()).or_insert_with(|| id.clone());
+            self.tasks.entry(run.into()).or_insert_with(|| id.clone());
+            if !self.tools.contains_key(&id) {
+                self.orphaned_results.insert(id.clone());
+            }
         }
         if !self.tools.contains_key(&id) {
             let name = match v["task_type"].as_str() {
@@ -755,8 +943,7 @@ impl Transcript {
             item.agent = label(&parent);
             item.actor = parent;
         }
-        let patch = &v["patch"];
-        match field(v, "status").or_else(|| field(patch, "status")) {
+        match status {
             Some("failed" | "killed" | "stopped") => item.status = "failed".into(),
             Some("completed") if item.status != "failed" => item.status = "done".into(),
             _ if item.status != "running" => return,
@@ -834,13 +1021,12 @@ pub(super) async fn run(
     let mut pending = Approvals::<Permission>::new();
     let mut transcript = Transcript::default();
     let mut usage = usage::Claude::default();
-    let mut initialized = false;
     let mut compacted = false;
     let mut seen = HashSet::new();
     let start_limit = tokio::time::Instant::now() + Duration::from_secs(60);
     loop {
         let v = tokio::select! {
-            _ = tokio::time::sleep_until(start_limit), if !initialized => bail!("Claude did not confirm session start. Check its state before retrying"),
+            _ = tokio::time::sleep_until(start_limit), if session.is_none() => bail!("Claude did not confirm session start. Check its state before retrying"),
             control=controls.recv() => {
                 match control {
                     Some(Control::Decide(key, allow)) => {
@@ -862,6 +1048,26 @@ pub(super) async fn run(
         if v["isReplay"] == true {
             continue;
         }
+        let root = v["parent_tool_use_id"].is_null() && v["agent_id"].is_null();
+        let init = root && v["type"] == "system" && v["subtype"] == "init";
+        if let Some(id) = session.as_deref() {
+            ensure!(
+                v["session_id"].is_null() || v["session_id"] == id,
+                "Claude reported an unexpected session"
+            );
+        } else if !init {
+            // Only a validated root init can bind the resume ID. Ignore old
+            // activity before that boundary, even its deduplication IDs.
+            // Terminal failures still need their specific diagnostics.
+            match v["type"].as_str() {
+                Some("control_request") => {
+                    bail!("Claude requested a tool before confirming the session and model.")
+                }
+                Some("result") if root => {}
+                Some("system") if root && v["subtype"] == "session_writes_lost" => {}
+                _ => continue,
+            }
+        }
         // Deltas may legitimately contain the same text twice. Only dedupe
         // notifications identified as the very same SDK event.
         if let Some(uuid) = field(&v, "uuid").filter(|s| s.len() <= 128)
@@ -869,45 +1075,53 @@ pub(super) async fn run(
         {
             continue;
         }
-        if let Some(id) = v["session_id"].as_str().filter(|s| !s.is_empty()) {
+        if session.is_some() && root && !init {
             ensure!(
-                identifier(id)
-                    && t.session.as_deref().is_none_or(|old| old == id)
-                    && session.as_deref().is_none_or(|old| old == id),
-                "Claude reported an unexpected session"
+                v["type"] != "assistant"
+                    || v["message"]["model"].is_null()
+                    || v["message"]["model"] == t.model,
+                "Claude returned a different model"
             );
-            if session.is_none() {
-                session = Some(id.into());
-                emit(Signal::Session(id.into()));
-            }
-        }
-        let root = v["parent_tool_use_id"].is_null() && v["agent_id"].is_null();
-        if initialized && root {
             usage.observe(&v, &t.model, emit);
         }
         match v["type"].as_str() {
-            Some("system") if root && v["subtype"] == "init" => {
+            Some("system") if init => {
+                let id = field(&v, "session_id")
+                    .filter(|id| {
+                        identifier(id) && t.session.as_deref().is_none_or(|old| old == *id)
+                    })
+                    .context("Claude reported a missing or unexpected session")?;
                 ensure!(v["model"] == t.model, "Claude changed the requested model");
                 ensure!(
-                    v["cwd"]
+                    v.get("cwd").is_none_or(|cwd| cwd
                         .as_str()
-                        .is_none_or(|path| Path::new(path) == t.cwd),
+                        .is_some_and(|path| Path::new(path) == t.cwd)),
                     "Claude changed working directory"
                 );
                 ensure!(
-                    v["permissionMode"]
-                        .as_str()
-                        .is_none_or(|mode| matches!(mode, "default" | "manual")),
+                    v.get("permissionMode")
+                        .is_none_or(|mode| matches!(mode.as_str(), Some("default" | "manual"))),
                     "Claude changed its permission mode"
                 );
-                initialized = true;
+                ensure!(
+                    !t.options.read_only || v["tools"].as_array().is_some_and(Vec::is_empty),
+                    "Claude did not confirm disabled tools for visual review. Update the client."
+                );
+                if session.is_some() {
+                    continue;
+                }
+                session = Some(id.to_owned());
+                emit(Signal::Session(id.to_owned()));
                 emit(Signal::Status(format!(
                     "Claude · {} · {} requested",
                     t.model, t.effort
                 )));
-                if v["tools"].as_array().is_some_and(|tools| {
-                    !tools.iter().any(|name| name == "Task" || name == "Agent")
-                }) {
+                if !compact
+                    && !t.options.read_only
+                    && v["tools"].as_array().is_some_and(|tools| {
+                        !tools.iter().any(|name| name == "Task" || name == "Agent")
+                    })
+                {
                     emit(Signal::Status(
                         "Claude did not offer subagents for this session".into(),
                     ));
@@ -920,17 +1134,7 @@ pub(super) async fn run(
                 ) =>
             {
                 transcript.task(&v, emit);
-                if let Some(task) = field(&v, "task_id")
-                    && let Some(tool) = transcript.tasks.get(task)
-                    && let Some(row) = transcript.tools.get(tool)
-                    && row.kind == "subagent"
-                    && row.status != "running"
-                {
-                    pending.cancel(
-                        |p| p.actor == task || &p.actor == tool || p.actor == row.actor,
-                        emit,
-                    );
-                }
+                pending.cancel(|p| transcript.expired(p), emit);
             }
             Some("system") if root && v["subtype"] == "compact_boundary" => {
                 compacted |= field(&v, "uuid").is_some();
@@ -951,8 +1155,7 @@ pub(super) async fn run(
                     !compact,
                     "Claude requested a tool during compaction. Check the session before continuing."
                 );
-                let agent = transcript.permission_owner(&v);
-                approval(pipe, &v, &mut pending, &agent, emit).await?;
+                approval(pipe, &v, &mut pending, &transcript, &t.options, emit).await?;
             }
             Some("control_cancel_request") => pending.cancel(|p| v["request_id"] == p.id, emit),
             Some("stream_event") => {
@@ -985,7 +1188,10 @@ pub(super) async fn run(
                 );
                 transcript.assistant(&v, &agent, emit);
             }
-            Some("user") => transcript.results(&v, emit),
+            Some("user") => {
+                transcript.results(&v, emit);
+                pending.cancel(|p| transcript.expired(p), emit);
+            }
             Some("tool_progress") => {
                 if let Some(item) = field(&v, "tool_use_id").and_then(|id| transcript.tools.get(id))
                     && item.status == "running"
@@ -1041,7 +1247,7 @@ pub(super) async fn run(
                     );
                 }
                 ensure!(
-                    initialized && session.is_some(),
+                    session.is_some(),
                     "Claude did not verify the session and model"
                 );
                 ensure!(

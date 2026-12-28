@@ -28,6 +28,9 @@ struct SourceView {
 impl SourceView {
     fn current(&self, desk: &Desk) -> bool {
         desk.index == self.chat
+            && desk.loaded
+            && !desk.submitting.contains(&self.chat)
+            && desk.project.verify_checkout().is_ok()
             && desk
                 .project
                 .profile
@@ -120,12 +123,18 @@ impl Workspace {
             message: None,
         });
         let cache = self.sources.clone();
+        let checkout = desk.project.checkout();
         let cancelled = token.clone();
         let pause = cx.background_executor().timer(Duration::from_millis(90));
         let task = cx.background_executor().spawn(async move {
             pause.await;
             if cancelled.load(Ordering::Acquire) {
                 return None;
+            }
+            if let Some(checkout) = checkout
+                && let Err(error) = checkout.verify(&root)
+            {
+                return Some(Err(error.to_string()));
             }
             Some(
                 cache
@@ -235,7 +244,7 @@ impl Workspace {
                     desk.finder = None;
                     desk.goal_editor = None;
                     desk.git = None;
-                    desk.extensions = Default::default();
+                    desk.extensions.close_menu();
                     let field = if reply {
                         &desk.agents.reply
                     } else {
@@ -772,7 +781,7 @@ impl Desk {
         if key.key != "p" || !key.modifiers.control || key.modifiers.shift || self.space.is_none() {
             return false;
         }
-        self.extensions = Default::default();
+        self.extensions.close_menu();
         self.with_space(window, cx, |host, window, cx| host.open_palette(window, cx));
         true
     }
@@ -855,6 +864,7 @@ fn filter_opens_another_projects_thread_and_new_chat_stays_local() {
                 let desk = cx.new(|cx| Desk::new(project, i, 0, tx, events, window, cx));
                 Slot {
                     entry: Entry {
+                        checkout: None,
                         root,
                         name: name.into(),
                         profile: None,

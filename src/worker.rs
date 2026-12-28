@@ -38,7 +38,10 @@ pub enum Request {
     Update(Box<Update>),
     Workspace,
     Brief(usize, String),
+    GoalDraft(usize, String),
+    GoalHistory(usize, Uuid, i64),
     Reply(usize, String),
+    RestoredReply(usize, Uuid, String),
     Pin(usize, bool),
     Rename(usize, String),
     History(usize),
@@ -60,12 +63,16 @@ pub enum Event {
         Option<(crate::harness::Provider, Uuid)>,
     ),
     Flow(usize, Box<Panel>),
+    Evicted(usize),
     Results(uuid::Uuid, Result<crate::flow::Page, String>),
     Diff(uuid::Uuid, Result<String, String>),
     Checkout(Uuid, Result<crate::engine::changes::Response, String>),
     Evidence(Uuid, Result<Box<crate::visual::Report>, String>),
     Replies(HashMap<usize, String>),
-    Unsent(usize, String),
+    GoalDrafts(HashMap<usize, String>),
+    GoalCommitted(usize, Option<String>),
+    GoalHistory(Uuid, Result<crate::engine::goals::Archive, String>),
+    Unsent(usize, Uuid, String),
     Names(HashMap<usize, String>),
     Restored(usize, Option<String>, Option<String>, bool),
     Workspace {
@@ -73,6 +80,7 @@ pub enum Event {
         pinned: HashSet<usize>,
     },
     Saved(usize, String),
+    Submitted(usize, String, bool),
     SaveFailed(String),
     Progress(String),
     Live([String; 2]),
@@ -99,18 +107,28 @@ struct Worker {
     events: Sender<Event>,
     pending: HashMap<usize, String>,
     replies: HashMap<usize, String>,
+    // Each rejected submission stays part of the durable draft until the
+    // editor acknowledges merging it, even if newer input is already queued.
+    unseen: HashMap<usize, Vec<(Uuid, String)>>,
+    goal_drafts: HashMap<usize, String>,
     flush_at: Option<Instant>,
     engine: Option<Engine>,
     reviewing: bool,
     logins: HashMap<usize, (Uuid, UnboundedSender<crate::harness::login::Reply>)>,
 }
 pub fn start(
-    project: Project,
+    mut project: Project,
     smoke: bool,
     probe: Option<PathBuf>,
 ) -> Result<(Handle, Events, std::thread::JoinHandle<()>)> {
+    if !smoke && project.profile.is_some() {
+        project.bind_checkout(&crate::history::private_dir(
+            "XDG_STATE_HOME",
+            ".local/state",
+        )?)?;
+    }
     let journal = Journal::open(project.id(), smoke)?;
-    let (tx, requests) = unbounded_channel();
+    let (tx, mut requests) = unbounded_channel();
     let (events, rx) = async_channel::unbounded();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -124,24 +142,64 @@ pub fn start(
         let mut terminate = signal(SignalKind::terminate())?;
         let mut hangup = signal(SignalKind::hangup())?;
         let interrupt_events = events.clone();
-        let quit = tx.clone();
+        let quit = tx.downgrade();
         runtime.spawn(async move {
             tokio::select! {
                 _ = interrupt.recv() => {},
                 _ = terminate.recv() => {},
                 _ = hangup.recv() => {},
             }
-            let _ = quit.send(Request::Quit);
+            if let Some(quit) = quit.upgrade() {
+                let _ = quit.send(Request::Quit);
+            }
             let _ = interrupt_events.try_send(Event::Interrupted);
         });
     }
-    // Claiming the workspace can fail, and must do so before anything opens.
-    let engine = if !smoke && project.profile.is_some() {
-        Some(Engine::open(project.clone(), tx.clone(), events.clone())?)
-    } else {
-        None
-    };
+    // Refuse a second writer synchronously. Git validation, migration,
+    // recovery and parsing older tasks must not delay the first paint.
+    let reservation = (!smoke && project.profile.is_some())
+        .then(|| Engine::reserve(&project))
+        .transpose()?;
+    let transport = tx.clone();
     let thread = std::thread::spawn(move || {
+        let engine = match reservation
+            .map(|r| Engine::load_reserved(project.clone(), transport, events.clone(), r))
+            .transpose()
+        {
+            Ok(engine) => engine,
+            Err(error) => {
+                drop(journal);
+                drop(project);
+                let failure = format!(
+                    "Could not restore this project. Check the checkout and restart Mark. {error:#}"
+                );
+                let _ = events.try_send(Event::SaveFailed(failure.clone()));
+                // Tokio's signal handlers stay installed even after the last
+                // listener drops. Keep this desk responsive to terminal close
+                // without ever announcing a writable workspace or running jobs.
+                runtime.block_on(async {
+                    while let Some(request) = requests.recv().await {
+                        match request {
+                            Request::Quit => break,
+                            Request::Brief(..)
+                            | Request::Reply(..)
+                            | Request::RestoredReply(..)
+                            | Request::GoalDraft(..)
+                            | Request::Rename(..)
+                            | Request::Pin(..)
+                            | Request::AddChat(..)
+                            | Request::Flow(..)
+                            | Request::ModelFlow(..)
+                            | Request::Start(..) => {
+                                let _ = events.try_send(Event::SaveFailed(failure.clone()));
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+                return;
+            }
+        };
         let mut worker = Worker {
             project,
             journal,
@@ -151,6 +209,8 @@ pub fn start(
             events,
             pending: HashMap::new(),
             replies: HashMap::new(),
+            unseen: HashMap::new(),
+            goal_drafts: HashMap::new(),
             flush_at: None,
             engine,
             reviewing: false,
@@ -159,9 +219,6 @@ pub fn start(
         runtime.block_on(async {
             if let Some(engine) = &mut worker.engine {
                 engine.announce();
-                if let Err(error) = engine.restore() {
-                    worker.save_failed("Could not load every conversation", error);
-                }
             }
             worker.run().await;
         });
@@ -172,9 +229,10 @@ impl Worker {
     fn send(&self, event: Event) {
         let _ = self.events.try_send(event);
     }
-    fn history(&self, index: usize) -> Result<()> {
-        if let Some(e) = &self.engine {
-            e.evidence(index, None)?;
+    fn history(&mut self, index: usize) -> Result<()> {
+        if let Some(e) = &mut self.engine {
+            e.focus_history(index)?;
+            e.watch_evidence(index);
         }
         self.send(Event::History(
             index,
@@ -196,14 +254,33 @@ impl Worker {
 
     fn flush(&mut self) {
         self.flush_at = None;
-        for (i, text) in std::mem::take(&mut self.replies) {
+        for (i, text) in std::mem::take(&mut self.goal_drafts) {
             let Some(item) = self.project.items.get(i) else {
                 continue;
             };
             if let Err(e) = self
                 .journal
-                .save_brief(&format!("@reply/{}", item.slug), &text)
+                .save_brief(&crate::history::goal_key(&item.slug), &text)
             {
+                self.save_failed("Could not save your goal draft", e);
+                self.goal_drafts.insert(i, text);
+            }
+        }
+        for (i, text) in std::mem::take(&mut self.replies) {
+            let Some(item) = self.project.items.get(i) else {
+                continue;
+            };
+            let protected = self.unseen.get(&i).map(|pending| {
+                let mut pieces: Vec<_> = pending.iter().map(|(_, value)| value.as_str()).collect();
+                if !text.is_empty() && pieces.last().copied() != Some(&text) {
+                    pieces.push(&text);
+                }
+                pieces.join("\n\n")
+            });
+            if let Err(e) = self.journal.save_brief(
+                &format!("@reply/{}", item.slug),
+                protected.as_deref().unwrap_or(&text),
+            ) {
                 self.save_failed("Could not save your follow-up", e);
                 self.replies.insert(i, text);
             }
@@ -300,15 +377,18 @@ impl Worker {
                         }
                         for i in added {
                             let slug = &self.project.items[i].slug;
-                            let reply = format!("@reply/{slug}");
-                            let mut w = self
-                                .journal
-                                .workspace([slug.as_str(), reply.as_str()].into_iter())?;
-                            if !w.briefs.is_empty() || w.pinned.contains(&0) {
+                            let mut w = self.journal.workspace(std::iter::once(slug.as_str()))?;
+                            if let Some(goal) = w.goals.remove(&0) {
+                                self.send(Event::GoalDrafts([(i, goal)].into()));
+                            }
+                            if !w.briefs.is_empty()
+                                || !w.replies.is_empty()
+                                || w.pinned.contains(&0)
+                            {
                                 self.send(Event::Restored(
                                     i,
                                     w.briefs.remove(&0),
-                                    w.briefs.remove(&1),
+                                    w.replies.remove(&0),
                                     w.pinned.contains(&0),
                                 ));
                             }
@@ -337,6 +417,20 @@ impl Worker {
                         self.save_failed("Add chat", err);
                     }
                 }
+                Request::GoalDraft(i, text) => {
+                    self.goal_drafts.insert(i, text);
+                    self.flush_at
+                        .get_or_insert_with(|| Instant::now() + Duration::from_millis(300));
+                }
+                Request::GoalHistory(i, token, before) => {
+                    let result = self
+                        .engine
+                        .as_ref()
+                        .context("No active workspace")
+                        .and_then(|e| e.goal_history(i, before))
+                        .map_err(|e| format!("{e:#}"));
+                    self.send(Event::GoalHistory(token, result));
+                }
                 Request::Search(i, token, query, before) => {
                     let result = self
                         .engine
@@ -349,7 +443,7 @@ impl Worker {
                 }
                 Request::Evidence(i, key, token) => {
                     if let Some(e) = &self.engine
-                        && let Err(error) = e.evidence(i, Some((key, token)))
+                        && let Err(error) = e.evidence(i, key, token)
                     {
                         self.send(Event::Evidence(token, Err(format!("{error:#}"))));
                     }
@@ -382,6 +476,10 @@ impl Worker {
                     }
                 }
                 Request::Flow(i, action) => {
+                    let (action, confirmed) = match action {
+                        Action::ConfirmSession(nonce, action) => (*action, Some(nonce)),
+                        action => (action, None),
+                    };
                     let (action, extension) = match action {
                         Action::WithExtension(pair) => {
                             let (action, selection) = *pair;
@@ -389,6 +487,21 @@ impl Worker {
                         }
                         action => (action, None),
                     };
+                    // Editing a queued message copies it to the editor first.
+                    // Persist that copy before removing the old durable entry.
+                    if matches!(action, Action::Dequeue) && self.replies.contains_key(&i) {
+                        self.flush();
+                        if self.replies.contains_key(&i) {
+                            if let Some(engine) = &self.engine {
+                                engine.problem(
+                                    i,
+                                    "Could not save your edit. The queued text is still available."
+                                        .into(),
+                                );
+                            }
+                            continue;
+                        }
+                    }
                     if !self.project.is_available(i) && matches!(action, Action::Review(_)) {
                         self.send(Event::Failed("This entry is no longer available.".into()));
                         continue;
@@ -428,6 +541,19 @@ impl Worker {
                         {
                             e.problem(i, "Close the review first".into());
                         } else {
+                            let first_message = match &action {
+                                Action::Chat(_, text) => Some(text.clone()),
+                                _ => None,
+                            };
+                            let archive = matches!(action, Action::New);
+                            let saved_goal = match &action {
+                                Action::Goal(
+                                    _,
+                                    crate::engine::goals::Edit::Create { outline, .. }
+                                    | crate::engine::goals::Edit::Evidence(outline),
+                                ) => Some(outline.clone()),
+                                _ => None,
+                            };
                             let draft = match &action {
                                 Action::Steer(s)
                                 | Action::Continue(_, s)
@@ -443,17 +569,57 @@ impl Worker {
                             // Only the worker knows whether a UI submission was
                             // actually accepted. Keep a rejected draft on disk
                             // even if the UI quits before receiving Unsent.
-                            let result = e.action_with(i, action, choice, extension);
+                            let result = e.action_with(i, action, choice, extension, confirmed);
                             if let Err(err) = &result {
                                 e.problem(i, format!("{err:#}"));
                             }
+                            if let Some(text) = &first_message {
+                                self.send(Event::Submitted(i, text.clone(), result.is_ok()));
+                            }
+                            if result.is_ok() {
+                                if archive {
+                                    // The engine owns archive acceptance. Don't wait for
+                                    // an acknowledgement from a window being closed.
+                                    self.goal_drafts.remove(&i);
+                                    let item = &self.project.items[i];
+                                    if item.is_chat() {
+                                        self.pending.remove(&i);
+                                    }
+                                    self.replies.remove(&i);
+                                    self.unseen.remove(&i);
+                                    if let Err(error) =
+                                        self.journal.clear_task(&item.slug, item.is_chat())
+                                    {
+                                        self.save_failed(
+                                            "Clear archived conversation fields",
+                                            error,
+                                        );
+                                    }
+                                    self.send(Event::GoalCommitted(i, None));
+                                } else if let Some(text) = saved_goal {
+                                    self.goal_drafts.insert(i, String::new());
+                                    self.flush();
+                                    self.send(Event::GoalCommitted(i, Some(text)));
+                                }
+                                if let Some(text) = first_message
+                                    && self.pending.get(&i).is_none_or(|pending| *pending == text)
+                                {
+                                    // An accepted prompt is now durable in the task
+                                    // ledger. It must not reappear as an unsent draft.
+                                    self.pending.insert(i, String::new());
+                                    self.flush();
+                                }
+                            }
                             if let Some(text) = draft {
                                 if result.is_err() {
-                                    self.replies.insert(i, text.clone());
-                                    self.send(Event::Unsent(i, text));
-                                } else {
-                                    self.replies.insert(i, String::new());
+                                    let receipt = Uuid::new_v4();
+                                    self.unseen
+                                        .entry(i)
+                                        .or_default()
+                                        .push((receipt, text.clone()));
+                                    self.send(Event::Unsent(i, receipt, text));
                                 }
+                                self.replies.insert(i, String::new());
                                 self.flush();
                             }
                         }
@@ -475,34 +641,65 @@ impl Worker {
                     }
                 }
                 Request::Workspace => {
-                    let keys: Vec<_> = self
-                        .project
-                        .items
-                        .iter()
-                        .map(|it| format!("@reply/{}", it.slug))
-                        .collect();
-                    match self.journal.workspace(keys.iter().map(String::as_str)) {
-                        Ok(state) => self.send(Event::Replies(state.briefs)),
-                        Err(e) => self.save_failed("Could not load unsent messages", e),
-                    }
-                    let keys: Vec<_> = self
-                        .project
-                        .items
-                        .iter()
-                        .map(|it| crate::history::name_key(&it.slug))
-                        .collect();
-                    match self.journal.workspace(keys.iter().map(String::as_str)) {
-                        Ok(state) if state.briefs.is_empty() => {}
-                        Ok(state) => self.send(Event::Names(state.briefs)),
-                        Err(e) => self.save_failed("Could not load conversation names", e),
-                    }
                     let slugs = self.project.items.iter().map(|item| item.slug.as_str());
                     match self.journal.workspace(slugs) {
-                        Ok(state) => self.send(Event::Workspace {
-                            briefs: state.briefs,
-                            pinned: state.pinned,
-                        }),
+                        Ok(mut state) => {
+                            // Old versions sometimes left only a reply behind.
+                            // Make it editable again without launching a turn.
+                            let recover: Vec<_> = state
+                                .replies
+                                .keys()
+                                .copied()
+                                .filter(|i| {
+                                    self.project.items[*i].is_chat()
+                                        && !state.briefs.contains_key(i)
+                                        && self
+                                            .engine
+                                            .as_ref()
+                                            .is_some_and(|e| !e.has_transcript(*i))
+                                })
+                                .collect();
+                            for i in recover {
+                                let draft = &state.replies[&i];
+                                match self
+                                    .journal
+                                    .recover_reply(&self.project.items[i].slug, draft)
+                                {
+                                    Ok(()) => {
+                                        state.briefs.insert(i, state.replies.remove(&i).unwrap());
+                                    }
+                                    Err(error) => self.save_failed("Recover unsent reply", error),
+                                }
+                            }
+                            // Workspace enables the composer. Install the other
+                            // fields first so restoration cannot overwrite input.
+                            self.send(Event::Replies(state.replies));
+                            if !state.names.is_empty() {
+                                self.send(Event::Names(state.names));
+                            }
+                            if !state.goals.is_empty() {
+                                self.send(Event::GoalDrafts(state.goals));
+                            }
+                            self.send(Event::Workspace {
+                                briefs: state.briefs,
+                                pinned: state.pinned,
+                            });
+                        }
                         Err(error) => self.save_failed("Could not load the workspace", error),
+                    }
+                }
+                Request::RestoredReply(i, receipt, text) => {
+                    // Ignore a stale acknowledgement after archive or an
+                    // already merged delivery. UI events are FIFO per desk.
+                    if let Some(pending) = self.unseen.get_mut(&i)
+                        && pending.first().is_some_and(|(id, _)| *id == receipt)
+                    {
+                        pending.remove(0);
+                        if pending.is_empty() {
+                            self.unseen.remove(&i);
+                        }
+                        self.replies.insert(i, text);
+                        self.flush();
                     }
                 }
                 Request::Reply(i, text) => {
@@ -645,15 +842,20 @@ impl Worker {
             "demo": profile.is_none(),
             "probe": self.probe
         });
-        let mut bridge = crate::visual::bridge()?;
+        let mut bridge = crate::visual::bridge(pair.as_ref().and_then(|p| p.evidence.as_deref()))?;
         let mut input = bridge.stdin.take().unwrap();
-        input.write_all(format!("{config}\n").as_bytes()).await?;
         let mut lines = BufReader::new(bridge.stdout.take().unwrap()).lines();
         let slug = item.slug.clone();
         let mut health = interval(Duration::from_secs(1));
         let mut live = false;
         let mut passed = false;
         let result = async {
+            write_bridge(
+                &mut input,
+                format!("{config}\n").as_bytes(),
+                BRIDGE_WRITE_LIMIT,
+            )
+            .await?;
             loop {
                 let line = tokio::select! {
                     _ = health.tick() => {
@@ -701,9 +903,12 @@ impl Worker {
                         self.journal
                             .record(&slug, &preview.ids, &note.side, Some(&note))?;
                         self.history(i)?;
-                        input
-                            .write_all(b"{\"v\":1,\"type\":\"saved\",\"ok\":true}\n")
-                            .await?;
+                        write_bridge(
+                            &mut input,
+                            b"{\"v\":1,\"type\":\"saved\",\"ok\":true}\n",
+                            BRIDGE_WRITE_LIMIT,
+                        )
+                        .await?;
                     }
                     Some("passed") if live && self.smoke => {
                         let notes = self.journal.recent(&slug)?;
@@ -724,7 +929,7 @@ impl Worker {
             }
         }
         .await;
-        // Pin descendants before asking Playwright to exit. A browser cleanup
+        // Close the isolated bridge and its entire process tree. A cleanup
         // error must never consume the only Quit request or leave jobs running.
         bridge.stdin = Some(input);
         let cleanup = crate::visual::shutdown(&mut bridge).await;
@@ -738,6 +943,21 @@ impl Worker {
         cleanup?;
         result
     }
+}
+
+// A bridge that stopped reading must not indefinitely block Stop or Quit.
+// On timeout the caller closes the whole bridge, never retries a partial line.
+const BRIDGE_WRITE_LIMIT: Duration = Duration::from_secs(8);
+
+async fn write_bridge(
+    input: &mut (impl tokio::io::AsyncWrite + Unpin),
+    bytes: &[u8],
+    limit: Duration,
+) -> Result<()> {
+    timeout(limit, input.write_all(bytes))
+        .await
+        .context("Browser bridge stopped reading input")?
+        .context("Write to browser bridge")
 }
 
 #[cfg(test)]

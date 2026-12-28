@@ -6,7 +6,9 @@ A native Rust workspace for talking to coding agents, developing UI components a
 
 **Local only.** Codex, Claude Code, OpenCode and their native subagents work directly in your selected checkout on its current branch. They see uncommitted changes. Every edit appears immediately in your editor and Git diff. Concurrent tasks share files, so coordinate work on overlapping paths. Stopping, closing or archiving a conversation leaves edits in place. Commits, pushes and design approval stay with you.
 
-You can also compare local changes or record component baselines without a provider account.
+**Full local permissions are the default.** Sending a coding request authorizes the client and its subagents to run commands, edit files and use the network without asking. Use trusted checkouts. Hover over **Local** to see the active policy. To review tool requests, set `ask_for_permissions = true` in the trusted profile’s `[agents]` section and restart Mark. The change applies to this project only. Read-only visual analysis, Git metadata protection, session ownership checks and confirmation for Undo still apply.
+
+You can also compare changes, search a project or record component baselines without a provider account. Local execution describes where agents and tools run. Model inference still uses the selected provider. See [Codex Local protocol and ownership](docs/codex-local.md) for the tested versions, upstream implementation and limits.
 
 ## Try it
 
@@ -33,7 +35,9 @@ Mark works with a ChatGPT plan through `codex`, a Claude plan through `claude` a
 
 The clients keep their own credentials. Mark does not read, copy or store them, only opens sign-in pages on each provider's own hosts, and leaves API keys and gateway settings out of the client's environment.
 
-OpenCode needs version 2.3 or later and works with text only. Mark lists the models of the Go plan and OpenCode's free ones. Models billed by use are left out. If **Use balance** is on in your OpenCode console, the service can charge your balance after the plan's limits. Mark cannot read that setting, so check it there. Project and global OpenCode settings, plugins and MCP servers are not loaded. The project's `AGENTS.md` is.
+OpenCode needs version 2.3 or later and works with text only. Mark lists the models of the Go plan and OpenCode's free ones. Models billed by use are left out. If **Use balance** is on in your OpenCode console, the service can charge your balance after the plan's limits. Mark cannot read that setting, so check it there. Mark disables external OpenCode settings, skills, plugins and MCP and leaves project instructions to the client's own directory rules.
+
+To switch accounts, use the official client's sign-in flow, then **Refresh** in **Ctrl+U**. Mark separates model lists, quota and session ownership by login when the client supplies an identity. A mismatch blocks reuse. Return to the original account or write an instruction and choose **New session**. A legacy or unverifiable session needs **Use once** each time. Check its history and account first. Mark stores an opaque fingerprint for matching, never a reusable credential.
 
 ## Projects and conversations
 
@@ -45,27 +49,49 @@ Run `./run` to open chat for the configured project. Use **Ctrl+O** or the **+**
 - Double-click a conversation to rename it, or right-click for **Rename…** and **Archive…**. The name stays on this machine and never reaches an agent.
 - Click a project name to switch. Expand a folder to browse saved chats without starting a worker for it. Right-click a closed project to remove it from the list. Its files and history stay on disk.
 - Each open project keeps its editors and jobs while you switch. A dot beside a background project indicates running work or a decision. Closing Mark stops workers across projects and saves pending drafts.
-- The active conversation expands into **Orchestrator** and the subagents reported by the provider. Select a row to isolate its messages, commands and tool output. Click the conversation title in the title bar to return to where you were reading. Instructions go to the orchestrator.
+- The active conversation expands into **Orchestrator** and the subagents reported by the provider. Select a row to isolate its messages, commands and tool output. Click the conversation title in the title bar to return to where you were reading. **Enter** targets the orchestrator even when a child is selected. **Send to child** appears only for a confirmed live Codex turn that accepts direct input. A separate child stop control targets that turn. Ask the orchestrator to wait for or resume children. Some clients supply only a status or final summary.
 - Ordinary folders open with chat alone. Select **Open trusted profile…** to use an existing profile, or configure `mark.local.toml` in Mark's own directory. Profiles can set the greeting, input hint and a component catalog. A folder's own configuration files are never auto-loaded.
 
 ## Talk to an agent
 
-Click the composer’s model name or press **Ctrl+M** while idle. The menu is ready when Mark opens: it shows the list saved from the last launch, and Mark checks each account again in the background when that list is older than ten minutes. Models are grouped by account. Type to filter, move with Up and Down, change the advertised effort with Left and Right, and press Enter. **Esc** closes the menu. The line under the list describes the highlighted model, and **Text only** marks one without screenshot support. An account that is not connected has one row that connects it.
+Click the composer’s model name or press **Ctrl+M** while idle. The menu shows the list saved from the last launch, and Mark checks each account again in the background when that list is older than ten minutes. Models are grouped by account. Type to filter, move with Up and Down, change the advertised effort with Left and Right, and press Enter. **Esc** closes the menu. The line under the list describes the highlighted model, and **Text only** marks one without screenshot support. An account that is not connected has one row that connects it.
 
 The choice takes effect on your next send and the task remembers the model used. A new chat starts with your last pick, or with an account that works. Switching providers starts a separate session in the same local checkout. `./run --models` lists the same identifiers and capabilities without sending a prompt. Mark checks the model and effort again before each turn.
 
 Run `./run --chat` with a configured project, or press **Ctrl+N** in the project window. Type a question or describe a change. **Enter** sends and **Shift+Enter** adds a line. Conversations have separate histories and share the project’s live files. Opening a chat or typing a draft does not contact a model.
 
 - The **+** in an empty composer offers **Explore project**, **Plan a change** and **Review code**. Each puts editable text in the field. Inspect it before pressing Enter.
-- **Steer** gives a running Codex turn an immediate instruction when the client supports it. **Queue** saves one follow-up to send after a successful turn. You can remove it. Closing Mark stops work and keeps the conversation and unsent text. Choose **Resume** to continue. If a failed provider session cannot resume, enter the next instruction and choose **New Codex session**, **New Claude session** or **New OpenCode session**. It starts afresh on the same files with your original objective.
+- **Steer** sends an instruction to a running Codex turn when available. **Queue** schedules one follow-up after success. When the client finishes, Mark withdraws live steering while it saves local changes. If a stale control is already closed, Mark returns the text to the composer. Remove or edit a held message there. Denial, interruption or closing disarms automatic delivery. With interactive permissions enabled, requests identify the actor and each decision applies once.
+- **Resume** continues a saved session. When delivery is uncertain, check the last activity and the local changes, then write a fresh instruction describing what to inspect. Mark can reconcile a Codex message ID against saved turns. It never uses the ID to retry an edit. **New session** starts fresh with the original objective on the same files.
+
 - Activity reads as one line per step. Related reads, searches and edits share a line, such as **Explored 12 files, 3 searches**. A failed operation stays on its own line and shows the error beneath it. Open a command for its exact text, folder, output, exit status and reported duration. Long output opens at its end and can be expanded in full.
 - While a turn runs, its last line says what the agent is doing, for how long, the tokens reported so far and how many subagents are working. It also says when the client is retrying a request. Longer pauses for thought stay in the conversation as **Thought for 12s**. The motion stops when the window is in the background or the desktop asks for reduced motion.
 - Edits show the lines added and removed. Open one to read and copy its patch. A finished turn ends with its duration, changed files, model and tokens. Hover over your own message to see when you sent it.
 - If a turn fails because an account is signed out, the message offers the sign-in.
 - New output never moves what you are reading. The arrow above the composer returns to the latest activity.
-- **Expand all activity** in the conversation menu opens every step. Commands and output have separate copy actions. Click a provider summary for the available detail. Mark omits raw thinking blocks and signatures. Select a subagent to see its messages, tools and status. Replies always go to the main agent. A client may supply only a status or final summary for a child.
-- Press **Ctrl+F**, type a word or command, and press **Enter** to search the saved conversation locally. Leave the field blank to page through older activity. **Esc** returns to the conversation. The live view keeps up to 600 recent entries or about 2 MiB. Search also reaches older stored entries. Large outputs are clipped to about 96 KiB per entry or less if a client supplies a shorter excerpt.
+- **Expand all activity** in the conversation menu opens every step. Commands and output have separate copy actions. Click a provider summary for the available detail. Mark omits raw thinking blocks and signatures. Selecting nested agents preserves their reading positions. A disconnected child can have an incomplete history.
+- Press **Ctrl+F**, type a word or command, and press **Enter** to search the saved conversation locally. Leave the field blank to page through older activity. **Quote in reply** adds a quoted excerpt of up to 2,000 characters for editing. Each page contains at most 24 results. **Esc** returns to the conversation. The live view keeps up to 600 recent entries or about 2 MiB. Search also reaches older stored entries. Large outputs are clipped to about 96 KiB per entry or less if a client supplies a shorter excerpt.
 - Conversations from the retired private-copy workflow remain available for inspection. Start a new local chat for new work. Old sessions and queued prompts never resume against the checkout. The previous working files remain in their original location.
+
+## Goals
+
+Use **Ctrl+G** in a conversation. Put a verifiable outcome on the first line and up to 32 milestones on separate lines. Choose 1, 3, 5 or 8 turns per run and a total budget of 10k, 25k, 50k or 100k tokens. The editor saves drafts locally. **Save goal** creates a paused checkpoint. Start the conversation first if needed, then choose **Run goal**.
+
+- **Codex goal** asks the client to manage its own continuation. Mark verifies the saved thread, goal and budget before changing them. Replacing a finished native goal requires **Replace and run**. If the client lacks goal support, review the status before choosing **Use Mark checklist**.
+- A **Mark checklist** asks the selected provider for one step at a time. It records reports separately from your confirmation. Check the evidence, add your own with **Save checkpoint**, and decide when to **Mark complete**. **Earlier goals** shows previous checkpoints in the conversation.
+- **Pause goal** interrupts work. **Cancel…** asks for confirmation. Both leave files in place. After reopening, review the last checkpoint and choose **Resume goal** explicitly. A blocked step, denied permission, repeated failures or missing usage reports can stop continuation. The token budget uses provider reports, which can arrive late. Treat it as a stop condition, never a billing guarantee.
+
+## Find project context
+
+Open **Ctrl+P** and start with `@` for files or `#` for declarations. **Enter** inserts a relative path and a line number where available. **Shift+Enter** includes an excerpt of up to 12 numbered lines with a 2 KiB limit. Review the text before sending. Nearby instruction files are listed as paths from the project root to the selected directory. For Codex, `AGENTS.override.md` takes precedence over `AGENTS.md` in the same directory. The official client decides which instructions to load.
+
+Search indexes names and locations on demand. It follows ignores and skips symlinks, binary data, known sensitive paths and generated trees. File changes update the local index. Selection rechecks the checkout, ignore rules and file identity. The cache holds up to three projects. A scan is bounded at 25,000 files, 80,000 symbols, 128 MiB of input and 512 KiB per file. [Declaration patterns](src/project/symbols.rs) cover Rust, JavaScript and TypeScript including JSX, Vue and Svelte, Python, Go, Ruby, C-family languages, Java, Kotlin, Scala, Swift, PHP, shell, CSS, Markdown and TOML. Unusual syntax and dynamically generated names can be missed.
+
+## Local changes and selective undo
+
+Press **Ctrl+Shift+G** to see the branch and review **Staged**, **Unstaged** and untracked paths. **This turn** compares the current checkout with a saved starting point. That comparison includes your changes and concurrent work. The last 32 checkpoints share a 96 MiB storage budget. Large or unsupported files may have status only.
+
+**Undo this edit…** appears for a verifiable file change. Review the entire edit that will be reversed and choose **Confirm undo**. Mark checks the original content, successful Codex `fileChange` records, current files and Git state again. It restores the pre-turn working file, including prior unstaged edits, and leaves the index alone. Exact creates, moves and deletions can qualify. Unattributed shell edits, mixed authorship, unsupported files and newer saves can prevent undo. Finish running jobs and close comparisons before confirming. Reopen Local changes after resolving any conflict. Keep an independent backup.
 
 ## Usage and conversation details
 
@@ -75,7 +101,11 @@ Mark applies account events as the clients emit them. It also checks each accoun
 
 The optional `./run --claude-status` reads [Claude Code status line JSON](https://code.claude.com/docs/en/statusline) from standard input. It records only the reported five-hour and weekly counters and reset times. Mark does not change your Claude settings. Account snapshots are machine-local in `$XDG_STATE_HOME/mark/usage.json`, shared by open projects. After changing accounts, refresh and check the timestamps.
 
-The context meter in the composer opens the current conversation’s own figures. It reports token totals, cached input, output, reasoning tokens where available, context use and observed compactions. Input includes cache reads and writes. Output includes reasoning. The context gauge reflects the most recent request. Output speed divides the latest reported output by the time the agent client spent on the turn, including tools and permission waits. The timer advances every second while the client is working. Before the first output count arrives, **char/s** measures visible text received per second. Exact counts and **tok/s** update when the provider supplies them. A provider can defer counts until the turn ends. Explicit visual review turns add to the conversation total and leave the parent’s context gauge intact. Mark leaves native subagent accounting to the provider’s aggregate. Activity predating this feature can have missing counters.
+The context meter in the composer opens the current conversation’s own figures. It reports token totals, cached input, output, reasoning tokens where available, context use and observed compactions. Input includes cache reads and writes. Output includes reasoning. The context gauge reflects the most recent request. Output speed divides the latest reported output by the time the agent client spent on the turn, including tools and permission waits. The timer advances every second while the client is working. Before the first output count arrives, **char/s** measures visible text received per second. Exact counts and **tok/s** update when the provider supplies them. A provider can defer counts until the turn ends. Explicit visual review turns add to the conversation total and leave the parent’s context gauge intact. Mark leaves native subagent accounting to the provider’s aggregate. Activity predating this feature can have missing counters. A tilde can indicate estimated or stale context. Open the meter to see which applies.
+
+**Automatic compaction is on.** Mark configures Codex to try after a turn reaches 80% of its effective context window. Codex can compact earlier or defer the summary. Claude Code and OpenCode use their own thresholds. The conversation menu also offers **Compact now** in an idle Codex or Claude session. One click starts the summary. Compaction may use your subscription. Messages and goals remain saved in Mark. **Ctrl+F** retrieves older details even after the client replaces them with a summary.
+
+If Codex reports a full window after a failed turn, **Compact now** first checks that the saved turns have settled. It never repeats the failed instruction. Review any edits and enter a new instruction to continue.
 
 ## How the harness works
 
@@ -83,11 +113,13 @@ Mark’s Rust scheduler manages local sessions, concurrent work, local approval 
 
 ## Visual agent
 
-On the latest saved component revision, choose **Visual agent**. The agent compares the previous and latest snapshots in local Chromium. This runs trusted preview code and sends no prompt.
+On the latest saved component revision, choose **Visual agent**. Local Chromium compares both sources after page readiness and font loading. This runs the trusted preview code without sending a model prompt.
 
-- **Desktop** (1280 × 800) and **Mobile** (375 × 812) show labeled before and after captures. Use the arrow keys to switch and **Esc** to close. The report checks horizontal overflow, broken images, console errors, exceptions and up to five Tab stops per side. Mobile is a viewport check. Test touch, motion and focus styles in the live comparison.
-- To request model feedback, select an image-capable model and choose **Send 2 views**. This sends both captures, measurements, the objective and relevant notes for a separate visual review. The provider has read-only access to the checkout for this turn. Its activity appears under **Visual**. The original conversation remains resumable. Mark verifies both source IDs, the current checkout and the saved evidence before sending.
-- **Recheck** reruns the local inspection. A new revision needs fresh evidence. Neither a capture nor a model response counts as an owner review.
+- **Desktop** (1280 × 800) and **Mobile** (375 × 812) show labeled before and after captures. Use the arrow keys to switch and **Esc** to close. Open the report from the conversation for the revision IDs, viewport, checks and observations.
+- The browser checks Tab order and focus, hover, scrolling, horizontal overflow, broken images, console errors, exceptions, dark and restored light preferences, and reduced motion. A trace can include disabled, busy, invalid, pressed, checked and expanded states. A viewport check does not exercise a touchscreen. Inspect motion quality in the live comparison.
+- To test a click, set `visual_target` in the trusted profile. Use a single visible, enabled `button[type=button]`, checkbox or radio outside links and forms. Choose a harmless action. Mark checks the target before interacting and reports skipped or unavailable checks separately.
+- **Send 2 views** explicitly sends a pair of captures, measurements, the objective and relevant notes to an image-capable Codex or Claude model. This separate read-only review disables tools and leaves the original conversation resumable. Its interpretation appears under **Visual**. **Attach view** in a live comparison instead adds one image to the next regular, editable turn.
+- Mark rechecks both source IDs, the working files and saved evidence. After changes, save a new revision or use **Recheck** as appropriate. Browser measurements and model feedback never grant design approval.
 
 ## Work on a component
 
@@ -98,7 +130,7 @@ On the latest saved component revision, choose **Visual agent**. The agent compa
 
 ## Build on Linux
 
-The shell targets Fedora on Wayland with a Vulkan-capable GPU. It uses the Rust toolchain pinned in `rust-toolchain`. Install Git, rustup, GCC and G++, pkg-config, Clang libraries, Fontconfig, FreeType, libxkbcommon, XCB and Wayland development packages. Browser review also needs Node, npm and sandboxed Chromium. For agents, project servers and validation, install Bubblewrap with user namespaces enabled. For agent use, install the official `codex`, `claude` or `opencode` client and connect it from Mark. This build excludes API-key and gateway fallback.
+The shell targets Fedora on Wayland with a Vulkan-capable GPU. It uses the Rust toolchain pinned in `rust-toolchain`. Install Git, rustup, GCC and G++, pkg-config, Clang libraries, Fontconfig, FreeType, libxkbcommon, XCB and Wayland development packages. Browser review also needs Node, npm and sandboxed Chromium. For agents, project servers and validation, install Bubblewrap with user namespaces enabled. Browser evidence requires `--bind-fd` support. For agent use, install the official `codex`, `claude` or `opencode` client and connect it from Mark. This build excludes API-key and gateway fallback.
 
 ```sh
 cargo build --locked --release
@@ -123,6 +155,7 @@ preview = "/gallery/{slug}"
 initial = "toggle"
 heading = "h1"
 ready = "[data-preview-ready]"
+# visual_target = "button[type='button'][data-demo-toggle]"
 # candidate = "/absolute/path/to/another/checkout"
 # dark = "button[aria-label='Dark theme']"
 # light = "button[aria-label='Light theme']"
@@ -138,6 +171,7 @@ toggle = { path = "/controls#toggle", title = "Toggle" }
 
 [agents]
 max_workers = 3
+# ask_for_permissions = true
 codex_model = "gpt-6.2-astra"
 codex_effort = "high"
 claude_model = "claude-opus-5-6"
@@ -164,6 +198,8 @@ The inventory is relative to the project root. For a JSON inventory, use an arra
 
 The optional TypeScript adapter reads literal item metadata from static imports ending in `/item.ts`. It expects name, title, layer and tier fields. The catalog is parsed as text. The adapter skips foundation entries. A project can override the default route and expected heading per slug, supply a pair of theme button selectors, or use media preferences alone. Omit `heading` or `ready` if the project does not use them. The default server adapter supports Next.js and pnpm. For a self-contained HTML page set `standalone_html = true` and `preview = "/{slug}.html"` at the top level, and set `pnpm = false` in `[checks]`. This adapter allows inline scripts, inline styles and data images.
 
+A profile can add `[references]` with a relative `path` and an `export` name for a literal TypeScript reference map. Provider labels and titles appear in the catalog and its filter. [Reference parsing](src/project/references.rs) supports a group, title overrides and shorthand rules. Mark reads the declarations locally without evaluating the module or fetching links.
+
 Adapt the model IDs, instructions and validation commands to your project. `max_workers` accepts 1 through 3. Each command is an argument array. Mark expands `{slug}` and sets `MARK_COMPONENT`. Both check lists must be nonempty to enable Run checks. Checks run without external network access, with a 30-minute timeout per command. With `pnpm = true` Mark copies the local package store and installs dependencies offline with a frozen lockfile and lifecycle scripts disabled. Make sure your store already has all required packages, including those used by nested installations. Dry runs use disposable copies of current local files.
 
 ```sh
@@ -177,11 +213,37 @@ Adapt the model IDs, instructions and validation commands to your project. `max_
 
 For **Open review** or **Review local files**, the default baseline is the commit at startup. `--base 1` selects its first parent, with up to 12 first-parent commits available. B captures the visible working files when a review opens, including untracked files that Git does not ignore. For a clean checkout the two snapshots can match. Mark shows this explicitly. Stop the review and reopen it to pick up edits. Restart Mark to refresh commit history or load edits to profile settings.
 
+### Trusted extensions
+
+Add only the entries you trust to the selected profile. Use absolute paths. Omit unused lists.
+
+```toml
+[extensions]
+skills = ["/absolute/path/to/skills/focus-check/SKILL.md"]
+plugins = ["/absolute/path/to/local-plugin"]
+
+[[extensions.mcp]]
+name = "local-review"
+command = "/absolute/path/to/standalone-review-server"
+tools = ["check_focus"]
+```
+
+Choose Codex, open **Extensions** from the composer’s **+** or **Ctrl+P**, and select one entry for the next message. Use **Esc** to go back and remove a selection with its close button. Rescan to pick up changed payloads. Restart Mark to load an edited profile. Mark verifies the profile and payload before use. Queues, steering, goals and visual reviews never inherit this selection.
+
+- A skill needs a dedicated directory and a `SKILL.md` with a valid name. Mark verifies that Codex discovered the selected skill. A local `plugin.json` or `.codex-plugin/plugin.json` can supply individual skills and standalone tools through the [supported manifest subset](src/extensions/inventory.rs).
+- Sending may start the chosen local stdio server for discovery. The server runs without network, checkout or login access. Use a self-contained executable that needs no custom arguments, environment variables or external assets. Selecting a tool and sending the message authorizes one matching call by the main agent. Mark declines repeated calls and forms that request more input. With interactive permissions, you can review the server and tool before allowing that call. The dialog omits raw arguments, which can contain sensitive data. Stop the turn to cancel.
+- Mark leaves remote servers, credential flows, hooks, automatic installation and other provider integrations disabled. Unavailable entries explain why they cannot run. A conflicting inherited provider configuration can block startup. Mark never rewrites those settings.
+
+## Keyboard and review controls
+
 | Control | Effect |
 | --- | --- |
 | Ctrl+O | Add a Git folder |
 | Ctrl+N | Start a new project chat |
-| Ctrl+P | Search conversations, projects and commands |
+| Ctrl+P | Search conversations, projects, commands and extensions |
+| Ctrl+P then @ or # | Find a file or declaration. Enter inserts its location and Shift+Enter includes an excerpt |
+| Ctrl+G | Edit a goal, authorize a run or inspect earlier goals |
+| Ctrl+Shift+G | Review local Git changes, select a diff and preview an eligible undo |
 | Ctrl+M | Choose a model and effort before sending |
 | Ctrl+U | Show or hide accounts and usage |
 | Ctrl+F | Find saved messages, commands, output and subagent activity |
@@ -205,13 +267,13 @@ Briefs save locally while you type and flush on normal shutdown. Opening a compa
 
 Mark serves a static loopback controller with two independent origins. A Playwright process talks to Rust over pipes. Each Next.js preview runs in a disposable tree. Use trusted projects, commands and probes. Cookies can be shared across ports. Use fixture data and avoid authenticated browser sessions.
 
-Bubblewrap allows agents to edit the selected checkout, with Git metadata mounted read-only. Each conversation has separate provider state. Snapshot exclusions do not hide files from local agents. This is a write boundary. The host filesystem is largely readable. The provider clients, approved commands and Next.js preview servers can use the network. The agents can read project files and transmit context to their services. Inspect each request and keep sensitive material out of these projects.
+Bubblewrap allows agents to edit the selected checkout, with Git metadata mounted read-only. Each conversation has a separate session identity. Codex and Claude have isolated conversation storage. OpenCode uses its client-managed account and session database. Snapshot exclusions do not hide files from local agents. This is a write boundary. Mark masks its private state and unrelated client sign-in paths. Much of the remaining host filesystem is readable. Provider clients, shell commands and Next.js preview servers can use the network. The agents can read project files and transmit context to their services. Keep sensitive material out of these projects. Mark applies permission and compaction settings to isolated client processes and leaves global client settings alone.
 
 Mark excludes Git internals, common secret files and build outputs from snapshots. It rejects symlinks, submodules and trees over 64 MiB. Check the exclusions in `src/snapshot.rs` for other project layouts. Saved component versions use private, content-addressed blobs. Local comparisons without a saved revision record hashes only. Keep an independent backup of important work.
 
 Review history lives in `$XDG_STATE_HOME/mark/reviews.sqlite3`, defaulting to `~/.local/state/mark`. Each record stores the component, both source hashes and the selected side. Notes include the element, point and viewport. Closing Chromium or stopping the review releases the preview workers and removes their disposable trees under `$XDG_CACHE_HOME/mark`. A hard crash can leave these directories behind. Saved notes, component pins, briefs and preferences survive a restart. Component pins and briefs follow the project and slug across catalog reordering. Unsaved browser state does not.
 
-Task history, messages, tool output, legacy draft folders, captures and provider data live under the same private state root. These records may contain sensitive project material. Each project has one active desktop writer. Mark retains recovery and Undo for previous releases’ applied operations. On restart Mark reconciles interrupted operations and blocks uncertain writes. If a conflict appears, preserve the current files, any `.mark-swap-…` siblings and the state directory for inspection. Empty directories can remain after undo. Archives and provider state currently have no automatic expiration.
+Task history, messages, tool output, legacy draft folders, captures and provider data live under the same private state root. These records may contain sensitive project material. Each project has one active desktop writer. A checkout marker separates project state. Replacing the project directory while Mark is running blocks new work there. Mark retains recovery and Undo for previous releases’ applied operations. On restart Mark reconciles interrupted operations and blocks uncertain writes. If a conflict appears, preserve the current files, any `.mark-swap-…` siblings and the state directory for inspection. Empty directories can remain after undo. Archives and provider state currently have no automatic expiration.
 
 ## Verify
 
@@ -219,9 +281,16 @@ Task history, messages, tool output, legacy draft folders, captures and provider
 cargo fmt --check
 cargo clippy --locked --all-targets --features ui-tests -- -D warnings
 cargo test --locked --features ui-tests -- --include-ignored
+node --test tools/browser/visual.test.mjs
+cargo test --release --locked --features ui-tests bench_ -- --ignored --nocapture --test-threads=1
+cargo build --locked --release
 ./run --demo --smoke
 ./run --demo --ui-smoke
 MARK_TEST_REVIEW=1 ./run --demo --ui-smoke
 ```
 
-The complete suite requires Python 3, Git, Bubblewrap, the browser runtime and a working graphics backend. It uses disposable Git repositories and offline executable stand-ins for the three provider protocols. Tests exercise sign-in steps, subscription reports, repeated usage counters, stream coalescing, switching projects, reading positions, sidebar sizes, renaming, keyboard search, closing multiple workers, catalog reload and recovery, local chat search, interleaved child activity, follow-ups, concurrent drafts, approvals, interruption, resumption, a reviewer handoff, attached images, checked apply, retry, undo, staged files, concurrent editor writes and recovery. No provider prompts are sent during tests. The headless browser probe checks real input, swapped state, distinct assets, viewport, motion, theme, reset and the revision on a saved note. The interface tests also render labeled fixture states to `target/gallery` for review by eye. Smoke tests use an in-memory journal. For a project-specific input sequence, `--smoke --probe /path/to/check.mjs` runs a trusted local module exporting an async default function that receives `{ page, frames, ids }`. Keep private probes outside this repository.
+The full suite needs Python 3, Git, Bubblewrap, the browser runtime, local sockets and a working graphics backend. Tests use disposable Git repositories and offline peers for the three provider protocols. When standalone clients and Linux namespaces are available, the [OpenCode check](src/harness/opencode/offline.rs) verifies configuration and empty session resume. [Codex](tools/verification/codex-native.py) and [Claude Code](tools/verification/claude-native.py) tests run the installed clients against scripted model responses on isolated loopback. The test checkout, home and client history are disposable. No login, external API or paid inference is involved. Run `cargo test --locked installed_ -- --nocapture` to see whether client checks ran or were skipped. The [protocol matrix](docs/codex-local.md) records the tested versions and limitations. Run the [release benchmarks](docs/performance.md) separately on an idle machine for meaningful timings.
+
+The [end-to-end fixture](src/worker/tests/local.rs) exercises goals, two children and a nested failure, approvals, steering, interruption, recovery, Git undo and real Chromium on a dirty checkout. Other fixtures cover SQLite upgrades, account changes, stale notifications, malformed streams, interrupted writes, denial, compaction, process cleanup and restoring drafts across projects. The interface suite renders fixture states in `target/gallery`. Inspect both normal and narrow sizes.
+
+Smoke tests use an in-memory journal. The browser probe checks real input, swapped state, distinct assets, viewport, motion preferences, theme, reset and the revision on a saved note. For project-specific checks, `--smoke --probe /path/to/check.mjs` runs a trusted local module exporting an async default function that receives `{ page, frames, ids }`. Keep private probes outside this repository.

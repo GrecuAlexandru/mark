@@ -6,6 +6,10 @@ use crate::{
 use anyhow::Result;
 use std::{fs, os::unix::fs::symlink, path::Path};
 
+// Spawn the exact harness that owns these tests. A simultaneous incremental
+// build can replace its filesystem path while a process fixture is running.
+pub(crate) const TEST_BINARY: &str = "/proc/self/exe";
+
 pub(crate) fn init(path: &Path) -> Result<String> {
     git_text(path, &["init", "--quiet", "--initial-branch=main"])?;
     fs::create_dir(path.join("styles"))?;

@@ -9,9 +9,9 @@ use gpui::{
 };
 use std::time::{Duration, Instant};
 
-// Keep the two batches from measuring each other's CPU and allocator traffic
+// Keep benchmark batches from measuring each other's CPU and allocator traffic
 // even if the caller omits --test-threads=1.
-static BATCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(crate) static BATCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[path = "bench/workflow.rs"]
 mod workflow;
@@ -49,7 +49,7 @@ fn lines(count: usize, salt: &str) -> Vec<Line> {
         .collect()
 }
 
-fn report(name: &str, mut samples: Vec<Duration>) {
+pub(crate) fn report(name: &str, mut samples: Vec<Duration>) {
     samples.sort();
     let ms = |d: Duration| d.as_secs_f64() * 1e3;
     println!(
@@ -105,6 +105,7 @@ fn bench_long_conversation() {
         provider: Some(Provider::Codex),
         agent: "Codex · Astra · high".into(),
         choice: Some(Choice {
+            login: None,
             provider: Provider::Codex,
             model: "gpt-6.2-astra".into(),
             effort: "high".into(),

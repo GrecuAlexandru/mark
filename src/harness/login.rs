@@ -86,15 +86,56 @@ fn page(provider: Provider, output: &str) -> Option<Step> {
     Some(Step::Page { url, code })
 }
 
-/// The client's last words, without anything that could carry a secret.
-fn reason(output: &str) -> String {
-    output
-        .lines()
-        .rev()
-        .map(|l| l.trim_matches(|c: char| !c.is_alphanumeric() && !".!?()'\"".contains(c)))
-        .find(|l| l.len() > 3 && !l.contains("://") && *l != "Failed" && *l != "Cancelled")
-        .map(|l| label(l).chars().take(160).collect())
-        .unwrap_or_else(|| "The sign-in did not finish".into())
+/// Login clients can print device codes, callback URLs and credential values
+/// even on error. Keep diagnostics entirely in Mark's own words.
+fn reason(output: &str) -> &'static str {
+    let output = output.to_ascii_lowercase();
+    for line in output.lines().rev().filter(|l| !l.contains("://")) {
+        let has = |patterns: &[&str]| patterns.iter().any(|s| line.contains(s));
+        if has(&[
+            "expired",
+            "invalid_grant",
+            "invalid code",
+            "invalid authorization code",
+        ]) {
+            return "The sign-in expired or the code was invalid. Start sign-in again.";
+        }
+        if has(&[
+            "access_denied",
+            "access denied",
+            "not authorized",
+            "forbidden",
+        ]) {
+            return "Access was denied. Check the account and its sign-in permissions.";
+        }
+        if has(&["too many requests", "rate limit", "slow_down"]) {
+            return "Too many sign-in attempts. Wait a few minutes before trying again.";
+        }
+        if has(&["address already in use", "eaddrinuse", "port is busy"]) {
+            return "The local sign-in port is busy. Finish any other sign-in and try again.";
+        }
+        if has(&[
+            "connection refused",
+            "connection reset",
+            "network",
+            "dns",
+            "offline",
+            "enotfound",
+        ]) {
+            return "Could not reach the sign-in service. Check the connection and try again.";
+        }
+        if has(&["timed out", "timeout"]) {
+            return "The sign-in timed out. Start sign-in again.";
+        }
+        if has(&[
+            "permission denied",
+            "read-only file system",
+            "no space left",
+        ]) {
+            return "The client could not save the sign-in. Check disk space and file permissions.";
+        }
+    }
+    "Sign-in did not finish. Check the official client and try again."
 }
 
 fn command(provider: Provider) -> Result<Command> {
@@ -166,17 +207,24 @@ async fn follow(
         .stderr(Stdio::piped())
         .spawn()
         .context("Start the sign-in")?;
-    // The browser it opened belongs to the desktop. Only the client's own
-    // process group ends with a cancelled sign-in.
+    // The official client may start helpers which ignore TERM. Cancel only
+    // the group we just created, including when the login future is dropped
+    // during worker shutdown. A completed login may leave its browser open.
     struct Group(Option<u32>);
-    impl Drop for Group {
-        fn drop(&mut self) {
-            if let Some(id) = self.0 {
-                // SAFETY: the unreaped child still leads this process group.
+    impl Group {
+        fn cancel(&mut self) {
+            if let Some(id) = self.0.take() {
+                // SAFETY: the group's unreaped leader pins its numeric ID.
+                // No existing browser or unrelated desktop group is targeted.
                 unsafe {
-                    libc::kill(-(id as i32), libc::SIGTERM);
+                    libc::kill(-(id as i32), libc::SIGKILL);
                 }
             }
+        }
+    }
+    impl Drop for Group {
+        fn drop(&mut self) {
+            self.cancel();
         }
     }
     let mut group = Group(child.id());
@@ -199,11 +247,20 @@ async fn follow(
                         && code.len() <= 2048
                         && !code.contains(char::is_whitespace)
                     {
-                        input.write_all(format!("{code}\n").as_bytes()).await?;
+                        timeout(
+                            Duration::from_secs(8),
+                            input.write_all(format!("{code}\n").as_bytes()),
+                        )
+                        .await
+                        .context("The sign-in client stopped accepting input")??;
                     }
                     continue;
                 }
-                Some(Reply::Cancel) | None => return Ok(false),
+                Some(Reply::Cancel) | None => {
+                    group.cancel();
+                    let _ = timeout(Duration::from_secs(2), child.wait()).await;
+                    return Ok(false);
+                }
             },
             n = stdout.read(&mut out), if out_open => {
                 let n = n?;
@@ -216,6 +273,7 @@ async fn follow(
                 &err[..n]
             }
             status = child.wait() => {
+                // wait can reap the leader. Never use its old group ID again.
                 group.0 = None;
                 let status = status?;
                 ensure!(status.success(), "{}", reason(&plain(&String::from_utf8_lossy(&raw))));
@@ -302,7 +360,133 @@ mod tests {
             rx,
         )
         .await;
-        assert_eq!(result.unwrap_err().to_string(), "Login expired.");
+        assert_eq!(result.unwrap_err().to_string(), reason("Login expired."));
+    }
+
+    #[test]
+    fn diagnostics_only_use_fixed_text_even_for_codes_and_credentials_without_urls() {
+        let generic = reason("");
+        for line in [
+            "Enter code: TEST-CODE",
+            "Authorization: Bearer TEST-TOKEN",
+            "client_secret=TEST-SECRET",
+            "Login failed for user@example.invalid",
+            "http://localhost:1455/callback?token=TEST&error=access_denied",
+        ] {
+            assert_eq!(reason(line), generic);
+        }
+        for (error, hint) in [
+            ("invalid_grant", "code"),
+            ("Access denied", "permissions"),
+            ("Rate limited", "Wait"),
+            ("EADDRINUSE", "port"),
+            ("Network unavailable", "connection"),
+            ("Timed out", "timed out"),
+            ("No space left", "disk space"),
+        ] {
+            let diagnosis = reason(&format!("Enter code: TEST\n{error} token=TEST\nTEST"));
+            assert!(diagnosis.contains(hint));
+            assert!(!diagnosis.contains("TEST"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_login_does_not_repeat_the_submitted_code() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        tx.send(Reply::Code("sensitive-fixture".into())).ok();
+        let (result, events) =
+            steps("read code; echo \"Authorization: $code\" >&2; exit 1", rx).await;
+        assert!(events.is_empty());
+        assert_eq!(result.unwrap_err().to_string(), reason(""));
+    }
+
+    #[tokio::test]
+    async fn cancellation_reaps_stubborn_helpers_and_success_leaves_the_browser_alone() -> Result<()>
+    {
+        // A sleeper stands in for an already open desktop browser outside
+        // the login group. Only the test which spawned it can stop it.
+        let mut browser = Command::new("/usr/bin/sleep")
+            .arg("60")
+            .kill_on_drop(true)
+            .spawn()?;
+        for finish in ["cancel", "closed", "aborted", "success"] {
+            let gate = tempfile::NamedTempFile::new()?;
+            let witness = tempfile::NamedTempFile::new()?;
+            gate.as_file().try_lock()?;
+            let mut cmd = Command::new("/usr/bin/python3");
+            cmd.env_clear()
+                .args([
+                    "-I",
+                    "-c",
+                    r#"
+import fcntl, os, signal, sys
+r, w = os.pipe()
+if os.fork() == 0:
+    os.close(r)
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    signal.alarm(20)
+    with open(sys.argv[1]) as gate, open(sys.argv[2]) as witness:
+        fcntl.flock(witness, fcntl.LOCK_EX)
+        os.write(w, b"1")
+        fcntl.flock(gate, fcntl.LOCK_EX)
+    os._exit(0)
+os.close(w)
+assert os.read(r, 1) == b"1"
+print("https://claude.ai/fixture", flush=True)
+sys.exit(0 if sys.stdin.readline().strip() == "done" else 1)
+"#,
+                ])
+                .arg(gate.path())
+                .arg(witness.path());
+            let (tx, rx) = mpsc::unbounded_channel();
+            let (shown, mut pages) = mpsc::unbounded_channel();
+            let login = tokio::spawn(async move {
+                follow(cmd, Provider::Claude, rx, &|step| {
+                    let _ = shown.send(step);
+                })
+                .await
+            });
+            let limit = Duration::from_secs(5);
+            assert!(matches!(
+                timeout(limit, pages.recv()).await?,
+                Some(Step::Page { .. })
+            ));
+            // Only the helper owns this lock. It survives the leader exiting,
+            // is observable without a PID and vanishes on helper exit.
+            let held = || {
+                matches!(
+                    witness.as_file().try_lock(),
+                    Err(std::fs::TryLockError::WouldBlock)
+                )
+            };
+            assert!(held());
+            match finish {
+                "success" => tx.send(Reply::Code("done".into())).unwrap(),
+                "cancel" => tx.send(Reply::Cancel).unwrap(),
+                "closed" => drop(tx),
+                _ => login.abort(),
+            }
+            let result = timeout(limit, login).await?;
+            if finish == "aborted" {
+                assert!(result.unwrap_err().is_cancelled());
+            } else {
+                assert_eq!(result??, finish == "success");
+            }
+            if finish == "success" {
+                assert!(held());
+                gate.as_file().unlock()?;
+            }
+            timeout(limit, async {
+                while held() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .with_context(|| format!("Sign-in helper survived {finish}"))?;
+            assert!(browser.try_wait()?.is_none());
+        }
+        browser.kill().await?;
+        Ok(())
     }
 
     #[tokio::test]

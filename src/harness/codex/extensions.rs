@@ -12,42 +12,57 @@ pub(super) async fn skill(pipe: &mut Pipe, cwd: &Path, name: &str, path: &Path) 
     );
     let base = path.parent().context("Expected a skill directory")?;
     ensure!(
-        base != cwd && !cwd.starts_with(base),
-        "Choose a dedicated skill directory"
+        !path.starts_with(cwd) && !cwd.starts_with(base),
+        "Expected an isolated skill outside the checkout"
     );
-    if !path.starts_with(cwd) {
-        // Extra roots are recursive user-scope discovery. Pass only the one
-        // selected directory, never its parent or an entire plugin catalog.
-        let root = base.to_owned();
-        tokio::task::spawn_blocking(move || validate_root(root)).await??;
-        call(
-            pipe,
-            22,
-            "skills/extraRoots/set",
-            json!({"extraRoots":[base]}),
-        )
-        .await?;
-    }
+    // Extra roots are recursive user-scope discovery. Pass only the one
+    // selected directory, never its parent or an entire plugin catalog.
+    let root = base.to_owned();
+    tokio::task::spawn_blocking(move || validate_root(root)).await??;
+    call(
+        pipe,
+        22,
+        "skills/extraRoots/set",
+        json!({"extraRoots":[base]}),
+    )
+    .await
+    .context("Codex could not register the selected skill for this message")?;
     let list = call(
         pipe,
         23,
         "skills/list",
         json!({"cwds":[cwd], "forceReload":true}),
     )
-    .await?;
-    let matching = array(&list["data"])
-        .iter()
-        .filter(|entry| entry["cwd"] == json!(cwd))
-        .flat_map(|entry| array(&entry["skills"]))
-        .filter(|skill| {
-            skill["path"].as_str().is_some_and(|s| Path::new(s) == path)
-                && skill["name"] == name
-                && skill["enabled"] == true
-        })
-        .count();
+    .await
+    .context("Codex could not list skills for this project")?;
+    let [entry] = array(&list["data"]) else {
+        bail!("Codex did not return a unique skill catalog for this project.");
+    };
     ensure!(
-        matching == 1,
-        "The selected Codex skill is disabled, ambiguous or unavailable in this project."
+        entry["cwd"] == json!(cwd),
+        "Codex returned a skill catalog for a different project."
+    );
+    // Never echo raw discovery errors. Configuration diagnostics can include
+    // the contents of a profile or server environment.
+    let errors = array(&entry["errors"]);
+    ensure!(
+        !errors.iter().any(|e| e["path"] == entry["cwd"]),
+        "Codex could not load the project configuration during skill discovery. Check the client and sandbox."
+    );
+    ensure!(
+        errors.is_empty(),
+        "Codex could not load the skill. Check SKILL.md and its metadata."
+    );
+    let [skill] = array(&entry["skills"]) else {
+        bail!("Codex did not isolate the selected skill. Check the project's allowed skills.");
+    };
+    ensure!(
+        skill["path"].as_str().is_some_and(|s| Path::new(s) == path)
+            && skill["name"] == name
+            && skill["enabled"] == true
+            && skill["scope"] == "user"
+            && skill["pluginId"].is_null(),
+        "The selected Codex skill is disabled or its identity changed. Select it again."
     );
     Ok(())
 }

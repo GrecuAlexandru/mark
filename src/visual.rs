@@ -8,8 +8,8 @@ use std::{
     fs,
     io::Read,
     os::{
-        fd::{AsRawFd, FromRawFd, OwnedFd},
-        unix::fs::{DirBuilderExt, PermissionsExt},
+        fd::AsRawFd,
+        unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     },
     path::{Path, PathBuf},
     process::Stdio,
@@ -356,9 +356,13 @@ fn fingerprint(path: &Path, ids: &[String; 2], check: &View, index: usize) -> Re
             && bytes.ends_with(b"IEND\xaeB\x60\x82"),
         "Invalid {name} PNG capture"
     );
+    image_hash(ids, name, check, &bytes)
+}
+
+fn image_hash(ids: &[String; 2], name: &str, check: &View, bytes: &[u8]) -> Result<String> {
     let mut h = blake3::Hasher::new();
     h.update(&serde_json::to_vec(&(ids, name, check))?);
-    h.update(&bytes);
+    h.update(bytes);
     Ok(h.finalize().to_hex().to_string())
 }
 
@@ -398,6 +402,22 @@ impl Report {
         }
         lines
     }
+    /// Verify the actual bytes captured for the provider. A second open of
+    /// the path would race an image replacement between validation and read.
+    pub fn verify_image(&self, index: usize, path: &Path, bytes: &[u8]) -> Result<()> {
+        ensure!(
+            !self.stale
+                && self
+                    .images
+                    .get(index)
+                    .is_some_and(|expected| expected == path)
+                && image_hash(&self.ids, VIEWS[index].0, &self.checks[index], bytes)?
+                    == self.hashes[index],
+            "Saved visual evidence changed before sending"
+        );
+        Ok(())
+    }
+
     pub fn verify(&self, ids: &[String; 2]) -> Result<()> {
         ensure!(
             &self.ids == ids,
@@ -418,24 +438,83 @@ impl Report {
     }
 }
 
-/// Both interactive comparisons and automated checks share a single launch and
-/// shutdown contract. Chromium may start in a process group separate from Node.
-pub(crate) fn bridge() -> Result<Child> {
-    Command::new("node")
-        .arg("tools/browser/bridge.mjs")
-        .env("TMPDIR", "/tmp")
+/// Chromium launches separate process groups. Run Node as PID 1 so Linux
+/// closes the entire namespace if the bridge exits, including an abrupt
+/// crash before the first event. This does not depend on observing any PID.
+fn isolated_bridge(output: Option<&Path>) -> Result<Command> {
+    let mut cmd = Command::new("/usr/bin/bwrap");
+    cmd.args([
+        "--die-with-parent",
+        "--unshare-pid",
+        "--as-pid-1",
+        "--unshare-ipc",
+        "--ro-bind",
+        "/",
+        "/",
+        "--proc",
+        "/proc",
+        "--dev",
+        "/dev",
+        "--dev-bind-try",
+        "/dev/dri",
+        "/dev/dri",
+        "--tmpfs",
+        "/dev/shm",
+    ]);
+    crate::privacy::browser_environment(&mut cmd);
+    crate::privacy::isolate(&mut cmd, None, output)?;
+    if let Some(dir) = output {
+        let output = fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(dir)?;
+        let meta = output.metadata()?;
+        ensure!(
+            dir.canonicalize()? == dir && meta.permissions().mode() & 0o077 == 0,
+            "Expected a private Chromium evidence directory"
+        );
+        // Pin the only writable host directory through exec. Renaming or
+        // swapping it after validation must never grant a new write target.
+        let fd = output.as_raw_fd();
+        ensure!(fd > 2, "Missing standard streams for browser isolation");
+        cmd.arg("--bind-fd").arg(fd.to_string()).arg(dir);
+        // SAFETY: the command owns output until spawn. Clear close-on-exec
+        // only in the child using async-signal-safe fcntl. bwrap consumes it.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::fcntl(output.as_raw_fd(), libc::F_SETFD, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    // Keep host temporary paths visible for trusted probes and X11. The
+    // profile and sockets in TMPDIR vanish on namespace teardown.
+    cmd.arg("--")
+        .env("TMPDIR", "/dev/shm")
         .env_remove("NODE_OPTIONS")
         .env_remove("VK_DRIVER_FILES")
         .process_group(0)
         .kill_on_drop(true)
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .context("Start Mark's Chromium bridge")
+        .stdout(Stdio::piped());
+    Ok(cmd)
 }
 
-// Pin descendants before closing the pipe. A PID by itself cannot safely
-// identify the same process after its parent exits. Never match by name.
+pub(crate) fn bridge(output: Option<&Path>) -> Result<Child> {
+    isolated_bridge(output)?
+        .args(["node", "tools/browser/bridge.mjs"])
+        .spawn()
+        .context("Start the Chromium bridge. Install Bubblewrap and enable user namespaces.")
+}
+
+#[cfg(test)]
+use std::os::fd::{FromRawFd, OwnedFd};
+
+// Pin descendants in lifecycle tests to check the original processes even
+// after exit. These handles are observation-only.
+#[cfg(test)]
 fn descendants(pid: u32) -> Vec<OwnedFd> {
     let mut pending = vec![pid];
     let mut known = std::collections::BTreeSet::from([pid]);
@@ -478,6 +557,7 @@ fn descendants(pid: u32) -> Vec<OwnedFd> {
     workers
 }
 
+#[cfg(test)]
 fn alive(pid: &OwnedFd) -> bool {
     let mut fd = libc::pollfd {
         fd: pid.as_raw_fd(),
@@ -489,39 +569,24 @@ fn alive(pid: &OwnedFd) -> bool {
 }
 
 pub(crate) async fn shutdown(child: &mut Child) -> Result<()> {
-    let Some(pid) = child.id() else { return Ok(()) };
-    let mut workers = descendants(pid);
+    close_with_grace(child, Duration::from_secs(8)).await
+}
+
+async fn close_with_grace(child: &mut Child, grace: Duration) -> Result<()> {
     drop(child.stdin.take());
-    // EOF gives Playwright the first chance to close its independent browser
-    // and remove the temporary profile. Await it before dropping the runtime.
-    match timeout(Duration::from_secs(8), child.wait()).await {
+    // Prefer Playwright's own EOF handling. Bubblewrap's parent-death
+    // signal covers a wedged bridge and cancellation of this future itself.
+    match timeout(grace, child.wait()).await {
         Ok(status) => {
             status.context("Wait for Chromium bridge")?;
         }
         Err(_) => {
-            workers.extend(descendants(pid));
-            child.kill().await.context("Stop Chromium bridge")?;
+            timeout(Duration::from_secs(2), child.kill())
+                .await
+                .context("Chromium bridge did not exit after shutdown")?
+                .context("Stop Chromium bridge")?;
         }
     }
-    for worker in workers.iter().rev().filter(|fd| alive(fd)) {
-        // SAFETY: signal only a pinned process observed below our own bridge.
-        unsafe {
-            libc::syscall(
-                libc::SYS_pidfd_send_signal,
-                worker.as_raw_fd(),
-                libc::SIGKILL,
-                std::ptr::null::<libc::siginfo_t>(),
-                0,
-            );
-        }
-    }
-    timeout(Duration::from_secs(2), async {
-        while workers.iter().any(alive) {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .context("A Chromium subprocess did not stop")?;
     Ok(())
 }
 
@@ -615,7 +680,7 @@ pub async fn inspect(
         "title": config["title"], "heading": config["heading"], "ready": config["ready"],
         "target":config["target"], "dark":config["dark"], "light":config["light"]
     });
-    let mut child = bridge()?;
+    let mut child = bridge(Some(dir.path()))?;
     let checks = measure(preview, cfg, &mut child, cancel).await?;
     ensure!(
         checks.iter().all(|view| view
@@ -653,6 +718,8 @@ pub async fn inspect(
 mod tests {
     use super::*;
     use crate::{http::Server, project::Project, snapshot};
+
+    mod lifecycle;
 
     #[tokio::test]
     async fn chromium_inspects_both_widths_and_binds_the_report_to_the_pair() -> Result<()> {
@@ -822,19 +889,23 @@ mod tests {
     async fn cancelling_before_readiness_reaps_browser_and_bridge() -> Result<()> {
         let project = Project::demo();
         let mut preview = Preview::prepare(None, &project.items[0], "demo", None, |_| {}).await?;
-        let evidence = tempfile::tempdir()?;
+        let evidence = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()?;
         let cfg = json!({
             "v":1, "urls":preview.urls, "ids":preview.ids,
             "controller":preview.controller.url, "visual":evidence.path(),
             "title":"Sample", "ready":"#never-ready",
         });
-        let mut child = bridge()?;
+        let mut child = bridge(Some(evidence.path()))?;
         let pid = child.id().unwrap();
         let mut pinned = vec![];
         let cancel = async {
             loop {
                 pinned = descendants(pid);
-                if pinned.len() >= 2 {
+                // Bubblewrap also owns the Node namespace leader. Wait for
+                // the browser and at least one of its subprocesses.
+                if pinned.len() >= 3 {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;

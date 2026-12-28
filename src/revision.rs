@@ -27,6 +27,7 @@ pub struct Store {
     pub(crate) root: PathBuf,
     storage: PathBuf,
     turns: Arc<Mutex<crate::checkout::Cache>>,
+    pub(crate) writers: Arc<crate::checkout::Writers>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -163,6 +164,7 @@ impl Store {
             root,
             storage,
             turns: Arc::default(),
+            writers: Arc::default(),
         })
     }
 
@@ -214,43 +216,48 @@ impl Store {
         Ok(crate::checkout::git::anchor(&self.root)?.0)
     }
 
-    fn dirty(&self) -> Result<BTreeSet<String>> {
-        let status = git(
+    // Compare the index with a pinned commit only. Asking Git for worktree
+    // status can start arbitrary clean filters via .gitattributes. Read the
+    // actual untransformed worktree bytes separately below.
+    fn staged(&self, checkout: &Checkout) -> Result<BTreeSet<String>> {
+        let changes = git(
             &self.root,
             &[
-                "status",
-                "--porcelain=v1",
-                "-z",
+                "diff-index",
+                "--cached",
+                "--name-only",
                 "--no-renames",
-                "--untracked-files=all",
+                "--no-ext-diff",
+                "--no-textconv",
+                "-z",
+                &checkout.head,
+                "--",
             ],
         )?;
-        let mut dirty = BTreeSet::new();
-        for line in status.split(|&b| b == 0).filter(|l| !l.is_empty()) {
-            let path = std::str::from_utf8(line.get(3..).context("Malformed Git status")?)?;
+        let mut paths = BTreeSet::new();
+        for name in changes.split(|&v| v == 0).filter(|s| !s.is_empty()) {
+            let path = std::str::from_utf8(name)?;
             if snapshot::allowed(path) {
-                dirty.insert(path.to_owned());
+                paths.insert(path.to_owned());
             }
         }
-        Ok(dirty)
+        Ok(paths)
     }
 
     pub fn capture(&self) -> Result<Base> {
         let reader = self.lease(false)?;
         let checkout = self.checkout()?;
-        let mut dirty = self.dirty()?;
+        let mut dirty = self.staged(&checkout)?;
         let files = snapshot::stable(&self.root, &self.root)?;
-        ensure!(
-            checkout == self.checkout()? && dirty == self.dirty()?,
-            "Checkout changed during capture"
-        );
-        drop(reader);
-        // A clean status can conceal owner bytes under a clean filter or an
-        // executable mode change when core.fileMode is disabled.
         dirty.extend(paths(
             &files,
             &snapshot::committed(&self.root, &checkout.head)?,
         ));
+        ensure!(
+            checkout == self.checkout()?,
+            "Checkout changed during capture"
+        );
+        drop(reader);
         Ok(Base {
             id: self.archive(files)?,
             checkout,
@@ -433,6 +440,54 @@ struct Image {
     mode: u32,
 }
 
+// A byte comparison alone cannot see an editor that already has the inode
+// open for writing. Probe before recording an intent, then guard the displaced
+// inode itself while validating and unlinking the private swap. A normal
+// editor opening the visible name after the exchange sees the new file.
+struct ReadLease(File);
+
+impl ReadLease {
+    fn acquire(path: &Path) -> Result<Self> {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)?;
+        let meta = file.metadata()?;
+        ensure!(
+            meta.is_file() && meta.nlink() == 1,
+            "Expected a single regular file"
+        );
+        let fd = file.as_raw_fd();
+        // Linux asm-generic/fcntl.h. libc does not export F_SETSIG on Fedora.
+        // SIGURG is ignored by default. Check the descriptor with F_GETLEASE
+        // instead of installing or changing a signal handler for the desktop.
+        const F_SETSIG: libc::c_int = 10;
+        // SAFETY: fd belongs to the open file and each command takes an int.
+        if unsafe { libc::fcntl(fd, F_SETSIG, libc::SIGURG) } < 0
+            || unsafe { libc::fcntl(fd, libc::F_SETLEASE, libc::F_RDLCK) } < 0
+        {
+            return Err(std::io::Error::last_os_error()).context(
+                "The file is open for writing or the filesystem cannot verify exclusive access",
+            );
+        }
+        Ok(Self(file))
+    }
+
+    fn check(&self, path: &Path) -> Result<()> {
+        let held = self.0.metadata()?;
+        let live = path.symlink_metadata()?;
+        // SAFETY: this read-only query refers to the owned descriptor above.
+        let lease = unsafe { libc::fcntl(self.0.as_raw_fd(), libc::F_GETLEASE) };
+        ensure!(
+            lease == libc::F_RDLCK
+                && held.nlink() == 1
+                && (held.dev(), held.ino()) == (live.dev(), live.ino()),
+            "The file changed or an editor requested write access"
+        );
+        Ok(())
+    }
+}
+
 fn image(path: &Path) -> Result<Option<Image>> {
     let file = match OpenOptions::new()
         .read(true)
@@ -537,20 +592,31 @@ impl Change {
         dir.0.sync_all()?;
         ensure!(&image(&dest)? == new, "Another process changed this file");
         if old.is_some() {
-            if &image(&temp)? != old {
-                // A concurrent save landed between the check and exchange.
-                // Return its bytes to the owner, preserving any later race too.
-                if &image(&dest)? == new {
-                    let flag = if new.is_some() {
-                        libc::RENAME_EXCHANGE
-                    } else {
-                        libc::RENAME_NOREPLACE
-                    };
-                    Self::rename(dir, &self.swap, leaf, flag)?;
-                    dir.0.sync_all()?;
+            let checked = ReadLease::acquire(&temp).and_then(|lease| {
+                ensure!(
+                    &image(&temp)? == old,
+                    "An editor saved this file during replacement"
+                );
+                lease.check(&temp)?;
+                Ok(lease)
+            });
+            let _lease = match checked {
+                Ok(lease) => lease,
+                Err(error) => {
+                    // A concurrent save landed between the check and exchange.
+                    // Return its bytes to the owner, preserving any later race too.
+                    if &image(&dest)? == new {
+                        let flag = if new.is_some() {
+                            libc::RENAME_EXCHANGE
+                        } else {
+                            libc::RENAME_NOREPLACE
+                        };
+                        Self::rename(dir, &self.swap, leaf, flag)?;
+                        dir.0.sync_all()?;
+                    }
+                    return Err(error);
                 }
-                bail!("An editor saved this file during replacement");
-            }
+            };
             // The identical preimage is already durable in the blob store.
             fs::remove_file(temp)?;
             dir.0.sync_all()?;
@@ -707,7 +773,7 @@ impl Store {
             snapshot::digest(&files) == base.id,
             "Source changed since this draft was started"
         );
-        let dirty = self.dirty()?;
+        let dirty = self.staged(&base.checkout)?;
         let mut modes = BTreeMap::new();
         for path in self.changes(&base.id, id)? {
             ensure!(
@@ -800,6 +866,15 @@ impl Store {
         for change in &plan {
             change.check(root, reverse)?;
             if let Some(parent) = root.parent(&change.path, false)? {
+                let expected = if reverse {
+                    &change.after
+                } else {
+                    &change.before
+                };
+                if expected.is_some() {
+                    ReadLease::acquire(&parent.at(change.leaf()))
+                        .with_context(|| format!("Cannot safely replace {}", change.path))?;
+                }
                 ensure!(
                     !parent.at(&change.swap).try_exists()?,
                     "Recovery file already exists"
@@ -882,12 +957,15 @@ impl Store {
         for change in plan {
             if let Some(dir) = root.parent(&change.path, false)? {
                 let temp = dir.at(&change.swap);
-                if let Some(swap) = image(&temp)? {
+                if temp.try_exists()? {
+                    let lease = ReadLease::acquire(&temp)?;
+                    let swap = image(&temp)?.context("Missing recovery file")?;
                     ensure!(
                         change.before.as_ref() == Some(&swap)
                             || change.after.as_ref() == Some(&swap),
                         "Backup changed"
                     );
+                    lease.check(&temp)?;
                     fs::remove_file(temp)?;
                     dir.0.sync_all()?;
                 }
@@ -1202,12 +1280,67 @@ mod tests {
     }
 
     #[test]
+    fn capturing_and_reading_evidence_never_start_filters_or_monitors() -> Result<()> {
+        let f = Fixture::new()?;
+        let s = &f.store;
+        // The index differs from HEAD even though the worktree matches it.
+        fs::write(s.root.join("owner"), "owner value")?;
+        let index = fs::read(s.root.join(".git/index"))?;
+        fs::write(s.root.join(".gitattributes"), "file filter=sentinel\n")?;
+        fs::write(s.root.join("file"), "changed contents\n")?;
+        git(
+            &s.root,
+            &[
+                "config",
+                "--local",
+                "filter.sentinel.clean",
+                "touch filter-ran && cat",
+            ],
+        )?;
+        git(
+            &s.root,
+            &[
+                "config",
+                "--local",
+                "core.fsmonitor",
+                "touch monitor-ran; exit 1",
+            ],
+        )?;
+        let base = s.capture()?;
+        let live = snapshot::working(&s.root, &s.root)?;
+        assert_eq!(snapshot::digest(&live), base.id);
+        assert!(base.dirty.contains("owner"));
+        assert!(base.dirty.contains("file"));
+        assert!(!base.dirty.contains("old"));
+        assert_eq!(live["file"].1, b"changed contents\n");
+        assert_eq!(fs::read(s.root.join(".git/index"))?, index);
+        assert!(!s.root.join("filter-ran").exists());
+        assert!(!s.root.join("monitor-ran").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn hardlinked_files_are_excluded_from_evidence() -> Result<()> {
+        let f = Fixture::new()?;
+        let outside = f.tmp.path().join("elsewhere");
+        fs::write(&outside, "This file is outside the checkout")?;
+        fs::hard_link(&outside, f.store.root.join("alias"))?;
+        assert!(snapshot::working(&f.store.root, &f.store.root).is_err());
+        assert!(f.store.capture().is_err());
+        Ok(())
+    }
+
+    #[test]
     fn executable_changes_masked_by_git_are_owner_changes() -> Result<()> {
         let f = Fixture::new()?;
         let s = &f.store;
         git(&s.root, &["config", "--local", "core.filemode", "false"])?;
         fs::set_permissions(s.root.join("file"), Permissions::from_mode(0o750))?;
-        assert!(!s.dirty()?.contains("file"));
+        assert!(
+            !git(&s.root, &["status", "--porcelain"])?
+                .split(|b| *b == b'\n')
+                .any(|line| line.ends_with(b" file"))
+        );
         let base = s.capture()?;
         assert!(base.dirty.contains("file"));
         assert!(s.apply(&base, &f.candidate()?, &f.op).is_err());
@@ -1334,6 +1467,36 @@ mod tests {
                 assert_eq!(fs::read_to_string(s.root.join(path))?, "concurrent edit");
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_writer_racing_the_final_preflight_keeps_its_live_inode() -> Result<()> {
+        let f = Fixture::new()?;
+        let s = &f.store;
+        let lock = s.lease(true)?;
+        let intent = s.prepare(&lock, &f.base, &f.candidate()?, &f.op)?;
+        let change = s
+            .plan(&intent)?
+            .into_iter()
+            .find(|c| c.path == "file")
+            .unwrap();
+        let path = s.root.join("file");
+        let stage = s.root.join(&change.swap);
+        let replacement = change.after.as_ref().unwrap();
+        fs::write(&stage, &replacement.bytes)?;
+        fs::set_permissions(&stage, Permissions::from_mode(replacement.mode))?;
+        change.check(&lock, false)?;
+        let mut editor = OpenOptions::new().append(true).open(&path)?;
+        assert!(
+            change
+                .exchange(&lock, &change.before, &change.after)
+                .is_err()
+        );
+        editor.write_all(b" and upcoming owner changes")?;
+        drop(editor);
+        assert_eq!(fs::read(path)?, b"base and upcoming owner changes");
+        assert_eq!(image(&stage)?, change.after);
         Ok(())
     }
 

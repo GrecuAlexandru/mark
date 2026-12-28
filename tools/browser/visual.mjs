@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 
 function viewport(name, width, height) {
   // 3 gutters, one revision label and a bottom inset. One CSS px per pixel.
@@ -88,7 +89,9 @@ async function sample(page, side, frame) {
           r.top < innerHeight &&
           r.bottom > 0,
         keyboard: el.matches(":focus-visible"),
-        disabled: el.matches(':disabled,[aria-disabled="true"]'),
+        disabled:
+          el.matches(":disabled") ||
+          !!el.closest('[inert],[aria-disabled="true" i]'),
         tab_index: el.tabIndex,
       };
     });
@@ -103,13 +106,16 @@ async function sample(page, side, frame) {
 
 function control(el) {
   const aria = (key) => {
-    const value = el.getAttribute("aria-" + key);
+    const value = el.getAttribute("aria-" + key)?.toLowerCase();
     return value === "true" ? true : value === "false" ? false : null;
   };
   return {
-    disabled: el.matches(':disabled,[aria-disabled="true"]'),
-    busy: aria("busy") === true,
-    invalid: aria("invalid") === true,
+    disabled:
+      el.matches(":disabled") || !!el.closest('[inert],[aria-disabled="true" i]'),
+    busy: !!el.closest('[aria-busy="true" i]'),
+    invalid: el.matches(
+      ':invalid,[aria-invalid]:not([aria-invalid="false" i],[aria-invalid=""])',
+    ),
     pressed: aria("pressed"),
     expanded: aria("expanded"),
     checked: el.matches('input[type="checkbox"],input[type="radio"]')
@@ -118,29 +124,131 @@ function control(el) {
   };
 }
 
-async function pointer(frame, selector) {
-  // Select exactly once. If a render replaces the element between hover
-  // and click, never retarget the gesture to a different element.
-  const handle = await frame.locator("html").evaluateHandle((_, selector) => {
-    if (selector) {
-      let matches;
-      try {
-        matches = document.querySelectorAll(selector);
-      } catch {
-        return null;
-      }
+// This function runs inside the preview. Never let a selector match a
+// different control if a render replaces the original between actions.
+function choose(_, selector) {
+  if (selector) {
+    try {
+      const matches = document.querySelectorAll(selector);
       return matches.length === 1 ? matches[0] : null;
+    } catch {
+      return null;
     }
-    const candidates = document.querySelectorAll(
-      'button, input:not([type="hidden"]), select, textarea, [role="switch"]',
+  }
+  const candidates = document.querySelectorAll(
+    'button, input:not([type="hidden"]), select, textarea, [role="switch"]',
+  );
+  return Array.from(candidates).find(
+    (el) =>
+      !el.matches(":disabled") &&
+      !el.closest('[inert],[aria-disabled="true" i]') &&
+      el.checkVisibility({ opacityProperty: true, visibilityProperty: true }),
+  ) ?? null;
+}
+
+// Keep eligibility and delivery in the same frame. The button can change
+// type or form owner even during the trusted pointerdown -> click sequence.
+function guard(node, { selector, theme, interactive }) {
+  const excluded =
+    'a[href],form,[inert],[hidden],[role="link" i],[aria-disabled="true" i],' +
+    '[aria-hidden="true" i],[aria-busy="true" i]';
+  const controls =
+    'button[type="button" i],input[type="checkbox" i],input[type="radio" i]';
+  const eligible = () => {
+    const matches = document.querySelectorAll(selector);
+    return (
+      matches.length === 1 &&
+      matches[0] === node &&
+      (node.matches(controls) ||
+        (theme && node.matches("button:not([type])"))) &&
+      !node.form &&
+      !node.matches(":disabled,[form],[formaction],[formtarget]") &&
+      !node.closest(excluded) &&
+      !node.querySelector('a[href],[role="link" i],form,button,input,select,textarea') &&
+      node.checkVisibility({ opacityProperty: true, visibilityProperty: true })
     );
-    return Array.from(candidates).find(
-      (el) =>
-        !el.matches(":disabled") &&
-        !el.closest("[inert]") &&
-        el.checkVisibility({ opacityProperty: true, visibilityProperty: true }),
-    ) ?? null;
-  }, selector);
+  };
+  if (!eligible()) return null;
+  // The user can display only one side in a manual comparison. Keep the
+  // other frame in sync without directing the real pointer into a hidden pane.
+  if (interactive) {
+    node.click();
+    return { status: "observed" };
+  }
+  const controller = new AbortController();
+  const receipt = { status: "missed", dispose: () => controller.abort() };
+  const check = (event) => {
+    if (!event.isTrusted) return;
+    if (
+      receipt.status === "blocked" ||
+      !event.composedPath().includes(node) ||
+      !eligible()
+    ) {
+      receipt.status = "blocked";
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    } else if (event.type === "click") {
+      receipt.status = "observed";
+    }
+  };
+  const events = ["pointerdown", "mousedown", "pointerup", "mouseup", "click"];
+  for (const type of events) {
+    window.addEventListener(type, check, {
+      capture: true,
+      signal: controller.signal,
+    });
+  }
+  return receipt;
+}
+
+async function click(el, selector, theme = false, interactive = false) {
+  const receipt = await el.evaluateHandle(guard, {
+    selector,
+    theme,
+    interactive,
+  });
+  try {
+    if (!(await receipt.evaluate((result) => result !== null))) return "blocked";
+    if (!interactive) await el.click({ timeout: 1800 });
+    return await receipt.evaluate((result) => result.status);
+  } finally {
+    await receipt.evaluate((result) => result?.dispose?.()).catch(() => {});
+    await receipt.dispose();
+  }
+}
+
+// A media-aware app may have switched on its own. In either case verify
+// that exactly the expected toggle remains before recording the new state.
+export async function syncTheme(frame, selector, expected, interactive) {
+  const root = frame.locator("html");
+  const state = () =>
+    root.evaluate((_, [before, after]) => {
+      const a = document.querySelectorAll(before).length;
+      const b = document.querySelectorAll(after).length;
+      return a === 1 && !b ? "toggle" : b === 1 && !a ? "ready" : "ambiguous";
+    }, [selector, expected]);
+  const initial = await state();
+  if (initial === "ready") return;
+  assert.equal(initial, "toggle", "Expected one theme control");
+  const handle = await root.evaluateHandle(choose, selector);
+  try {
+    const el = handle.asElement();
+    assert(
+      el && (await click(el, selector, true, interactive)) === "observed",
+      "Theme control blocked or unavailable",
+    );
+  } finally {
+    await handle.dispose();
+  }
+  for (let n = 0; n < 60; n++) {
+    if (await state() === "ready") return;
+    await delay(50);
+  }
+  throw Error("The theme control did not switch");
+}
+
+export async function pointer(frame, selector) {
+  const handle = await frame.locator("html").evaluateHandle(choose, selector);
   const el = handle.asElement();
   const result = {
     selector,
@@ -162,48 +270,26 @@ async function pointer(frame, selector) {
     if (await el.evaluate((node) => node.matches(":hover")))
       result.hover = "observed";
     if (!selector) return result;
-    const allowed = await el.evaluate(
-      (node, selector) =>
-        node.isConnected &&
-        node.matches(selector) &&
-        node.matches(
-          'button[type="button"],input[type="checkbox"],input[type="radio"]',
-        ) &&
-        !node.form &&
-        !node.closest('a[href],form,[inert],[aria-disabled="true"]') &&
-        !node.matches(":disabled"),
-      selector,
-    );
-    if (!allowed) {
-      result.click = "blocked";
-      return result;
-    }
     result.click = "missed";
-    const receipt = await el.evaluateHandle((node) => {
-      const record = { delivered: false };
-      node.addEventListener(
-        "click",
-        (event) => {
-          record.delivered = event.isTrusted;
-        },
-        { once: true, capture: true },
+    result.click = await click(el, selector);
+    if (result.click !== "observed") return result;
+    await el.evaluate(async (node) => {
+      await new Promise((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(resolve)),
       );
-      return record;
+      // Some components finish the state change asynchronously. Wait only
+      // while the same target explicitly reports work still in progress.
+      const deadline = performance.now() + 1200;
+      while (
+        node.isConnected &&
+        node.closest('[aria-busy="true" i]') &&
+        performance.now() < deadline
+      ) {
+        await new Promise(requestAnimationFrame);
+      }
     });
-    try {
-      await el.click({ timeout: 1800 });
-      if (await receipt.evaluate((record) => record.delivered))
-        result.click = "observed";
-      await el.evaluate(async () => {
-        await new Promise((resolve) =>
-          requestAnimationFrame(() => requestAnimationFrame(resolve)),
-        );
-      });
-      if (await el.evaluate((node) => node.isConnected))
-        result.after = await el.evaluate(control);
-    } finally {
-      await receipt.dispose();
-    }
+    if (await el.evaluate((node) => node.isConnected))
+      result.after = await el.evaluate(control);
   } catch {
     // Do not leak element snapshots, HTML or selectors in Playwright errors.
     // The following URL, viewport and liveness checks still have to succeed.

@@ -28,7 +28,13 @@ impl Desk {
                 cx.background_executor().timer(Duration::from_secs(5)).await;
                 if view
                     .update_in(cx, |this, window, cx| {
-                        if this.front {
+                        // Hidden projects can still have running workers. A
+                        // removed component must withdraw that work as well.
+                        if this.front
+                            || this.agents.panels.iter().any(|(i, p)| {
+                                !this.project.items[*i].is_chat() && agent::active(p.phase)
+                            })
+                        {
                             this.refresh_catalog(false, window, cx);
                         }
                     })
@@ -54,14 +60,21 @@ impl Desk {
             return;
         }
         let profile = profile.clone();
+        let checkout = self.project.checkout();
         self.catalog.checking = true;
         self.catalog.manual = manual;
         if manual {
             cx.notify();
         }
-        let task = cx
-            .background_executor()
-            .spawn(async move { profile.read_inventory().map_err(|e| format!("{e:#}")) });
+        let task = cx.background_executor().spawn(async move {
+            (|| {
+                if let Some(checkout) = checkout {
+                    checkout.verify(&profile.root)?;
+                }
+                profile.read_inventory()
+            })()
+            .map_err(|e| format!("{e:#}"))
+        });
         cx.spawn_in(window, async move |view, cx| {
             let result = task.await;
             let _ = view.update_in(cx, |this, window, cx| {

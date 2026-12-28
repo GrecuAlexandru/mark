@@ -173,6 +173,9 @@ impl Desk {
         if p.approval.is_some() {
             return None;
         }
+        if p.problem {
+            return Some((p.status.clone(), WARN));
+        }
         if active(p.phase) {
             // Only a turn has a clock. Other steps name themselves.
             let words = if p.meter_at.is_some() || p.status.is_empty() {
@@ -266,10 +269,7 @@ impl Desk {
         let elapsed = p
             .meter_at
             .map(|at| insights::duration(Some(at.elapsed().as_secs() * 1000)));
-        let running = children(p)
-            .iter()
-            .filter(|c| matches!(activity_status(c.status).0, "Running" | "Starting"))
-            .count();
+        let running = self.agents.thread.roster(p).running;
         let tokens = p
             .metrics
             .as_ref()
@@ -318,6 +318,7 @@ impl Desk {
         };
         let mut model = self.model_name(
             &crate::flow::Choice {
+                login: None,
                 provider: self
                     .agents
                     .panels

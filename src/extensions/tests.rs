@@ -94,7 +94,11 @@ fn selection_binds_project_provider_contents_and_profile_for_one_message() {
     );
     let mut cmd = Command::new("codex");
     configure(&mut cmd, &message).unwrap();
-    assert_eq!(cmd.as_std().get_args().count(), 0);
+    assert!(
+        cmd.as_std()
+            .get_args()
+            .eq(["-c", "skills.include_instructions=true"])
+    );
     drop(message);
     assert!(!snapshot.exists());
 }
@@ -134,6 +138,24 @@ fn mcp_requires_a_single_validated_tool_and_an_isolated_stdio_command() {
     let mut message = turn(work.path());
     prepare(&mut message, &choice, &config).unwrap();
     assert!(message.prompt.contains("check") && message.prompt.contains("local"));
+    assert!(message.prompt.ends_with("One call is authorized."));
+    let entry = discover(work.path(), Provider::Codex, &config)
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert!(
+        entry
+            .description(true)
+            .starts_with("One offline call with your approval · ")
+    );
+    let mut interactive = turn(work.path());
+    interactive.options.interactive = true;
+    prepare(&mut interactive, &choice, &config).unwrap();
+    assert!(
+        interactive
+            .prompt
+            .ends_with("One call is available with explicit approval.")
+    );
     let mut cmd = Command::new("codex");
     configure(&mut cmd, &message).unwrap();
     let args = cmd.as_std().get_args().collect::<Vec<_>>();
@@ -281,4 +303,24 @@ fn credential_files_are_excluded_before_a_skill_or_plugin_can_be_copied() {
         }
         fs::remove_file(path).unwrap();
     }
+}
+
+#[test]
+fn machine_mcp_registration_blocks_inheritance_without_disclosing_settings() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let profile = dir.path().join("config.toml");
+    check_system_servers(&profile)?;
+    fs::write(&profile, "model='example'\n[mcp_servers]\n")?;
+    check_system_servers(&profile)?;
+    for contents in [
+        "[mcp_servers.personal]\ncommand='private-command'\n",
+        "[profiles.work.mcp_servers.personal]\ncommand='private-command'\n",
+        "model=private-command\n",
+    ] {
+        fs::write(&profile, contents)?;
+        let error = check_system_servers(&profile).unwrap_err();
+        assert!(!format!("{error:#}").contains("private-command"));
+        assert_eq!(fs::read_to_string(&profile)?, contents);
+    }
+    Ok(())
 }

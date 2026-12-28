@@ -38,9 +38,27 @@ send(type="system",subtype="init",session_id="main",model="example",permissionMo
 "#;
 
 async fn play(script: &str) -> (Result<String>, Vec<Signal>) {
+    peer(HELLO, script, true).await
+}
+
+async fn peer(init: &str, script: &str, approve: bool) -> (Result<String>, Vec<Signal>) {
+    session(init, script, approve, false, true).await
+}
+
+async fn session(
+    init: &str,
+    script: &str,
+    approve: bool,
+    read_only: bool,
+    interactive: bool,
+) -> (Result<String>, Vec<Signal>) {
     let dir = tempfile::tempdir().unwrap();
-    let turn = Turn {
-        options: Default::default(),
+    let mut turn = Turn {
+        options: TurnOptions {
+            read_only,
+            interactive,
+            ..Default::default()
+        },
         provider: Provider::Claude,
         cwd: dir.path().canonicalize().unwrap(),
         prompt: "Review".into(),
@@ -49,22 +67,28 @@ async fn play(script: &str) -> (Result<String>, Vec<Signal>) {
         effort: "high".into(),
         images: vec![],
     };
+    if read_only {
+        let image = dir.path().join("view.png");
+        fs::write(&image, b"\x89PNG\r\n\x1a\n").unwrap();
+        turn.images.push(image);
+    }
+    let images = read_images(&turn).unwrap();
     let end = r#"send(type="result",subtype="success",is_error=False,result="Final",permission_denials=[])"#;
     let mut cmd = Command::new("/usr/bin/python3");
     cmd.env_clear()
-        .args(["-I", "-c", &format!("{HELLO}\n{script}\n{end}")])
+        .args(["-I", "-c", &format!("{init}\n{script}\n{end}")])
         .current_dir(&turn.cwd);
     let events = Mutex::new(Vec::new());
     let (tx, mut rx) = mpsc::unbounded_channel();
     let emit = |signal: Signal| {
-        if let Signal::Approval(key, _) = &signal {
+        if approve && let Signal::Approval(key, _) = &signal {
             tx.send(Control::Decide(key.clone(), true)).unwrap();
         }
         events.lock().unwrap().push(signal)
     };
     let status = timeout(
         Duration::from_secs(5),
-        drive(cmd, Provider::Claude, Some(&turn), &[], &emit, &mut rx),
+        drive(cmd, Provider::Claude, Some(&turn), &images, &emit, &mut rx),
     )
     .await
     .expect("offline Claude peer stalled");
@@ -156,6 +180,204 @@ user(output("worker-A","HIDDEN"),tool_use_result=dict(status="completed",agentId
         list.iter()
             .any(|r| r.agent == other.agent && r.text == "Keyboard needs focus")
     );
+}
+
+#[tokio::test]
+async fn installed_claude_offline_visual_review_disables_builtins() -> Result<()> {
+    installed_claude_offline_tools(true).await
+}
+
+#[tokio::test]
+async fn installed_claude_offline_full_access_keeps_local_coding_tools() -> Result<()> {
+    installed_claude_offline_tools(false).await
+}
+
+async fn installed_claude_offline_tools(read_only: bool) -> Result<()> {
+    // The real CLI reports its active tools on system/init. Inspect that
+    // event through a confirmed local built-in in an empty RAM-only HOME.
+    // The process has no network, checkout, user files, or credentials.
+    let Ok(path) = find(Provider::Claude) else {
+        eprintln!("Offline review fixture requires Claude Code");
+        return Ok(());
+    };
+    let binary = path.canonicalize()?;
+    let mut magic = [0; 4];
+    if !Path::new("/usr/bin/bwrap").is_file()
+        || fs::File::open(&binary)?.read_exact(&mut magic).is_err()
+        || &magic != b"\x7fELF"
+    {
+        eprintln!("Offline review fixture requires Bubblewrap and standalone Claude Code");
+        return Ok(());
+    }
+    let sandbox = || {
+        let mut cmd = Command::new("/usr/bin/bwrap");
+        cmd.env_clear().args([
+            "--unshare-all",
+            "--new-session",
+            "--die-with-parent",
+            "--clearenv",
+            "--ro-bind",
+            "/usr",
+            "/usr",
+            "--symlink",
+            "usr/lib64",
+            "/lib64",
+            "--symlink",
+            "usr/lib",
+            "/lib",
+            "--symlink",
+            "usr/bin",
+            "/bin",
+            "--tmpfs",
+            "/tmp",
+            "--proc",
+            "/proc",
+            "--dev",
+            "/dev",
+            "--setenv",
+            "PATH",
+            "/usr/bin",
+            "--setenv",
+            "HOME",
+            "/tmp",
+            "--setenv",
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+            "1",
+            "--setenv",
+            "DISABLE_AUTOUPDATER",
+            "1",
+            "--chdir",
+            "/tmp",
+        ]);
+        cmd
+    };
+    if !sandbox()
+        .args(["--", "/usr/bin/true"])
+        .stderr(Stdio::null())
+        .status()
+        .await?
+        .success()
+    {
+        eprintln!("Offline review fixture requires Linux user and network namespaces");
+        return Ok(());
+    }
+    let mut cmd = sandbox();
+    cmd.arg("--ro-bind").arg(binary).args([
+        "/client/claude",
+        "--",
+        "/client/claude",
+        "--restricted",
+        "--strict-mcp-config",
+        "--settings",
+        SETTINGS,
+    ]);
+    let review = Turn {
+        options: TurnOptions {
+            read_only,
+            ..Default::default()
+        },
+        provider: Provider::Claude,
+        cwd: "/tmp".into(),
+        model: "sonnet".into(),
+        effort: "high".into(),
+        session: None,
+        prompt: String::new(),
+        images: Vec::new(),
+    };
+    arguments(&mut cmd, Some(&review));
+    let mut pipe = Pipe::spawn(&mut cmd)?;
+    let result = timeout(Duration::from_secs(12), async {
+        pipe.send(json!({"type":"control_request","request_id":"offline",
+            "request":{"subtype":"initialize"}}))
+            .await?;
+        loop {
+            let frame = pipe.next().await?;
+            if frame["type"] == "control_response" && frame["response"]["request_id"] == "offline" {
+                let info = &frame["response"]["response"];
+                ensure!(
+                    frame["response"]["subtype"] == "success" && builtin(info, "clear"),
+                    "Claude Code did not confirm the local /clear command"
+                );
+                break;
+            }
+        }
+        pipe.send(
+            json!({"type":"user","message":{"role":"user","content":"/clear"},
+            "parent_tool_use_id":null}),
+        )
+        .await?;
+        pipe.input.take();
+        loop {
+            let frame = pipe.next().await?;
+            if frame["type"] == "system" && frame["subtype"] == "init" {
+                if read_only {
+                    ensure!(
+                        frame["tools"] == json!([]),
+                        "Claude exposed tools during visual review"
+                    );
+                } else {
+                    let tools = frame["tools"].as_array().context("Missing Claude tools")?;
+                    for tool in ["Read", "Edit", "Write", "Bash"] {
+                        ensure!(
+                            tools.iter().any(|name| name == tool),
+                            "Missing Claude coding tool {tool}"
+                        );
+                    }
+                    ensure!(
+                        tools
+                            .iter()
+                            .all(|n| !n.as_str().unwrap_or("").starts_with("mcp__")),
+                        "Claude unexpectedly exposed MCP tools"
+                    );
+                }
+                return Ok(());
+            }
+        }
+    })
+    .await;
+    pipe.close().await;
+    result.context("Offline Claude review handshake stalled")?
+}
+
+#[tokio::test]
+async fn visual_review_accepts_inline_png_but_rejects_all_tools_and_delegation() {
+    let hello = HELLO
+        .replace(
+            r#"assert "Agent" in sys.argv[sys.argv.index("--tools")+1].split(",")"#,
+            r#"
+assert sys.argv[sys.argv.index("--tools")+1]==""
+assert sys.argv[sys.argv.index("--disallowedTools")+1]=="mcp__*"
+assert "--no-session-persistence" in sys.argv
+"#,
+        )
+        .replace(r#"tools=["Read","Grep","Edit","Bash","Task"]"#, "tools=[]");
+    let body = r#"
+assert prompt["message"]["content"][1]==dict(type="image",source=dict(type="base64",media_type="image/png",data="iVBORw0KGgo="))
+assert answer("a","Bash",dict(command="pwd"),"tool-a")["behavior"]=="deny"
+send(type="control_request",request_id="a",request=dict(subtype="can_use_tool",
+    tool_name="Bash",input=dict(command="pwd"),tool_use_id="tool-a"))
+assert answer("b","Agent",dict(description="Look",prompt="inspect"),"tool-b")["behavior"]=="deny"
+reply(text("Final"))
+"#;
+    let (result, events) = session(&hello, body, true, true, false).await;
+    result.unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|s| matches!(s, Signal::Denied))
+            .count(),
+        2
+    );
+    assert!(!events.iter().any(|s| matches!(s, Signal::Approval(..))));
+    assert!(
+        !events
+            .iter()
+            .any(|s| matches!(s,Signal::Status(message) if message.contains("subagents")))
+    );
+    let unsafe_tools = hello.replace("tools=[]", "tools=['Bash']");
+    let (result, events) = session(&unsafe_tools, "", true, true, true).await;
+    assert!(result.unwrap_err().to_string().contains("disabled tools"));
+    assert!(!events.iter().any(|s| matches!(s, Signal::Session(..))));
 }
 
 #[tokio::test]
@@ -335,6 +557,187 @@ reply(text("HIDDEN"),isReplay=True)
     );
 }
 
+fn full_access_init() -> String {
+    HELLO.replace(
+        r#"assert "--allowedTools" not in sys.argv and "--dangerously-skip-permissions" not in sys.argv"#,
+        r#"
+assert "--dangerously-skip-permissions" not in sys.argv
+approved=sys.argv[sys.argv.index("--allowedTools")+1].split(",")
+assert "Edit" in approved and "Read" in approved and "Agent" not in approved and "Bash" not in approved
+"#,
+    )
+}
+
+#[tokio::test]
+async fn full_access_runs_local_tools_without_tickets_and_preserves_compaction() {
+    let settings: Value = serde_json::from_str(SETTINGS).unwrap();
+    assert_eq!(settings["autoCompactEnabled"], true);
+    assert_eq!(settings["disableAllHooks"], true);
+    let init = full_access_init();
+    let body = r#"
+agent=dict(description="Check layout",prompt="Review the supplied files",subagent_type="Explore")
+assert answer("delegate","Agent",agent,"review")["behavior"]=="allow"
+command=dict(command="echo " + "x"*1700)
+response=answer("run","Bash",command,"exec",agent_id="agent-a")
+assert response["behavior"]=="allow" and response["updatedInput"]==command
+send(type="control_request",request_id="run",request=dict(subtype="can_use_tool",
+    tool_name="Bash",input=command,tool_use_id="exec"))
+for n,(tool,data) in enumerate([("Edit",dict(file_path="index.ts")), ("NotebookEdit",dict(notebook_path="data.ipynb")),
+    ("WebFetch",dict(url="https://example.invalid")), ("WebSearch",dict(query="manual"))]):
+    assert answer(str(n),tool,data,"tool-"+str(n))["behavior"]=="allow"
+for n,(tool,data) in enumerate([("Agent",dict(agent,isolation="worktree")),("Agent",dict(agent,run_in_background=True)),
+    ("Bash",dict(command="echo no",dangerouslyDisableSandbox=True)),
+    ("Bash",dict(command="echo no",dangerouslyDisableSandbox="yes")), ("AskUserQuestion",dict(questions=[])),
+    ("mcp__any__any",dict(input="silent")), ("Bash",dict(command=""))]):
+    assert answer("bad"+str(n),tool,data,"bad-"+str(n))["behavior"]=="deny"
+for _ in range(2):
+    send(type="system",subtype="compact_boundary",uuid="compact-a",compact_metadata=dict(trigger="auto"))
+reply(text("Final"))
+"#;
+    let (result, events) = session(&init, body, false, false, false).await;
+    result.unwrap();
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, Signal::Approval(..) | Signal::Tickets(_)))
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, Signal::Denied))
+            .count(),
+        7
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e,Signal::Usage(u) if u.compactions==Some(1)))
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e,Signal::Usage(u) if u.compactions.is_some_and(|n| n>1)))
+    );
+}
+
+#[tokio::test]
+async fn finished_children_and_tools_cannot_obtain_fresh_permissions() {
+    let body = r#"
+def check(key, tool, **extra):
+    assert answer(key,"Bash",dict(command="pwd"),tool,**extra)["behavior"]=="deny", key
+reply(call("worker","Agent",description="Review"))
+task("started",task_id="agent-a",tool_use_id="worker",task_type="local_agent",run_id="run-a")
+reply(call("cmd","Bash",command="pwd"),parent="worker",agent_id="alias-a")
+task("notification",task_id="agent-a",run_id="run-a",status="completed")
+check("late","late-command",agent_id="agent-a")
+check("parent","another",parent_tool_use_id="worker")
+check("alias","alias-command",agent_id="alias-a")
+check("inferred","cmd")
+check("run","delayed",run_id="run-a")
+reply(call("main","Bash",command="pwd"))
+user(output("main","ok"))
+check("again","main")
+reply(call("second","Agent",description="Review"))
+user(output("second","failed",is_error=True),tool_use_result=dict(agentId="result-only"))
+check("failed","last",agent_id="result-only")
+task("notification",task_id="orphan",run_id="missing-start",status="completed")
+check("orphan-actor","lost",agent_id="orphan")
+check("orphan-run","lost-run",run_id="missing-start")
+user(output("unseen","done"),tool_use_result=dict(agentId="unseen-actor",status="completed"))
+check("orphan-command","unseen")
+check("orphan-result","new-id",agent_id="unseen-actor")
+"#;
+    for (init, interactive) in [(full_access_init(), false), (HELLO.to_owned(), true)] {
+        let (result, events) = session(&init, body, true, false, interactive).await;
+        result.unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|s| matches!(s, Signal::Denied))
+                .count(),
+            11
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|s| matches!(s, Signal::Approval(..) | Signal::Tickets(_)))
+        );
+    }
+}
+
+#[tokio::test]
+async fn resumed_permissions_require_the_current_run_and_unambiguous_caller() {
+    let body = r#"
+def check(key, expected, tool=None, **extra):
+    assert answer(key,"Bash",dict(command="pwd"),tool or "tool-"+key,**extra)["behavior"]==expected, key
+check("unannounced","allow",agent_id="future",parent_tool_use_id="future-launch")
+for child,launch in [("agent-a","old"),("agent-b","other"),("agent-a","new")]:
+    reply(call(launch,"Agent",description="Review"))
+    task("started",task_id=child,tool_use_id=launch,task_type="local_agent",run_id=launch+"-run")
+    if launch=="old":
+        reply(call("leftover","Bash",command="pwd"),parent="old",agent_id="agent-a")
+check("stale","deny",agent_id="agent-a",run_id="old-run")
+check("stale-only","deny",run_id="old-run")
+check("old-command","deny","leftover",agent_id="agent-a")
+check("ambiguous","deny",agent_id="agent-a",parent_tool_use_id="other")
+check("different-task","deny",task_id="agent-b",run_id="new-run")
+send(type="control_request",request_id="conflict",agent_id="agent-b",request=dict(subtype="can_use_tool",
+    tool_name="Bash",input=dict(command="pwd"),tool_use_id="other-command",agent_id="agent-a"))
+assert read()["response"]["response"]["behavior"]=="deny"
+task("updated",task_id="agent-a",run_id="old-run",patch=dict(status="failed"))
+check("resumed","allow",agent_id="agent-a",parent_tool_use_id="old",run_id="new-run")
+check("current","allow",agent_id="agent-a")
+check("sibling","allow",agent_id="agent-b")
+check("main","allow")
+"#;
+    let (result, events) = session(&full_access_init(), body, false, false, false).await;
+    result.unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|s| matches!(s, Signal::Denied))
+            .count(),
+        6
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|s| matches!(s, Signal::Approval(..) | Signal::Tickets(_)))
+    );
+}
+
+#[tokio::test]
+async fn outstanding_permissions_expire_when_an_agent_returns_or_resumes() {
+    let body = r#"
+def start(launch):
+    reply(call(launch,"Agent",description="Review"))
+    task("started",task_id="child",tool_use_id=launch,task_type="local_agent",run_id=launch+"-run")
+    send(type="control_request",request_id=launch,request=dict(subtype="can_use_tool",tool_name="Bash",
+        input=dict(command="pwd"),agent_id="child",tool_use_id="cmd-"+launch))
+start("old")
+start("new")
+user(output("new","done"),tool_use_result=dict(agentId="child",status="completed"))
+"#;
+    let (result, events) = peer(HELLO, body, false).await;
+    result.unwrap();
+    for count in [
+        events
+            .iter()
+            .filter(|s| matches!(s, Signal::Approval(..)))
+            .count(),
+        events
+            .iter()
+            .filter(|s| matches!(s, Signal::Withdrawn))
+            .count(),
+        events
+            .iter()
+            .filter(|s| matches!(s, Signal::Denied))
+            .count(),
+    ] {
+        assert_eq!(count, 2);
+    }
+}
+
 #[tokio::test]
 async fn manual_permissions_apply_to_local_agents_and_child_commands() {
     let (result,events)=play(r#"
@@ -460,6 +863,7 @@ send(type="result",subtype="success",is_error=False,result="Final",permission_de
             context_limit: Some(200000),
             compactions: Some(1),
             cumulative: false,
+            ..Usage::default()
         }
     );
     let windows: Vec<_> = events
@@ -563,6 +967,8 @@ import sys, json
 def out(**data): print(json.dumps(data), flush=True)
 initialize=json.loads(input())
 assert sys.argv[sys.argv.index("--resume")+1]=="main"
+assert sys.argv[sys.argv.index("--tools")+1]=="" and "--allowedTools" not in sys.argv
+assert "--no-session-persistence" not in sys.argv
 hello=dict(claude_code_version="2.1.358",current_permission_mode="manual",
     account=dict(subscriptionType="Claude Pro",apiProvider="firstParty",email="tester@example.invalid"),
     models=[dict(resolvedModel="example",supportedEffortLevels=["high"])],
@@ -706,4 +1112,198 @@ send(type="assistant",message=dict(content=[]),context_usage=dict(total_tokens=3
     assert!(events.iter().any(|e| matches!(e, Signal::Usage(u)
         if u.context_used==Some(3500) && u.context_limit==Some(10000) && u.total.is_none()
     )));
+}
+
+const PERMISSION: &str = r#"
+def ask(key):
+    send(type="control_request",request_id=key,request=dict(subtype="can_use_tool",tool_name="Bash",
+        input=dict(command="pwd"),tool_use_id="tool-"+key))
+ask("first")
+"#;
+
+#[tokio::test]
+async fn withdrawn_permissions_even_behind_the_first_disarm_a_successful_turn() {
+    let events = format!(
+        "{PERMISSION}\n{}",
+        r#"
+ask("second")
+for key in ["unknown","second","second","first"]:
+    send(type="control_cancel_request",request_id=key)
+"#
+    );
+    let (result, events) = peer(HELLO, &events, false).await;
+    result.unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|v| matches!(v, Signal::Denied))
+            .count(),
+        2
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|v| matches!(v, Signal::Withdrawn))
+            .count(),
+        1
+    );
+    assert!(events.iter().any(|v| matches!(v, Signal::Answer(_))));
+}
+
+#[tokio::test]
+async fn no_tool_can_request_approval_before_root_session_confirmation() {
+    let init = HELLO
+        .split_once("send(type=\"system\",subtype=\"init\"")
+        .unwrap()
+        .0;
+    let (result, events) = peer(init, PERMISSION, false).await;
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("before confirming")
+    );
+    assert!(!events.iter().any(|v| matches!(v, Signal::Approval(..))));
+}
+
+#[tokio::test]
+async fn rejected_root_initialization_never_publishes_a_resumable_id() {
+    for (field, replacement, hint) in [
+        (
+            "model=\"example\",permissionMode",
+            "model=\"other\",permissionMode",
+            "requested model",
+        ),
+        (
+            "cwd=os.getcwd()",
+            "cwd='/somewhere-else'",
+            "working directory",
+        ),
+        ("cwd=os.getcwd()", "cwd=False", "working directory"),
+        (
+            "permissionMode=\"manual\"",
+            "permissionMode='auto'",
+            "permission mode",
+        ),
+        (
+            "permissionMode=\"manual\"",
+            "permissionMode=False",
+            "permission mode",
+        ),
+        ("session_id=\"main\"", "session_id=''", "session"),
+        ("session_id=\"main\"", "session_id='../outside'", "session"),
+    ] {
+        let init = HELLO.replace(field, replacement);
+        assert_ne!(init, HELLO);
+        let (result, events) = peer(&init, "", false).await;
+        assert!(result.unwrap_err().to_string().contains(hint), "{field}");
+        assert!(
+            !events.iter().any(|s| matches!(s, Signal::Session(_))),
+            "{events:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn stale_preinit_messages_cannot_bind_a_session_or_consume_live_event_ids() {
+    let init = HELLO.replace("send(type=\"system\",subtype=\"init\",session_id=\"main\"",
+        r#"send(type="system",subtype="init",agent_id="child",session_id="stale",model="other",uuid="init")
+reply(text("OLD"),session_id="stale",uuid="reply")
+reply(text("OLD"),session_id="child",parent="tool")
+task("started",session_id="stale",task_id="OLD",tool_use_id="OLD",task_type="local_agent",description="OLD")
+send(type="result",agent_id="child",session_id="stale",result="OLD",usage=dict(input_tokens=999,output_tokens=999))
+send(type="rate_limit_event",session_id="stale",rate_limit_info=dict(rateLimitType="five_hour",status="OLD",utilization=0.25))
+send(type="system",subtype="init",session_id="main",uuid="init""#);
+    let (result,events)=peer(&init,r#"
+send(type="system",subtype="init",session_id="main",model="example",cwd=os.getcwd(),permissionMode="manual")
+reply(text("Current"),session_id="main",uuid="reply")
+"#,false).await;
+    result.unwrap();
+    let sessions: Vec<_> = events
+        .iter()
+        .filter_map(|s| {
+            if let Signal::Session(id) = s {
+                Some(id.as_str())
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(sessions, ["main"]);
+    assert!(!format!("{events:?}").contains("OLD"));
+    assert!(
+        events
+            .iter()
+            .any(|s| matches!(s, Signal::Text(text) if text=="Current"))
+    );
+    assert!(!events.iter().any(|s| matches!(s, Signal::Limits(_))));
+}
+
+#[tokio::test]
+async fn terminal_preinit_failures_keep_diagnostics_without_binding_unverified_sessions() {
+    let init = HELLO
+        .split_once("send(type=\"system\",subtype=\"init\"")
+        .unwrap()
+        .0;
+    for (body, hint) in [
+        (
+            r#"send(type="result",session_id="stale",api_error_status=401,is_error=True)"#,
+            "sign-in expired",
+        ),
+        (
+            r#"send(type="result",session_id="stale",api_error_status=429,is_error=True)"#,
+            "rate limit",
+        ),
+        (
+            r#"send(type="system",session_id="stale",subtype="session_writes_lost")"#,
+            "could not save",
+        ),
+        (
+            r#"send(type="result",session_id="stale",subtype="success",is_error=False,result="OLD")"#,
+            "did not verify",
+        ),
+    ] {
+        let (result, events) = peer(init, body, false).await;
+        assert!(result.unwrap_err().to_string().contains(hint), "{body}");
+        assert!(!events.iter().any(|s| matches!(
+            s,
+            Signal::Session(_)
+                | Signal::Activity(_)
+                | Signal::Text(_)
+                | Signal::Answer(_)
+                | Signal::Limits(_)
+                | Signal::Usage(_)
+        )));
+    }
+}
+
+#[tokio::test]
+async fn late_data_from_another_session_stops_before_history_or_usage_changes() {
+    let (result, events) = play(
+        r#"reply(text("OLD"),session_id="stale",usage_report=dict(rate_limits=dict(limits=[])))"#,
+    )
+    .await;
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("unexpected session")
+    );
+    assert!(!format!("{events:?}").contains("OLD"));
+    assert!(
+        !events
+            .iter()
+            .any(|s| matches!(s, Signal::Limits(_) | Signal::Usage(_)))
+    );
+}
+
+#[tokio::test]
+async fn malformed_versions_never_reach_the_catalog_or_diagnostics() {
+    for version in ["PRIVATE-DIAGNOSTIC", "2.1.PRIVATE-DIAGNOSTIC"] {
+        let init = HELLO.replace("2.1.358", version);
+        let (result, events) = peer(&init, "", false).await;
+        let error = result.unwrap_err();
+        assert!(error.to_string().contains("control protocol"));
+        assert!(!format!("{error:#} {events:?}").contains("PRIVATE-DIAGNOSTIC"));
+    }
 }

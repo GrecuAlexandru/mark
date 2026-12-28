@@ -43,27 +43,37 @@ impl Preview {
         let mut root = None;
         let (urls, ids) = if let Some(profile) = profile {
             let cache = history::private_dir("XDG_CACHE_HOME", ".cache")?;
-            let dir = tempfile::Builder::new()
-                .prefix("review-")
-                .tempdir_in(cache)?;
-            let a = dir.path().join("a");
-            let b = dir.path().join("b");
-            root = Some(dir);
             progress("Capturing two source trees");
-            let ids = if let Some(p) = pair {
-                p.store.materialize(&p.ids[0], &a)?;
-                p.store.materialize(&p.ids[1], &b)?;
-                p.ids.clone()
-            } else {
-                [
-                    snapshot::capture(&profile.root, Some(base), &a)?,
-                    snapshot::capture(
-                        profile.candidate.as_deref().unwrap_or(&profile.root),
-                        None,
-                        &b,
-                    )?,
-                ]
-            };
+            let original = profile.root.clone();
+            let candidate = profile
+                .candidate
+                .clone()
+                .unwrap_or_else(|| original.clone());
+            let pair = pair.cloned();
+            let base = base.to_owned();
+            // The blocking operation owns its temporary directory. If stop
+            // wins the race, it can finish and clean up without launching a
+            // preview process or racing the caller's directory removal.
+            let (dir, a, b, ids) = tokio::task::spawn_blocking(move || {
+                let dir = tempfile::Builder::new()
+                    .prefix("review-")
+                    .tempdir_in(cache)?;
+                let a = dir.path().join("a");
+                let b = dir.path().join("b");
+                let ids = if let Some(p) = pair {
+                    p.store.materialize(&p.ids[0], &a)?;
+                    p.store.materialize(&p.ids[1], &b)?;
+                    p.ids
+                } else {
+                    [
+                        snapshot::capture(&original, Some(&base), &a)?,
+                        snapshot::capture(&candidate, None, &b)?,
+                    ]
+                };
+                Ok::<_, anyhow::Error>((dir, a, b, ids))
+            })
+            .await??;
+            root = Some(dir);
             if profile.standalone_html {
                 let route = profile.path(item);
                 let name = route.strip_prefix('/').context("Expected an HTML path")?;
@@ -119,7 +129,6 @@ impl Preview {
 // Give each tool its own group so Next workers die with the parent.
 struct Group {
     child: Child,
-    pgid: i32,
     log: PathBuf,
 }
 impl Group {
@@ -142,11 +151,7 @@ impl Group {
             .kill_on_drop(true)
             .spawn()
             .with_context(|| format!("Start {program}"))?;
-        Ok(Self {
-            pgid: child.id().unwrap() as i32,
-            child,
-            log,
-        })
+        Ok(Self { child, log })
     }
     fn error(&self) -> String {
         let text = fs::read_to_string(&self.log).unwrap_or_default();
@@ -165,10 +170,12 @@ impl Group {
 }
 impl Drop for Group {
     fn drop(&mut self) {
-        if self.pgid > 0 {
-            // SAFETY: this PID was created as a new group leader above.
+        // try_wait can have reaped a failed server. Its old process group
+        // number is then reusable and must never be signalled by Mark.
+        if let Some(id) = self.child.id() {
+            // SAFETY: this unreaped child was started as its own group leader.
             unsafe {
-                libc::kill(-self.pgid, libc::SIGKILL);
+                libc::kill(-(id as i32), libc::SIGKILL);
             }
         }
     }

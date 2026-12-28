@@ -76,9 +76,56 @@ pub struct Undo {
 #[derive(Debug, Default)]
 pub(crate) struct Cache {
     files: BTreeMap<String, git::Cached>,
-    // Concurrent turns can edit distinct files. Retain the identity of every
-    // overlapping writer so we can also reject two edits of the same path.
-    active: BTreeMap<String, BTreeSet<String>>,
+}
+
+type Active = BTreeMap<String, BTreeSet<String>>;
+
+/// Never hold this lock across filesystem or Git work. Dispatch, including
+/// one with a failed checkpoint, must register before an agent can edit.
+#[derive(Debug, Default)]
+pub(crate) struct Writers(std::sync::Mutex<Active>);
+
+impl Writers {
+    fn active(&self) -> Result<std::sync::MutexGuard<'_, Active>> {
+        self.0
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Turn ownership is uncertain. Reopen this workspace."))
+    }
+
+    fn register(&self, id: &str) -> Result<()> {
+        let mut active = self.active()?;
+        if !active.contains_key(id) {
+            let others = active.keys().cloned().collect();
+            for overlaps in active.values_mut() {
+                overlaps.insert(id.to_owned());
+            }
+            active.insert(id.to_owned(), others);
+        }
+        Ok(())
+    }
+}
+
+pub struct Observation {
+    writers: std::sync::Arc<Writers>,
+    id: String,
+}
+
+impl Drop for Observation {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.writers.active() {
+            active.remove(&self.id);
+        }
+    }
+}
+
+/// The marker outlives failed checkpoint preparation. An overlapping receipt
+/// without its peer's completed record will therefore fail verification.
+pub fn watch(store: &Store, epoch: Uuid) -> Observation {
+    let writers = store.writers.clone();
+    let id = epoch.to_string();
+    // A poisoned registry also disables begin, seal and confirm.
+    let _ = writers.register(&id);
+    Observation { writers, id }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -138,7 +185,13 @@ fn receipt(store: &Store, id: &str) -> Result<Receipt> {
 
 // Retire only our own named data files in the private checkpoint directory.
 // Unknown entries are never traversed, and operation journals are elsewhere.
-fn prune(store: &Store, cache: &Cache) -> Result<()> {
+fn prune(store: &Store) -> Result<()> {
+    let active = store
+        .writers
+        .active()?
+        .keys()
+        .cloned()
+        .collect::<BTreeSet<_>>();
     let mut records = Vec::new();
     for entry in fs::read_dir(store.checkpoints())? {
         let entry = entry?;
@@ -156,11 +209,11 @@ fn prune(store: &Store, cache: &Cache) -> Result<()> {
         }
         records.push((entry.metadata()?.modified()?, name, size));
     }
-    records.sort_by(|a, b| b.0.cmp(&a.0));
+    records.sort_by_key(|r| std::cmp::Reverse(r.0));
     let mut total = 0;
     for (i, (_, name, size)) in records.into_iter().enumerate() {
         total += size;
-        if cache.active.contains_key(&name) || (i + 1 < RETAIN && total <= DISK_BUDGET) {
+        if active.contains(&name) || (i + 1 < RETAIN && total <= DISK_BUDGET) {
             continue;
         }
         let dir = directory(store, &name)?;
@@ -179,7 +232,7 @@ pub fn begin(store: &Store, epoch: Uuid) -> Result<Checkpoint> {
     use std::os::unix::fs::DirBuilderExt;
 
     let mut cache = store.turn_cache()?;
-    prune(store, &cache)?;
+    prune(store)?;
     let (checkout, index) = git::anchor(&store.root)?;
     let mut excluded = git::ignored(&store.root)?;
     let files = git::scan(store, &index, &mut cache, true, &mut excluded)?;
@@ -203,11 +256,7 @@ pub fn begin(store: &Store, epoch: Uuid) -> Result<Checkpoint> {
     let dir = directory(store, &id)?;
     publish(&dir.join("before"), &encoded, true)?;
     fs::File::open(store.checkpoints())?.sync_all()?;
-    let others = cache.active.keys().cloned().collect();
-    for overlaps in cache.active.values_mut() {
-        overlaps.insert(id.clone());
-    }
-    cache.active.insert(id.clone(), others);
+    store.writers.register(&id)?;
     Ok(Checkpoint {
         id,
         digest: digest(&encoded),
@@ -217,9 +266,10 @@ pub fn begin(store: &Store, epoch: Uuid) -> Result<Checkpoint> {
 /// Seal once after the provider has stopped. A missing, ambiguous or incomplete
 /// receipt always disables undo, including after a crash before this call.
 pub fn seal(store: &Store, point: &Checkpoint, proofs: Proofs) -> Result<()> {
-    let mut cache = store.turn_cache()?;
-    let overlaps = cache
-        .active
+    let _cache = store.turn_cache()?;
+    let overlaps = store
+        .writers
+        .active()?
         .remove(&point.id)
         .context("Turn checkpoint is no longer active")?;
     let before = load(store, point)?;
@@ -424,6 +474,12 @@ pub fn overview(store: &Store, checkpoint: Option<&Checkpoint>) -> Result<Overvi
             agent: edit.map(|e| e.agent.clone()),
         });
     }
+    // The scan may read many files. Never label that sample with a branch
+    // that changed while the background request was running.
+    ensure!(
+        now == git::anchor(&store.root)?.0,
+        "Branch or staged files changed. Refresh local changes."
+    );
     let branch = now
         .branch
         .strip_prefix("refs/heads/")
@@ -593,6 +649,10 @@ fn preview(
         live.map(|(image, _)| image)
     };
     let (text, complete) = render(source, destination, old.as_ref(), new.as_ref())?;
+    ensure!(
+        checkout == git::anchor(&store.root)?.0,
+        "Branch or staged files changed. Reopen this diff."
+    );
     let mut diff = Diff {
         text,
         undo: None,
@@ -644,9 +704,9 @@ pub fn confirm(store: &Store, point: &Checkpoint, undo: &Undo) -> Result<()> {
         undo.point == *point,
         "The selected turn changed. Review the new diff first."
     );
-    let cache = store.turn_cache()?;
+    let _cache = store.turn_cache()?;
     ensure!(
-        cache.active.is_empty(),
+        store.writers.active()?.is_empty(),
         "Wait for active work in this checkout to stop first."
     );
     let (diff, plan) = preview(store, Some(point), &undo.path, Scope::Turn)?;

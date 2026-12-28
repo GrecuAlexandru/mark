@@ -1,14 +1,19 @@
 //! Profile-specific discovery is kept out of the review engine.
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
+#[cfg(test)]
+use std::fs;
 use std::{
     collections::{HashMap, HashSet},
-    fs,
     path::{Path, PathBuf},
-    process::Command,
 };
 
+pub(crate) mod git;
+mod identity;
+pub(crate) use identity::Checkout;
 mod inventory;
+mod profile_source;
+pub(crate) use profile_source::ProfileSource;
 mod references;
 mod sensitive;
 pub(crate) use sensitive::sensitive;
@@ -87,6 +92,8 @@ impl Default for ProjectUi {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Agents {
+    /// Opt in per trusted profile when a project needs interactive tool review.
+    pub ask_for_permissions: bool,
     pub max_workers: usize,
     pub codex_model: String,
     pub codex_effort: String,
@@ -111,6 +118,7 @@ impl Agents {
 impl Default for Agents {
     fn default() -> Self {
         Self {
+            ask_for_permissions: false,
             max_workers: 3,
             codex_model: "gpt-6.2-astra".into(),
             codex_effort: "high".into(),
@@ -148,23 +156,15 @@ pub struct Project {
     pub profile: Option<Profile>,
     pub items: Vec<Item>,
     pub bases: Vec<(String, String)>,
+    checkout: Option<Checkout>,
+    profile_source: Option<ProfileSource>,
+    state_id: Option<String>,
     // Keep retired slots intact for active work, history and later restoration.
     removed: HashSet<usize>,
 }
 
 pub fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
-    let output = Command::new("git")
-        .current_dir(root)
-        .arg("--no-optional-locks")
-        .args(args)
-        .output()
-        .context("Run Git")?;
-    ensure!(
-        output.status.success(),
-        "Git failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    Ok(output.stdout)
+    git::list(root, args)
 }
 pub fn git_text(root: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8(git(root, args)?)?.trim().to_owned())
@@ -201,13 +201,16 @@ impl Project {
     pub fn name(&self) -> &str {
         self.profile.as_ref().map_or("Sample project", |p| &p.name)
     }
-    /// Persistent workspace identity uses the canonical checkout path.
+    /// Path key used by the original checkout and by the identity marker.
     pub fn root_id(root: &Path) -> String {
         blake3::hash(root.as_os_str().as_encoded_bytes())
             .to_hex()
             .to_string()
     }
     pub fn id(&self) -> String {
+        if let Some(id) = &self.state_id {
+            return id.clone();
+        }
         match &self.profile {
             Some(p) => Self::root_id(&p.root),
             None => "demo".into(),
@@ -216,6 +219,9 @@ impl Project {
     pub fn demo() -> Self {
         Self {
             profile: None,
+            checkout: None,
+            profile_source: None,
+            state_id: None,
             items: vec![Item {
                 reference: None,
                 slug: "signal".into(),
@@ -242,10 +248,14 @@ impl Project {
         })
     }
     pub fn load(file: &Path) -> Result<Self> {
-        let profile: Profile = toml::from_str(
-            &fs::read_to_string(file).with_context(|| format!("Read {}", file.display()))?,
-        )?;
-        Self::open(profile)
+        let (source, text) =
+            ProfileSource::load(file).with_context(|| format!("Read {}", file.display()))?;
+        let mut project = Self::open(toml::from_str(&text)?)?;
+        project.profile_source = Some(source);
+        Ok(project)
+    }
+    pub(crate) fn profile_source(&self) -> Option<ProfileSource> {
+        self.profile_source.clone()
     }
     fn open(mut p: Profile) -> Result<Self> {
         ensure!(
@@ -258,6 +268,7 @@ impl Project {
             p.root.is_absolute() && p.root.join(".git").exists(),
             "Select a Git project root"
         );
+        let checkout = Checkout::read(&p.root)?;
         ensure!(
             valid_path(&p.preview)
                 && p.preview.contains("{slug}")
@@ -310,6 +321,9 @@ impl Project {
         ensure!(!bases.is_empty(), "A committed baseline is required");
         Ok(Self {
             profile: Some(p),
+            checkout: Some(checkout),
+            profile_source: None,
+            state_id: None,
             items,
             bases,
             removed: HashSet::new(),

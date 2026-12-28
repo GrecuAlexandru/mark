@@ -126,6 +126,10 @@ async fn call(pipe: &mut Pipe, id: u64, method: &str, params: Value) -> Result<V
     loop {
         let mut v = pipe.next().await?;
         if v.get("method").is_some() {
+            ensure!(
+                v["method"] != "turn/started",
+                "Codex started an unexpected turn during setup. Check the conversation before resuming."
+            );
             if let Some(id) = v.get("id") {
                 unsupported(pipe, id).await?;
             } else if v["method"] == "account/updated" && id > 2 {
@@ -151,7 +155,9 @@ fn check_account_event(params: &Value) -> Result<()> {
     Ok(())
 }
 
-async fn authenticate(pipe: &mut Pipe) -> Result<()> {
+/// Keep the routing id only for the lifetime of a single quota read.
+/// The pipe and history only need the owner's opaque fingerprint.
+async fn authenticate(pipe: &mut Pipe) -> Result<Option<String>> {
     call(
         pipe,
         1,
@@ -177,19 +183,44 @@ async fn authenticate(pipe: &mut Pipe) -> Result<()> {
             .into()
         )
     );
-    pipe.account = account_id(
+    pipe.account = owner(&account);
+    Ok(workspace_id(&account).map(str::to_owned))
+}
+
+fn workspace_id(account: &Value) -> Option<&str> {
+    account["workspaceRouting"]["chatgptAccountId"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+}
+
+fn owner(account: &Value) -> Option<String> {
+    let user = string(&account["userId"]);
+    let email = string(&account["account"]["email"]);
+    // Neither a shared workspace nor its display name identifies a person.
+    if user.trim().is_empty() && email.trim().is_empty() {
+        return None;
+    }
+    if !account["workspaceRouting"].is_null() {
+        let workspace = workspace_id(account)?;
+        // A rename must not strand a session. Prefer the two stable IDs
+        // whenever available, and partition the email fallback separately.
+        let (kind, person) = if user.trim().is_empty() {
+            ("email", email)
+        } else {
+            ("user", user)
+        };
+        return account_id(Provider::Codex, &["workspace", workspace, kind, person]);
+    }
+    // Preserve older clients' fingerprints, without silently treating a
+    // named workspace as equivalent to a verified routing ID.
+    account_id(
         Provider::Codex,
-        &[
-            string(&account["userId"]),
-            string(&account["account"]["workspaceName"]),
-            string(&account["account"]["email"]),
-        ],
-    );
-    Ok(())
+        &[user, string(&account["account"]["workspaceName"]), email],
+    )
 }
 
 pub(super) async fn limits(pipe: &mut Pipe) -> Result<Vec<Limit>> {
-    authenticate(pipe).await?;
+    let workspace = authenticate(pipe).await?;
     let reply = call(
         pipe,
         3,
@@ -197,16 +228,33 @@ pub(super) async fn limits(pipe: &mut Pipe) -> Result<Vec<Limit>> {
         json!({"excludeResetCreditDetails":true}),
     )
     .await?;
+    // Older servers omit accountId. A contradictory explicit identity
+    // means the login changed while the read was in flight.
+    if let Some(expected) = workspace
+        && !reply["accountId"].is_null()
+    {
+        ensure!(
+            reply["accountId"].as_str() == Some(&expected),
+            Problem::SignedOut(
+                "Codex usage belongs to a different account. Refresh Accounts.".into()
+            )
+        );
+    }
     Ok(usage::codex_limits(&reply))
 }
 
-pub(super) async fn initialize(pipe: &mut Pipe) -> Result<Catalog> {
+/// Unloaded goal maintenance needs authentication but no inference model.
+pub(super) async fn account_only(pipe: &mut Pipe) -> Result<Catalog> {
     authenticate(pipe).await?;
-    let mut list = Catalog {
+    Ok(Catalog {
         source: "Codex · ChatGPT".into(),
         account: pipe.account.clone(),
         models: vec![],
-    };
+    })
+}
+
+pub(super) async fn initialize(pipe: &mut Pipe) -> Result<Catalog> {
+    let mut list = account_only(pipe).await?;
     let mut cursor = Value::Null;
     for page in 0..16 {
         let result = call(
@@ -257,38 +305,128 @@ pub(super) async fn initialize(pipe: &mut Pipe) -> Result<Catalog> {
     Ok(list)
 }
 
+// A cwd-only turn update can restore the app-server's default environment.
+// Include an explicit selection on both thread creation and turn dispatch.
+fn environments(turn: &Turn) -> Value {
+    // Omission chooses Codex's default environment. An explicit empty list
+    // disables environment tools while still accepting inline image inputs.
+    if turn.options.read_only {
+        return json!([]);
+    }
+    let cwd = &turn.cwd;
+    json!([{"environmentId":"local", "cwd":cwd, "runtimeWorkspaceRoots":[cwd]}])
+}
+
+fn local_scope(value: &Value, cwd: &Path, read_only: bool) -> bool {
+    let checkout = |path: &Value| path.as_str().is_some_and(|s| Path::new(s) == cwd);
+    let roots = |v: &Value| v.as_array().is_some_and(|paths| paths.iter().all(checkout));
+    if (!value["environmentId"].is_null() && (read_only || value["environmentId"] != "local"))
+        || (!value["runtimeWorkspaceRoots"].is_null() && !roots(&value["runtimeWorkspaceRoots"]))
+    {
+        return false;
+    }
+    // Older servers omit this field. A review additionally requires positive
+    // confirmation of disabled environments on the loaded root thread.
+    match &value["environments"] {
+        Value::Null => true,
+        Value::Array(items) if read_only => items.is_empty(),
+        Value::Array(items) => matches!(items.as_slice(), [environment]
+            if environment["environmentId"] == "local"
+                && checkout(&environment["cwd"])
+                && roots(&environment["runtimeWorkspaceRoots"])),
+        _ => false,
+    }
+}
+
+fn review_sandbox() -> Value {
+    json!({"type":"readOnly", "networkAccess":false})
+}
+
+fn model_provider(_turn: &Turn) -> &'static str {
+    // The test server lives in a separate network namespace. A release
+    // always uses the built-in provider and the official ChatGPT login.
+    #[cfg(test)]
+    if _turn.options.scripted_codex {
+        return "fixture";
+    }
+    "openai"
+}
+
+fn approval_policy(t: &Turn) -> &'static str {
+    // On 0.172.0 "never" skips MCP elicitation. It can allow repeated
+    // calls with full access or reject all calls under workspace-write.
+    // Ask the adapter so Feed::request can enforce one selection per send.
+    if t.options.read_only || (t.options.full_access() && t.options.mcp.is_none()) {
+        "never"
+    } else {
+        "on-request"
+    }
+}
+
 pub(super) async fn start_thread(pipe: &mut Pipe, t: &Turn) -> Result<String> {
+    let review = t.options.read_only;
     let mut params = json!({
-        "cwd":t.cwd, "model":t.model, "modelProvider":"openai",
-        "approvalPolicy":"on-request", "approvalsReviewer":"user", "sandbox":"workspace-write",
-        "config":{"model_reasoning_effort":t.effort}
+        "cwd":t.cwd, "runtimeWorkspaceRoots":[t.cwd], "model":t.model, "modelProvider":model_provider(t),
+        "approvalPolicy":approval_policy(t), "approvalsReviewer":"user",
+        "sandbox":if t.options.full_access() {"danger-full-access"} else {"workspace-write"},
+        "config":{"model_reasoning_effort":t.effort, "model_post_turn_compact_threshold_percent":80}
     });
+    if review {
+        params["sandbox"] = json!("read-only");
+        params["ephemeral"] = json!(true);
+        params["config"] = json!({
+            "model_reasoning_effort": t.effort,
+            "project_doc_max_bytes": 0,
+            "web_search": "disabled",
+            "agents": {"enabled":false},
+            "features": {"multi_agent":false,"multi_agent_v2":false,
+                "shell_tool":false,"image_generation":false}
+        });
+    }
     let method = if let Some(id) = &t.session {
         params["threadId"] = json!(id);
         params["excludeTurns"] = json!(true);
         "thread/resume"
     } else {
+        params["environments"] = environments(t);
         "thread/start"
     };
     let reply = call(pipe, 30, method, params).await?;
     ensure!(
-        reply["modelProvider"] == "openai"
+        reply["modelProvider"] == model_provider(t)
             && reply["model"] == t.model
             && reply["reasoningEffort"] == t.effort,
         "Codex changed the model or reasoning effort"
     );
     let sandbox = &reply["sandbox"];
     ensure!(
-        reply["cwd"] == json!(t.cwd)
-            && reply["approvalPolicy"] == "on-request"
-            && reply["approvalsReviewer"] == "user"
-            && sandbox["type"] == "workspaceWrite"
+        local_scope(&reply, &t.cwd, review) && local_scope(&reply["thread"], &t.cwd, review),
+        "Codex did not confirm the requested local environment in this checkout"
+    );
+    let expected_policy = if review {
+        ensure!(
+            reply["thread"]["environments"]
+                .as_array()
+                .is_some_and(Vec::is_empty),
+            "Codex did not confirm disabled environment access for visual review. Update the client."
+        );
+        sandbox == &review_sandbox()
+    } else if t.options.full_access() {
+        sandbox["type"] == "dangerFullAccess"
+    } else {
+        sandbox["type"] == "workspaceWrite"
             && sandbox["writableRoots"]
                 .as_array()
                 .is_some_and(Vec::is_empty)
             && sandbox["networkAccess"] == false
             && sandbox["excludeSlashTmp"] == true
-            && sandbox["excludeTmpdirEnvVar"] == true,
+            && sandbox["excludeTmpdirEnvVar"] == true
+    };
+    ensure!(
+        reply["cwd"] == json!(t.cwd)
+            && reply["approvalsReviewer"] == "user"
+            && reply["approvalPolicy"] == approval_policy(t)
+            && expected_policy,
         "Codex did not confirm the requested workspace sandbox"
     );
     let id = reply["thread"]["id"]
@@ -306,7 +444,7 @@ pub(super) async fn start_thread(pipe: &mut Pipe, t: &Turn) -> Result<String> {
                 .is_none_or(|cwd| Path::new(cwd) == t.cwd)
             && reply["thread"]["modelProvider"]
                 .as_str()
-                .is_none_or(|p| p == "openai"),
+                .is_none_or(|p| p == model_provider(t)),
         "Codex did not return the requested local root thread"
     );
     ensure!(
@@ -316,8 +454,20 @@ pub(super) async fn start_thread(pipe: &mut Pipe, t: &Turn) -> Result<String> {
     Ok(id.into())
 }
 
-async fn prepare(pipe: &mut Pipe, t: &Turn, emit: Sink<'_>) -> Result<String> {
+struct Prepared {
+    thread: String,
+    saved: Option<goals::Snapshot>,
+}
+
+async fn prepare(pipe: &mut Pipe, t: &Turn, emit: Sink<'_>) -> Result<Option<Prepared>> {
     let native = !matches!(t.options.operation, NativeOperation::Message);
+    let mut verify_goal = None;
+    if let Some(previous) = t.options.reconcile_dispatch {
+        ensure!(
+            t.options.dispatch_id.is_some_and(|id| id != previous),
+            "This message may already have run. Enter a new instruction."
+        );
+    }
     if native || t.options.reconcile_goal || t.options.reconcile_dispatch.is_some() {
         let id = t
             .session
@@ -332,7 +482,16 @@ async fn prepare(pipe: &mut Pipe, t: &Turn, emit: Sink<'_>) -> Result<String> {
                     | NativeOperation::CompleteGoal
             )
         {
-            goals::reconcile(pipe, id, t, emit).await?;
+            match goals::reconcile(pipe, id, t, emit).await? {
+                goals::Reconciliation::Satisfied => return Ok(None),
+                goals::Reconciliation::UpdateUnloaded(saved) => {
+                    return Ok(Some(Prepared {
+                        thread: id.into(),
+                        saved: Some(saved),
+                    }));
+                }
+                goals::Reconciliation::Resume(saved) => verify_goal = Some(saved),
+            }
         }
     }
     if let Some((name, path)) = &t.options.skill {
@@ -346,11 +505,8 @@ async fn prepare(pipe: &mut Pipe, t: &Turn, emit: Sink<'_>) -> Result<String> {
     }
     if let Some(previous) = t.options.reconcile_dispatch {
         // clientUserMessageId is correlation evidence, not an idempotency
-        // token. Only an independent new instruction can follow this read.
-        ensure!(
-            t.options.dispatch_id.is_some_and(|id| id != previous),
-            "This message may already have run. Enter a new instruction."
-        );
+        // token. Only a new instruction or an explicit summary can follow
+        // this read. Compaction leaves the original receipt in place.
         let page = call(
             pipe,
             29,
@@ -368,6 +524,11 @@ async fn prepare(pipe: &mut Pipe, t: &Turn, emit: Sink<'_>) -> Result<String> {
             )),
             "Codex still reports an unsettled turn. Check the conversation before continuing."
         );
+        let compact = matches!(t.options.operation, NativeOperation::Compact);
+        ensure!(
+            !compact || !data.is_empty(),
+            "Codex returned no history to compact. Check the conversation before continuing."
+        );
         let id = previous.to_string();
         let found = data.iter().find(|turn| {
             array(&turn["items"])
@@ -379,13 +540,22 @@ async fn prepare(pipe: &mut Pipe, t: &Turn, emit: Sink<'_>) -> Result<String> {
                 "Codex recorded the previous message as {}. It was not resent.",
                 string(&turn["status"])
             )
+        } else if compact {
+            "Codex did not confirm the earlier message. Only the saved context will be compacted."
+                .into()
         } else {
             "Codex did not confirm the earlier message. Only your new instruction will be sent."
                 .into()
         };
         emit(Signal::Status(text));
     }
-    Ok(thread)
+    if let Some(saved) = &verify_goal {
+        goals::verify_loaded(pipe, &thread, saved.as_ref()).await?;
+    }
+    Ok(Some(Prepared {
+        thread,
+        saved: verify_goal.flatten(),
+    }))
 }
 
 fn dispatch(t: &Turn, thread: &str, images: &[String]) -> Result<Value> {
@@ -409,10 +579,16 @@ fn dispatch(t: &Turn, thread: &str, images: &[String]) -> Result<Value> {
             }
             let mut params = json!({
                 "threadId":thread,"input":input,"cwd":t.cwd,"model":t.model,"effort":t.effort,"summary":"auto",
-                "approvalPolicy":"on-request","approvalsReviewer":"user",
+                "environments":environments(t),
+                "approvalPolicy":approval_policy(t),"approvalsReviewer":"user",
                 "sandboxPolicy":{"type":"workspaceWrite","writableRoots":[],"networkAccess":false,
                   "excludeSlashTmp":true,"excludeTmpdirEnvVar":true}
             });
+            if t.options.read_only {
+                params["sandboxPolicy"] = review_sandbox();
+            } else if t.options.full_access() {
+                params["sandboxPolicy"] = json!({"type":"dangerFullAccess"});
+            }
             if let Some(dispatch) = t.options.dispatch_id {
                 params["clientUserMessageId"] = json!(dispatch.to_string());
             }
@@ -431,11 +607,18 @@ fn dispatch(t: &Turn, thread: &str, images: &[String]) -> Result<Value> {
                     && (1..=4_000).contains(&objective.trim().chars().count()),
                 "A Codex goal needs an objective up to 4,000 characters and positive limits."
             );
-            (
-                "thread/goal/set",
-                json!({"threadId":thread,"origin":"user",
-                "objective":objective.trim(),"status":"active","tokenBudget":token_budget}),
-            )
+            ensure!(
+                t.options.goal_reserve < *token_budget,
+                "The saved Codex goal has reached its token budget."
+            );
+            let mut params = json!({"threadId":thread,"origin":"user","status":"active"});
+            // A status-only resume cannot create a missing goal or replace
+            // its objective, reset its usage, or silently change its budget.
+            if t.options.fresh_goal {
+                params["objective"] = json!(objective.trim());
+                params["tokenBudget"] = json!(token_budget);
+            }
+            ("thread/goal/set", params)
         }
         NativeOperation::CompleteGoal => (
             "thread/goal/set",
@@ -456,10 +639,12 @@ pub(super) async fn run(
     emit: Sink<'_>,
     controls: &mut Controls,
 ) -> Result<()> {
-    let thread = tokio::select! {
+    let Some(Prepared { thread, saved }) = (tokio::select! {
         biased;
         _ = super::cancel_before_start(controls, emit) => bail!("Stopped before sending"),
         r = timeout(Duration::from_secs(30), prepare(pipe, t, emit)) => r.context("Codex thread handshake timed out")??,
+    }) else {
+        return Ok(());
     };
     emit(Signal::Session(thread.clone()));
     let request = dispatch(t, &thread, images)?;
@@ -468,8 +653,30 @@ pub(super) async fn run(
         _ = super::cancel_before_start(controls, emit) => bail!("Stopped before sending"),
         r = before_send(t, emit) => r?,
     }
-    let mut runtime = runtime::Runtime::new(&thread, t, emit);
+    if matches!(t.options.operation, NativeOperation::Goal { .. })
+        && t.options.fresh_goal
+        && let Some(previous) = &saved
+    {
+        tokio::select! {
+            biased;
+            _ = super::cancel_before_start(controls, emit) => bail!("Stopped before activating the new goal"),
+            result = timeout(Duration::from_secs(12), goals::retire_completed(pipe, &thread, previous)) =>
+                result.context("Codex did not confirm replacement. Check the saved goal.")??,
+        }
+    }
+    if matches!(t.options.operation, NativeOperation::Goal { .. })
+        && t.options.fresh_goal
+        && t.options.dispatch_id.is_some()
+    {
+        tokio::select! {
+            biased;
+            _ = super::cancel_before_start(controls, emit) => bail!("Stopped before activating the new goal"),
+            r = goals::confirm_goal_slot(emit) => r?,
+        }
+    }
+    let mut runtime = runtime::Runtime::new(&thread, t, emit, saved);
     let result = runtime.drive(pipe, controls, request).await;
+    controls.close();
     runtime.finish(pipe, result.is_err()).await;
     result
 }
@@ -514,6 +721,9 @@ impl Feed<'_> {
             } else if update && !self.started.insert(key.clone()) {
                 return;
             }
+        }
+        if complete && i["status"] == "declined" {
+            self.declined = true;
         }
         let mut row = Activity {
             key,
@@ -807,9 +1017,15 @@ impl Feed<'_> {
                 }
                 match string(&i["kind"]) {
                     "started" => self.register(thread, id, string(&i["agentPath"]), ""),
-                    "interacted" => self.state(id, "running", ""),
-                    "completed" => self.state(id, "done", ""),
-                    "interrupted" => self.state(id, "interrupted", ""),
+                    "interacted" => {
+                        self.aggregate(id, "running", "");
+                    }
+                    "completed" => {
+                        self.aggregate(id, "done", "");
+                    }
+                    "interrupted" => {
+                        self.aggregate(id, "interrupted", "");
+                    }
                     _ => {}
                 }
                 return;
@@ -855,14 +1071,13 @@ impl Feed<'_> {
                 } else {
                     string(&s["message"])
                 };
-                if self
+                let delivered = self
                     .children
                     .get(id)
                     .is_some_and(|agent| agent.parent == thread)
                     && (targets.iter().any(|target| target == id) || operation == "listAgents")
-                {
-                    self.state(id, status(s, false), message);
-                } else if !message.is_empty() {
+                    && self.aggregate(id, status(s, false), message);
+                if !delivered && !message.is_empty() {
                     row.text.push_str(&format!("\n{id} · {message}"));
                 }
             }
@@ -877,7 +1092,7 @@ impl Feed<'_> {
                 )));
                 return;
             }
-            if row.status == "done" && !targets.is_empty() {
+            if row.status == "done" && !targets.is_empty() && row.text == prompt {
                 return;
             }
         }

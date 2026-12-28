@@ -2,6 +2,47 @@
 use super::*;
 use std::sync::Mutex;
 
+pub(super) async fn standalone_client(provider: Provider) -> Result<Option<PathBuf>> {
+    if !installed(provider)
+        || !Path::new("/usr/bin/bwrap").is_file()
+        || !Path::new("/usr/bin/python3").is_file()
+    {
+        eprintln!("Offline client fixture requires {provider:?}, Bubblewrap and Python 3");
+        return Ok(None);
+    }
+    if !Command::new("/usr/bin/bwrap")
+        .env_clear()
+        .args([
+            "--unshare-all",
+            "--ro-bind",
+            "/usr",
+            "/usr",
+            "--symlink",
+            "usr/lib64",
+            "/lib64",
+            "--symlink",
+            "usr/lib",
+            "/lib",
+            "--",
+            "/usr/bin/true",
+        ])
+        .stderr(Stdio::null())
+        .status()
+        .await?
+        .success()
+    {
+        eprintln!("Offline client fixture requires Linux user and network namespaces");
+        return Ok(None);
+    }
+    let binary = find(provider)?.canonicalize()?;
+    let mut magic = [0; 4];
+    if fs::File::open(&binary)?.read_exact(&mut magic).is_err() || &magic != b"\x7fELF" {
+        eprintln!("Offline fixtures require standalone {provider:?} for Linux");
+        return Ok(None);
+    }
+    Ok(Some(binary))
+}
+
 const PRELUDE: &str = r#"
 import sys, json, os
 def read(): return json.loads(input())
@@ -56,7 +97,10 @@ async fn play(provider: Provider, script: &str, stop: bool) -> (Result<String>, 
     let path = cwd.path().join("test.png");
     fs::write(&path, b"\x89PNG\r\n\x1a\n").unwrap();
     let turn = Turn {
-        options: Default::default(),
+        options: TurnOptions {
+            interactive: true,
+            ..Default::default()
+        },
         provider,
         cwd: cwd.path().canonicalize().unwrap(),
         prompt: "Review".into(),
@@ -224,15 +268,17 @@ fn sandbox_preserves_the_owner_file() {
     let other = tmp.path().join("owner");
     fs::write(&other, "original").unwrap();
     std::os::unix::fs::symlink(&other, draft.join("alias")).unwrap();
-    let (mut cmd, _) = isolated(&draft, &root.join("session"), &root, false).unwrap();
+    let (mut cmd, _) =
+        isolated(Provider::Codex, &draft, &root.join("session"), &root, false).unwrap();
     cmd.args([
         "--",
         "/bin/sh",
         "-c",
-        "echo yes > local && ! echo changed > alias && ! echo changed > \"$1\"",
+        "echo yes > local && ! echo changed > alias && ! echo changed > \"$1\" && test ! -w \"$2\"",
         "fixture",
     ])
-    .arg(&other);
+    .arg(&other)
+    .arg(&root);
     let cmd = cmd.into_std().output().unwrap();
     assert!(
         cmd.status.success(),
@@ -241,7 +287,8 @@ fn sandbox_preserves_the_owner_file() {
     );
     assert_eq!(fs::read_to_string(other).unwrap(), "original");
     assert!(draft.join("local").is_file());
-    let (mut review, _) = isolated(&draft, &root.join("session"), &root, true).unwrap();
+    let (mut review, _) =
+        isolated(Provider::Codex, &draft, &root.join("session"), &root, true).unwrap();
     review.args([
         "--",
         "/bin/sh",
@@ -330,7 +377,7 @@ fn local_agent_and_child_write_checkout_but_not_git_or_neighbors() -> Result<()>
     fs::write(&parent, "owner")?;
     std::os::unix::fs::symlink(&parent, repo.join("escape"))?;
     fs::write(repo.join("model.ts"), "unsaved")?;
-    let (mut cmd, _) = isolated(&repo, &state.join("client"), &state, false)?;
+    let (mut cmd, _) = isolated(Provider::Codex, &repo, &state.join("client"), &state, false)?;
     cmd.args([
         "--",
         "/bin/sh",
@@ -354,11 +401,244 @@ fn local_agent_and_child_write_checkout_but_not_git_or_neighbors() -> Result<()>
     assert_eq!(fs::read_to_string(repo.join("model.ts"))?, "child\n");
     assert_eq!(fs::read_to_string(parent)?, "owner");
     assert!(!repo.join(".git/unsafe").exists());
-    let (mut review, _) = isolated(&repo, &state.join("client"), &state, true)?;
+    let (mut review, _) = isolated(Provider::Codex, &repo, &state.join("client"), &state, true)?;
     review.args(["--", "/bin/sh", "-c", "test -r model.ts && ! touch changed"]);
     assert!(review.into_std().output()?.status.success());
     assert!(!repo.join("changed").exists());
     assert!(validate_checkout(&repo, &repo.join("state")).is_err());
     assert!(validate_checkout(&repo.join("styles"), &state).is_err());
+    Ok(())
+}
+
+fn saved_turn(cwd: &Path) -> Turn {
+    Turn {
+        provider: Provider::Claude,
+        cwd: cwd.to_owned(),
+        prompt: "Fixture message that must stay local".into(),
+        session: Some("previous".into()),
+        model: "example".into(),
+        effort: "high".into(),
+        images: vec![],
+        options: TurnOptions {
+            account: account_id(Provider::Claude, &["owner@example.invalid", ""]),
+            dispatch_id: Some(Uuid::new_v4()),
+            ..Default::default()
+        },
+    }
+}
+
+#[tokio::test]
+async fn claude_checks_ownership_and_model_before_loading_a_saved_session() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let turn = saved_turn(dir.path());
+    let (tx, mut controls) = mpsc::unbounded_channel();
+    let probe = |account, model: &str| {
+        std::future::ready(Ok(Catalog {
+            account,
+            source: "Claude".into(),
+            models: vec![Model {
+                id: model.into(),
+                efforts: vec!["high".into()],
+                ..Default::default()
+            }],
+        }))
+    };
+    let emit = |_: Signal| panic!("Unexpected dispatch during account discovery");
+    for account in [
+        None,
+        account_id(Provider::Claude, &["another@example.invalid", ""]),
+    ] {
+        let err = preflight_claude(&turn, probe(account, "example"), &emit, &mut controls)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("account changed"));
+    }
+    let old_model = probe(turn.options.account.clone(), "replacement");
+    let err = preflight_claude(&turn, old_model, &emit, &mut controls)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("catalog"));
+    preflight_claude(
+        &turn,
+        probe(turn.options.account.clone(), "example"),
+        &emit,
+        &mut controls,
+    )
+    .await?;
+    tx.send(Control::Stop).unwrap();
+    let err = preflight_claude(&turn, std::future::pending(), &emit, &mut controls)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("Stopped before loading"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn account_change_between_preflight_and_handshake_blocks_delivery() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let turn = saved_turn(dir.path());
+    let mut cmd = Command::new("/usr/bin/python3");
+    let peer = CLAUDE.split_once("p=read()").unwrap().0.replace(
+        "apiProvider=\"firstParty\"",
+        "apiProvider=\"firstParty\",email=\"other@example.invalid\"",
+    );
+    cmd.env_clear().current_dir(dir.path()).args([
+        "-I",
+        "-c",
+        &format!("{PRELUDE}\n{peer}\nif sys.stdin.readline():open('unexpected','w').close()"),
+    ]);
+    let (_tx, controls) = mpsc::unbounded_channel();
+    let result = fixture(
+        cmd,
+        turn,
+        |_| panic!("Wrong subscription should fail before sending"),
+        controls,
+    )
+    .await;
+    assert!(result.unwrap_err().to_string().contains("account changed"));
+    assert!(!dir.path().join("unexpected").exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_save_during_login_invalidates_images_before_the_dispatch_receipt() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cwd = dir.path();
+    crate::tests::init(cwd)?;
+    let mut turn = saved_turn(cwd);
+    let revision = crate::snapshot::digest(&crate::snapshot::stable(cwd, cwd)?);
+    turn.options.image_revision = Some(revision);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let emit = |v: Signal| {
+        let Signal::BeforeSend(receipt) = v else {
+            panic!("Unexpected signal")
+        };
+        tx.send(()).unwrap();
+        receipt.send(()).unwrap();
+    };
+    before_send(&turn, &emit).await?;
+    rx.try_recv().unwrap();
+    fs::write(cwd.join("model.ts"), "export const step = 11")?;
+    let err = before_send(&turn, &emit).await.unwrap_err();
+    assert!(err.to_string().contains("files changed"));
+    assert!(rx.try_recv().is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn manual_attachment_survives_unsupported_or_rejected_submissions() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let image = dir.path().join("pair.png");
+    let bytes = b"\x89PNG\r\n\x1a\nfirst";
+    fs::write(&image, bytes)?;
+    let mut turn = saved_turn(dir.path());
+    turn.options.account = None;
+    turn.options.attachment = Some(SingleView::open(&image)?);
+    turn.images.push(image.clone());
+    turn.provider = Provider::OpenCode;
+    let (_tx, mut rx) = mpsc::unbounded_channel();
+    let images = read_images(&turn)?;
+    let err = drive(
+        Command::new("must-not-run"),
+        Provider::OpenCode,
+        Some(&turn),
+        &images,
+        &|_| panic!("Unexpected dispatch"),
+        &mut rx,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("cannot send these images"));
+    assert_eq!(fs::read(&image)?, bytes);
+    turn.provider = Provider::Claude;
+    before_send(&turn, &|_| {}).await.unwrap_err();
+    assert_eq!(fs::read(&image)?, bytes);
+    let replacement = dir.path().join("other.png");
+    fs::write(&replacement, bytes)?;
+    fs::rename(replacement, &image)?;
+    before_send(&turn, &|_| panic!("May not send a retaken capture"))
+        .await
+        .unwrap_err();
+    assert_eq!(fs::read(&image)?, bytes);
+    turn.options.attachment = Some(SingleView::open(&image)?);
+    before_send(&turn, &|signal| {
+        let Signal::BeforeSend(ack) = signal else {
+            panic!("Unexpected signal")
+        };
+        ack.send(()).unwrap();
+    })
+    .await?;
+    assert!(!image.exists());
+    let id = turn.options.dispatch_id.unwrap();
+    assert_eq!(fs::read(dir.path().join(format!("{id}.png")))?, bytes);
+    Ok(())
+}
+
+#[tokio::test]
+async fn replaced_checkout_after_login_is_blocked_before_the_dispatch_receipt() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("repo");
+    fs::create_dir(&root)?;
+    crate::tests::init(&root)?;
+    let project = crate::project::Project::folder(&root)?;
+    let turn = Turn {
+        provider: Provider::Codex,
+        cwd: root.clone(),
+        prompt: "Save this edit".into(),
+        session: Some("session".into()),
+        model: "example".into(),
+        effort: "high".into(),
+        images: vec![],
+        options: TurnOptions {
+            checkout: project.checkout(),
+            dispatch_id: Some(Uuid::new_v4()),
+            ..Default::default()
+        },
+    };
+    fs::rename(&root, dir.path().join("old"))?;
+    fs::create_dir(&root)?;
+    crate::tests::init(&root)?;
+    let error = before_send(&turn, &|_| panic!("receipt must not be sent"))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("checkout changed"), "{error:#}");
+    Ok(())
+}
+
+#[test]
+fn image_review_rejects_reuse_extensions_and_provider_controls() -> Result<()> {
+    let mut turn = Turn {
+        options: TurnOptions {
+            read_only: true,
+            ..Default::default()
+        },
+        provider: Provider::Codex,
+        cwd: "/fixture".into(),
+        session: None,
+        model: "test".into(),
+        effort: "high".into(),
+        prompt: "Compare two views".into(),
+        images: vec!["/private/a.png".into()],
+    };
+    validate_scope(&turn)?;
+    turn.session = Some("previous".into());
+    assert!(validate_scope(&turn).is_err());
+    turn.session = None;
+    turn.options.skill = Some(("editor".into(), "/fixture/SKILL.md".into()));
+    assert!(validate_scope(&turn).is_err());
+    turn.options.skill = None;
+    turn.options.mcp = Some(("tool".into(), "call".into()));
+    assert!(validate_scope(&turn).is_err());
+    turn.options.mcp = None;
+    turn.options.operation = NativeOperation::Compact;
+    assert!(validate_scope(&turn).is_err());
+    turn.options.operation = NativeOperation::Message;
+    turn.provider = Provider::Claude;
+    validate_scope(&turn)?;
+    turn.provider = Provider::OpenCode;
+    assert!(validate_scope(&turn).is_err());
+    turn.provider = Provider::Claude;
+    turn.images.clear();
+    assert!(validate_scope(&turn).is_err());
     Ok(())
 }

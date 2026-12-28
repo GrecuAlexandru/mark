@@ -3,6 +3,7 @@
 //! an explicit confirmation.
 use super::agent::{Confirm, Patch, active, count_label, editable};
 use super::*;
+use gpui::base::FocusTrapElement;
 
 impl Desk {
     /// One line about the revisions, directly above the field that adds one.
@@ -387,6 +388,7 @@ impl Desk {
     /// may be gone from the screen, so the window takes it for Escape.
     pub(super) fn ask(&mut self, intent: Confirm, window: &mut Window, cx: &mut Context<Self>) {
         self.agents.patch = None;
+        self.agents.focus_cancel = !matches!(intent, Confirm::Check(_) | Confirm::Inspect(_));
         self.agents.confirm = Some(intent);
         self.focus.focus(window, cx);
         cx.notify();
@@ -412,18 +414,20 @@ impl Desk {
                     "cancel-owner-action",
                     if read_only { "Done" } else { "Cancel" },
                 )
+                .track_focus(&self.agents.cancel_focus)
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.agents.confirm = None;
-                    this.focus_composer(window, cx);
+                    this.restore_focus(window, cx);
                     cx.notify();
                 })),
             )
             .when(!read_only, |bar| {
                 bar.child(
                     action("confirm-owner-action", label)
+                        .track_focus(&self.agents.confirm_focus)
                         .primary()
                         .disabled(!permitted || self.busy() || running)
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_click(cx.listener(move |this, _, window, cx| {
                             if this.index != i
                                 || !permitted
                                 || this.busy()
@@ -434,8 +438,10 @@ impl Desk {
                             this.agents.confirm = None;
                             let action = match &request {
                                 Confirm::Inspect(_) => return,
+                                Confirm::Session(nonce, action) => {
+                                    return this.confirm_session(*nonce, action, window, cx);
+                                }
                                 Confirm::Check(id) => Action::Check(id.clone()),
-                                Confirm::Compact => Action::Compact,
                                 Confirm::Undo => Action::Undo,
                                 Confirm::Archive => Action::New,
                             };
@@ -522,10 +528,10 @@ impl Desk {
         let p = self.agents.panels.get(&self.index)?;
         let (head, note, label, permitted): (_, String, _, _) = match intent {
             Confirm::Check(_) | Confirm::Inspect(_) => return None,
-            Confirm::Compact => (
-                "Compact context?",
-                "The provider will summarize this session using your subscription. Mark keeps the local transcript, goals and saved changes.".into(),
-                "Compact", p.can_compact,
+            Confirm::Session(nonce, _) => (
+                "Use this saved session?",
+                format!("Mark can’t verify which account owns this {} history. Continue once with the current login only if it’s yours. You can also cancel and start a new session.", p.provider.map(agent::provider_name).unwrap_or("provider")),
+                "Use once", p.unknown_owner == Some(*nonce),
             ),
             Confirm::Undo => (
                 "Undo local changes?",
@@ -568,13 +574,14 @@ impl Desk {
                     MouseButton::Left,
                     cx.listener(|this, _, window, cx| {
                         this.agents.confirm = None;
-                        this.focus_composer(window, cx);
+                        this.restore_focus(window, cx);
                         cx.notify();
                     }),
                 )
                 .child(
                     surface()
                         .id("confirmation")
+                        .focus_trap("confirmation", &self.agents.dialog_focus)
                         .role(Role::AlertDialog)
                         .aria_label(head)
                         .test_support()

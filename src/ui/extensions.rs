@@ -19,6 +19,9 @@ struct Menu {
 }
 
 impl Picker {
+    pub(super) fn close_menu(&mut self) {
+        self.menu = None;
+    }
     pub(super) fn showing(&self) -> bool {
         self.menu.is_some()
     }
@@ -43,6 +46,8 @@ impl Desk {
         let token = Uuid::new_v4();
         let provider = self.agents.provider(self.index);
         let config = profile.extensions.clone();
+        let authority = self.project.profile_source();
+        let checkout = self.project.checkout();
         let root = profile.root.clone();
         self.extensions.menu = Some(Menu {
             token,
@@ -57,7 +62,16 @@ impl Desk {
         self.agents.confirm = None;
         self.focus.focus(window, cx);
         let task = cx.background_executor().spawn(async move {
-            crate::extensions::discover(&root, provider, &config).map_err(|e| format!("{e:#}"))
+            (|| {
+                if let Some(checkout) = checkout {
+                    checkout.verify(&root)?;
+                }
+                if let Some(authority) = authority {
+                    authority.verify()?;
+                }
+                crate::extensions::discover(&root, provider, &config)
+            })()
+            .map_err(|e| format!("{e:#}"))
         });
         cx.spawn_in(window, async move |view, cx| {
             let result = task.await;
@@ -144,7 +158,7 @@ impl Desk {
                     tool(
                         "reload-extensions",
                         IconName::RefreshCw,
-                        "Read the trusted profile again",
+                        "Rescan allowed extensions",
                     )
                     .on_click(cx.listener(|this, _, window, cx| this.open_extensions(window, cx))),
                 )
@@ -168,7 +182,13 @@ impl Desk {
                     .min_h_0()
                     .overflow_y_scroll()
                     .track_scroll(&menu.scroll);
+                let interactive = self
+                    .project
+                    .profile
+                    .as_ref()
+                    .is_some_and(|p| p.agents.ask_for_permissions);
                 for (ix, entry) in entries.iter().enumerate() {
+                    let detail = entry.description(interactive);
                     let allowed = entry.selection.is_some();
                     let mut line = column()
                         .id(("extension", ix))
@@ -178,6 +198,7 @@ impl Desk {
                         .gap_1()
                         .rounded(px(RADIUS))
                         .aria_label(entry.title.clone())
+                        .aria_description(detail.clone())
                         .test_support()
                         .child(
                             row()
@@ -185,7 +206,7 @@ impl Desk {
                                 .child(text(entry.title.clone(), READ, INK).min_w_0().truncate())
                                 .child(caption(entry.kind.clone()).flex_shrink_0()),
                         )
-                        .child(text(entry.detail.clone(), UI, BODY));
+                        .child(text(detail, UI, BODY));
                     if allowed {
                         line = line
                             .role(Role::Button)
@@ -232,11 +253,11 @@ impl Desk {
         )
     }
 
-    pub(super) fn request_with_extension(&mut self, action: Action) -> Request {
+    pub(super) fn request_with_extension(&mut self, action: Action, cx: &App) -> Request {
         // Queues, steers, bare Resume, goals and analysis cannot inherit a
         // tool from the composer, even if they run before the next message.
         let message = matches!(&action,Action::Chat(_,s)|Action::Create(_,s)|Action::Continue(_,s)|Action::Resume(s) if !s.trim().is_empty());
-        let mut request = self.model_request(action);
+        let mut request = self.model_request(action, cx);
         if message && let Some(selection) = self.extensions.selected.take() {
             let wrap = |a| Action::WithExtension(Box::new((a, selection)));
             request = match request {
@@ -249,7 +270,7 @@ impl Desk {
             Request::Flow(
                 _,
                 Action::Resume(_) | Action::New | Action::Stop | Action::Goal(..)
-            ) | Request::ModelFlow(_, _, Action::Resume(_))
+            ) | Request::ModelFlow(_, _, Action::Resume(_) | Action::Goal(..))
         ) {
             self.extensions.selected = None;
         }

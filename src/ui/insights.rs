@@ -4,7 +4,7 @@ use super::*;
 use crate::{
     harness::Limit,
     meter::Metrics,
-    subscriptions::{Book, Reading, now, reset, window as period},
+    subscriptions::{Book, Reading, now, reset, restriction, window as period},
 };
 use uuid::Uuid;
 
@@ -18,7 +18,9 @@ pub(super) struct Accounts {
     prior_account: [Option<String>; COUNT],
     switched_at: [Option<i64>; COUNT],
     pending: [bool; COUNT],
-    newer: [bool; COUNT],
+    // A stream can update one window while a poll for all windows is
+    // in flight. Only the matching window must ignore the older report.
+    newer: [std::collections::HashSet<(String, Option<u64>)>; COUNT],
     unavailable: [bool; COUNT],
     failures: [u8; COUNT],
     retry_after: [i64; COUNT],
@@ -47,7 +49,7 @@ impl Accounts {
             self.account[i] = account;
             self.loading[i] = None;
             self.pending[i] = false;
-            self.newer[i] = false;
+            self.newer[i].clear();
             // Unattributed values cannot survive a change of login.
             self.book
                 .0
@@ -85,7 +87,7 @@ impl Accounts {
                 continue;
             }
             self.retry_after[i] = 0;
-            self.newer[i] = false;
+            self.newer[i].clear();
             let id = Uuid::new_v4();
             self.loading[i] = tx.send(Request::ReadLimits(p, id)).is_ok().then_some(id);
         }
@@ -97,7 +99,6 @@ impl Accounts {
         polled: Option<(Provider, Uuid)>,
     ) -> (Book, Option<Provider>) {
         let mut retry = None;
-        let mut stale = false;
         let time = now();
         limits.retain(|r| Reading::usable(r, time));
         if let Some((provider, id)) = polled {
@@ -130,8 +131,7 @@ impl Accounts {
         for (i, p) in PROVIDERS.into_iter().enumerate() {
             if polled.is_some_and(|(provider, _)| provider == p) {
                 self.loading[i] = None;
-                stale = self.newer[i];
-                if !stale {
+                if self.newer[i].is_empty() {
                     self.unavailable[i] = limits.is_empty();
                     if self.unavailable[i] {
                         self.failures[i] = (self.failures[i] + 1).min(4);
@@ -140,6 +140,10 @@ impl Accounts {
                         self.failures[i] = 0;
                         self.retry_after[i] = 0;
                     }
+                } else {
+                    limits
+                        .retain(|r| !self.newer[i].contains(&(r.label.clone(), r.window_minutes)));
+                    self.newer[i].clear();
                 }
                 if std::mem::take(&mut self.pending[i]) {
                     retry = Some(p);
@@ -148,14 +152,19 @@ impl Accounts {
                 self.unavailable[i] = false;
                 self.failures[i] = 0;
                 self.retry_after[i] = 0;
-                self.newer[i] = self.loading[i].is_some();
+                if self.loading[i].is_some() {
+                    for row in limits.iter().filter(|r| r.provider == p) {
+                        if self.newer[i].len() >= Book::MAX_WINDOWS {
+                            break;
+                        }
+                        self.newer[i].insert((row.label.clone(), row.window_minutes));
+                    }
+                }
             }
         }
         let mut delta = Book::default();
-        if !stale {
-            delta.ingest(limits, now());
-        }
-        self.book.merge(delta.0.clone(), now());
+        delta.ingest(limits, time);
+        self.book.merge(delta.0.clone(), time);
         (delta, retry)
     }
 }
@@ -251,12 +260,19 @@ fn percent(reading: &Reading) -> String {
     let limit = &reading.value;
     match limit.used_percent {
         Some(n) => format!("{n:.0}%"),
+        None if restriction(limit).is_some() => "Limited".into(),
         None => match limit.status.as_str() {
             "allowed" => "Available".into(),
             "allowed_warning" => "Near limit".into(),
-            "rejected" => "At limit".into(),
             _ => "—".into(),
         },
+    }
+}
+fn report_age(at: i64, time: i64) -> String {
+    match time.saturating_sub(at).max(0) {
+        0..60 => "just now".to_owned(),
+        age @ 60..3600 => format!("{}m ago", age / 60),
+        age => format!("{}h ago", age / 3600),
     }
 }
 fn data(label: &'static str, value: String) -> Div {
@@ -268,18 +284,23 @@ fn data(label: &'static str, value: String) -> Div {
 }
 /// The window to show when there is room for one: the shorter one, unless a
 /// longer one is about to stop work.
-fn headline<'a>(reports: &[&'a Reading]) -> Option<&'a Reading> {
+fn headline<'a>(reports: &[&'a Reading], time: i64) -> Option<&'a Reading> {
     let used = |r: &Reading| r.value.used_percent;
-    let first = reports
+    let all_stale = reports.iter().all(|r| r.stale(time));
+    let current = reports
         .iter()
+        .copied()
+        .filter(|r| all_stale || !r.stale(time));
+    if let Some(limited) = current.clone().find(|r| restriction(&r.value).is_some()) {
+        return Some(limited);
+    }
+    let first = current
+        .clone()
         .find(|r| used(r).is_some())
-        .or_else(|| reports.first())
-        .copied()?;
-    let tight = reports
-        .iter()
+        .or_else(|| current.clone().next())?;
+    let tight = current
         .filter(|r| used(r).is_some_and(|p| p >= 80.))
-        .max_by(|a, b| used(a).unwrap().total_cmp(&used(b).unwrap()))
-        .copied();
+        .max_by(|a, b| used(a).unwrap().total_cmp(&used(b).unwrap()));
     Some(match tight {
         Some(tight) if used(tight) > used(first) => tight,
         _ => first,
@@ -486,22 +507,32 @@ impl Desk {
                 button = button.child(group.child(caption("Signing in").text_color(rgb(BODY))));
                 continue;
             }
-            group = match headline(&reports) {
+            group = match headline(&reports, time) {
                 Some(r) => {
                     let used = r.value.used_percent;
                     let stale = r.stale(time) || accounts.unavailable[ix];
+                    let limited = restriction(&r.value).is_some();
                     let color = match used {
                         _ if stale => MUTED,
+                        _ if limited => WARN,
                         Some(used) => tone(used),
                         None => BODY,
                     };
                     group
-                        .when(wide && used.is_some(), |g| {
+                        .when(wide && used.is_some() && !limited, |g| {
                             g.child(figures(period(&r.value), FAINT))
                         })
                         .child(
                             figures(
-                                format!("{}{}", if stale { "~" } else { "" }, percent(r)),
+                                format!(
+                                    "{}{}",
+                                    if stale { "~" } else { "" },
+                                    if limited {
+                                        "Limited".into()
+                                    } else {
+                                        percent(r)
+                                    }
+                                ),
                                 color,
                             )
                             .min_w(px(30.)),
@@ -552,7 +583,11 @@ impl Desk {
             return div();
         };
         let used = context(&m);
-        let prefix = if m.context_stale { "~" } else { "" };
+        let prefix = if m.context_stale || m.total.context_estimated {
+            "~"
+        } else {
+            ""
+        };
         let open = self.meter_open;
         div()
             .relative()
@@ -586,6 +621,9 @@ impl Desk {
                         let hint = match used {
                             Some(n) if m.context_stale => {
                                 format!("Last context report was {n:.0}%")
+                            }
+                            Some(n) if m.total.context_estimated => {
+                                format!("Estimated context use is {n:.0}%")
                             }
                             Some(n) => format!("{n:.0}% of the context window used"),
                             None => "Conversation usage".into(),
@@ -622,9 +660,7 @@ impl Desk {
         let guidance = if m.context_stale {
             Some("Last report. Waiting for fresh context usage.")
         } else if used.is_some_and(|pct| pct >= 80.) {
-            Some(
-                "Context is filling up. Keep the next request focused. Ctrl F finds older messages after compaction.",
-            )
+            Some("Automatic compaction is on. Ctrl F finds older messages after compaction.")
         } else {
             None
         };
@@ -637,7 +673,18 @@ impl Desk {
             .child(
                 row()
                     .h(px(24.))
-                    .child(text("Context", UI, INK).flex_1())
+                    .child(
+                        text(
+                            if total.context_estimated {
+                                "Estimated context"
+                            } else {
+                                "Context"
+                            },
+                            UI,
+                            INK,
+                        )
+                        .flex_1(),
+                    )
                     .child(
                         figures(
                             format!(
@@ -671,13 +718,13 @@ impl Desk {
             })
             .child(data("Total tokens", exact(total.total)))
             .child(separator().my_2())
-            .child(data("Turns", exact(Some(m.turns))))
+            .child(data("Client runs", exact(Some(m.turns))))
             .child(data(
-                if live { "This turn" } else { "Last turn" },
+                if live { "This run" } else { "Last run" },
                 duration(Some(m.elapsed_ms)),
             ))
             .child(data("First reply", duration(m.first_text_ms)))
-            .child(data("Turn average", speed(m)))
+            .child(data("Run average", speed(m)))
             .child(
                 caption("Client time includes tools and approvals. A dash means no report.")
                     .pt_2()
@@ -728,10 +775,19 @@ impl Desk {
         }
         let mut any = false;
         let mut latest = None;
+        let mut last_restriction = None;
         for r in accounts.readings(provider, time) {
             any = true;
             latest = latest.max(Some(r.at));
             let v = &r.value;
+            let stale = r.stale(time) || accounts.unavailable[ix];
+            let reason = restriction(v);
+            if reason != last_restriction
+                && let Some(message) = reason
+            {
+                rows = rows.child(text(message, META, if stale { MUTED } else { AMBER }));
+            }
+            last_restriction = reason;
             let name = if v.label == format!("{provider:?}") {
                 period(v)
             } else {
@@ -755,21 +811,20 @@ impl Desk {
                                             ""
                                         }
                                     ),
-                                    INK,
+                                    if stale { MUTED } else { INK },
                                 )
                                 .text_size(px(UI)),
                             ),
                     )
                     .when(v.used_percent.is_some(), |el| {
                         el.child(bar(v.used_percent).w_full())
+                    })
+                    .when(stale, |el| {
+                        el.child(caption(format!("Cached · {}", report_age(r.at, time))))
                     }),
             );
         }
-        let age = latest.map(|at| match (time - at).max(0) {
-            0..60 => "just now".to_owned(),
-            age @ 60..3600 => format!("{}m ago", age / 60),
-            age => format!("{}h ago", age / 3600),
-        });
+        let age = latest.map(|at| report_age(at, time));
         let wait = (accounts.retry_after[ix] - time).max(0);
         let note = match (accounts.unavailable[ix], age) {
             (true, age) => {
@@ -781,7 +836,7 @@ impl Desk {
                 };
                 Some((format!("{last}{next}"), AMBER))
             }
-            (false, Some(age)) => Some((format!("Updated {age}"), MUTED)),
+            (false, Some(age)) => Some((format!("Latest report {age}"), MUTED)),
             (false, None) if accounts.loading[ix].is_some() => {
                 Some(("Reading usage".into(), MUTED))
             }
@@ -863,7 +918,13 @@ mod tests {
             assert_eq!(provider, p);
             Some((p, id))
         };
+        // A catalog can identify the account while the first usage poll,
+        // dispatched before the catalog resolved, is still in flight.
+        let initial = poll(&mut accounts);
         accounts.bind(p, Some("first".into()), true);
+        accounts.received(quota("other", 2.), initial);
+        assert_eq!(accounts.account[p.slot()].as_deref(), Some("first"));
+        assert_eq!(accounts.readings(p, now()).count(), 0);
         accounts.received(quota("first", 93.), None);
         let first = poll(&mut accounts);
         accounts.bind(p, None, false);
@@ -885,10 +946,45 @@ mod tests {
                 .used_percent,
             Some(9.)
         );
+        // A poll started after the bind can still discover a real change.
+        let changed = poll(&mut accounts);
+        accounts.received(quota("third", 18.), changed);
+        assert_eq!(accounts.account[p.slot()].as_deref(), Some("third"));
         let invalid = poll(&mut accounts);
         accounts.received(quota("unverified", 101.), invalid);
-        assert_eq!(accounts.account[p.slot()].as_deref(), Some("second"));
+        assert_eq!(accounts.account[p.slot()].as_deref(), Some("third"));
         assert!(accounts.unavailable[p.slot()]);
+    }
+
+    #[::core::prelude::v1::test]
+    fn push_preserves_independent_poll_windows_and_stale_usage_is_secondary() {
+        let mut accounts = Accounts::default();
+        let p = Provider::Codex;
+        let id = Uuid::new_v4();
+        accounts.loading[p.slot()] = Some(id);
+        let quota = |minutes, used| Limit {
+            account: None,
+            provider: p,
+            label: "Codex".into(),
+            used_percent: Some(used),
+            window_minutes: Some(minutes),
+            resets_at: None,
+            status: String::new(),
+        };
+        accounts.received(vec![quota(300, 30.)], None);
+        let (delta, _) =
+            accounts.received(vec![quota(300, 12.), quota(10080, 103.)], Some((p, id)));
+        assert_eq!(delta.0.len(), 1);
+        assert_eq!(delta.0[0].value.used_percent, Some(103.));
+        let at = now();
+        let rows: Vec<_> = accounts.readings(p, at).collect();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].value.used_percent, Some(30.));
+        assert_eq!(percent(headline(&rows, at).unwrap()), "103%");
+        accounts.book.0[1].at = at - 1800;
+        let rows: Vec<_> = accounts.readings(p, at).collect();
+        assert_eq!(percent(headline(&rows, at).unwrap()), "30%");
+        assert_eq!(report_age(rows[1].at, at), "30m ago");
     }
 
     #[::core::prelude::v1::test]

@@ -4,6 +4,9 @@ use super::*;
 use std::time::Instant;
 
 #[cfg(test)]
+#[path = "opencode/offline.rs"]
+mod offline;
+#[cfg(test)]
 #[path = "opencode_tests.rs"]
 mod tests;
 
@@ -19,7 +22,7 @@ fn included(id: &str) -> bool {
 
 /// The rules every session starts with. Tools are listed by name, so a tool
 /// added by a later release stays off until Mark can describe its requests.
-fn config(cwd: &Path) -> Value {
+fn config(full_access: bool) -> Value {
     let rule = |action: &str, effect| json!({"action":action,"resource":"*","effect":effect});
     let mut permissions = vec![rule("*", "deny")];
     permissions.extend(["read", "glob", "grep"].map(|tool| rule(tool, "allow")));
@@ -32,21 +35,20 @@ fn config(cwd: &Path) -> Value {
             "websearch",
             "external_directory",
         ]
-        .map(|tool| rule(tool, "ask")),
+        .map(|tool| rule(tool, if full_access { "allow" } else { "ask" })),
     );
-    // Project settings are off, so its instructions are named here.
-    let instructions: Vec<_> = [cwd.join("AGENTS.md")]
-        .into_iter()
-        .filter(|file| file.symlink_metadata().is_ok_and(|m| m.is_file()))
-        .collect();
+    // Let the client resolve its native directory rules. Never elevate a
+    // repository file to an extra, unconditional process instruction.
     json!({
         "share":"disabled",
-        "instructions":instructions,
+        "compaction":{"auto":true},
+        "instructions":[],
         "permissions":permissions,
         "policies":[
             rule("provider.use", "deny"),
             {"action":"provider.use","resource":"opencode","effect":"allow"},
             {"action":"provider.use","resource":"opencode-go","effect":"allow"},
+            rule("skill.use", "deny"),
             rule("plugin.use", "deny"),
             rule("mcp.use", "deny"),
         ],
@@ -55,7 +57,12 @@ fn config(cwd: &Path) -> Value {
 
 /// The client keeps its own sign-in and sessions. Its settings are replaced
 /// for this process, so neither a repository nor a global file can widen them.
-pub(super) fn prepare(cmd: &mut Command, home: &Path, cwd: &Path, state: &Path) -> Result<()> {
+pub(super) fn prepare(
+    cmd: &mut Command,
+    home: &Path,
+    state: &Path,
+    full_access: bool,
+) -> Result<()> {
     let own = |path: &str| -> Result<PathBuf> {
         let dir = home.join(path);
         fs::DirBuilder::new()
@@ -77,7 +84,10 @@ pub(super) fn prepare(cmd: &mut Command, home: &Path, cwd: &Path, state: &Path) 
         .recursive(true)
         .mode(0o700)
         .create(&settings)?;
-    fs::write(settings.join("opencode.json"), config(cwd).to_string())?;
+    fs::write(
+        settings.join("opencode.json"),
+        config(full_access).to_string(),
+    )?;
     cmd.arg("--ro-bind")
         .arg(settings)
         .arg(own(".config/opencode")?)
@@ -157,7 +167,10 @@ async fn greet(pipe: &mut Pipe) -> Result<String> {
         "initialize",
         json!({
             "protocolVersion":1,
-            "clientCapabilities":{"session":{"compaction":{}}},
+            "clientCapabilities":{
+                "session":{"compaction":{}},
+                "_meta":{"opencode/child-session-updates":true}
+            },
             "clientInfo":{"name":"mark","title":"Mark","version":env!("CARGO_PKG_VERSION")}
         }),
     )
@@ -266,6 +279,10 @@ pub(super) async fn catalog(pipe: &mut Pipe, cwd: &Path) -> Result<Catalog> {
 
 /// Open or resume the session and confirm its model before anything is sent.
 pub(super) async fn open(pipe: &mut Pipe, t: &Turn) -> Result<String> {
+    ensure!(
+        !t.options.read_only && t.images.is_empty(),
+        "OpenCode only supports text coding sessions"
+    );
     ensure!(
         included(&t.model),
         "{} is billed by use. Choose a Go or free model",
@@ -386,10 +403,11 @@ pub(super) async fn run(
                 pending.pending.is_empty(),
                 "OpenCode ended with unresolved permissions. Check the local files."
             );
-            let completed = reply["stopReason"] == "end_turn" && feed.declined.is_empty();
+            let accepted = feed.declined.is_empty() && !feed.incomplete_permission;
+            let completed = reply["stopReason"] == "end_turn" && accepted;
             feed.finish(&reply["usage"], completed);
             ensure!(
-                feed.declined.is_empty(),
+                accepted,
                 "OpenCode stopped after a tool was declined. Review the local changes before continuing."
             );
             return match reply["stopReason"].as_str() {
@@ -403,7 +421,9 @@ pub(super) async fn run(
         let p = &msg["params"];
         match (method, msg.get("id")) {
             ("session/update", None) if p["sessionId"] == session => {
-                if let Some(retry) = p["update"]["_meta"].get("opencode/retry") {
+                if p["update"]["_meta"].get(CHILD_META).is_none()
+                    && let Some(retry) = p["update"]["_meta"].get("opencode/retry")
+                {
                     emit(Signal::Status(if retry.is_null() {
                         ready.clone()
                     } else {
@@ -411,9 +431,15 @@ pub(super) async fn run(
                     }));
                 }
                 feed.update(&p["update"]);
+                feed.expire_finished(&mut pending);
+            }
+            ("opencode/session/child_update", None) if p["rootSessionId"] == session => {
+                feed.child_update(p);
+                feed.expire_finished(&mut pending);
             }
             ("session/request_permission", Some(id)) if p["sessionId"] == session => {
-                feed.request(pipe, p, id, &mut pending).await?;
+                feed.request(pipe, p, id, &mut pending, t.options.full_access())
+                    .await?;
             }
             (_, Some(id)) => refuse(pipe, id).await?,
             _ => {}
@@ -429,6 +455,7 @@ struct Tool {
     input: Value,
     actor: String,
     since: Option<Instant>,
+    finished: bool,
 }
 
 /// Turns session updates into the activity rows the other clients produce.
@@ -445,12 +472,32 @@ struct Feed<'a> {
     thinking: HashMap<String, (String, Instant)>,
     children: HashMap<String, ChildSession>,
     declined: HashSet<String>,
+    incomplete_permission: bool,
     compactions: HashSet<String>,
 }
+
+const CHILD_META: &str = "opencode/child-session";
 
 struct ChildSession {
     name: String,
     parent: String,
+    depth: Option<u64>,
+    status: &'static str,
+    run: u64,
+}
+
+impl ChildSession {
+    fn live(&self) -> bool {
+        matches!(self.status, "starting" | "running")
+    }
+
+    fn key(&self, id: &str) -> String {
+        if self.run == 0 {
+            format!("agent/{id}")
+        } else {
+            format!("agent/{id}/{}", self.run)
+        }
+    }
 }
 
 impl<'a> Feed<'a> {
@@ -465,6 +512,7 @@ impl<'a> Feed<'a> {
             thinking: HashMap::new(),
             children: HashMap::new(),
             declined: HashSet::new(),
+            incomplete_permission: false,
             compactions: HashSet::new(),
         }
     }
@@ -477,50 +525,173 @@ impl<'a> Feed<'a> {
         (self.emit)(Signal::Activity(row));
     }
 
-    /// A malformed child envelope must never become main-session activity.
-    /// The provider's title is a label, not a way to join two agents' data.
+    // OpenCode 2.6.7 packages/cli/src/acp/{child,translate,turn}.ts
+    // Opting in moves child activity to its own notification and reports
+    // the real execution state. Older clients still project ordinary updates
+    // on session/update. Permission requests use toolCall._meta in both modes.
+    fn child_update(&mut self, p: &Value) {
+        let id = string(&p["childSessionId"]);
+        let parent = string(&p["parentSessionId"]);
+        let Some(depth) = p["depth"].as_u64() else {
+            return;
+        };
+        let status = match (string(&p["type"]), string(&p["status"])) {
+            ("status", "created") => Some("starting"),
+            ("status", "running") => Some("running"),
+            ("status", "completed") => Some("done"),
+            ("status", "failed") => Some("failed"),
+            ("status", "interrupted") => Some("interrupted"),
+            ("update", _) if p["update"]["sessionUpdate"].is_string() => {
+                // Both copies of the identity must agree. Never drop an
+                // invalid child envelope into the root stream.
+                if let Some(nested) = p["update"]["_meta"].get(CHILD_META)
+                    && (nested["id"] != id
+                        || nested["parentID"] != parent
+                        || nested.get("depth").is_some_and(|d| d != depth))
+                {
+                    return;
+                }
+                None
+            }
+            _ => return,
+        };
+        if let Some(actor) =
+            self.track_child(id, parent, Some(depth), &p["title"], status, &p["error"])
+            && status.is_none()
+        {
+            self.update_for(&p["update"], actor);
+        }
+    }
+
     fn actor(&mut self, holder: &Value) -> Option<String> {
-        let Some(child) = holder["_meta"].get("opencode/child-session") else {
+        let Some(child) = holder["_meta"].get(CHILD_META) else {
             return Some(String::new());
         };
-        let id = child["id"]
-            .as_str()
-            .filter(|id| *id != self.root && identifier(id))?;
-        let parent = child["parentID"]
-            .as_str()
-            .filter(|p| *p != id && identifier(p))?;
-        let parent = if parent == self.root { "" } else { parent };
-        if let Some(known) = self.children.get(id) {
-            return (known.parent == parent).then(|| id.into());
+        let depth = match child.get("depth") {
+            Some(depth) => Some(depth.as_u64()?),
+            None => None,
+        };
+        self.track_child(
+            string(&child["id"]),
+            string(&child["parentID"]),
+            depth,
+            &child["title"],
+            None,
+            &Value::Null,
+        )
+    }
+
+    // Display provisional activity when nested events race their parents,
+    // but issue no grant until the entire ancestry reaches this ACP root.
+    // A background child can legitimately outlive a known parent.
+    fn attached(&self, actor: &str) -> bool {
+        let mut current = actor;
+        let mut depth = None;
+        while !current.is_empty() {
+            let Some(child) = self.children.get(current) else {
+                return false;
+            };
+            if child
+                .depth
+                .zip(depth)
+                .is_some_and(|(reported, expected)| reported != expected)
+            {
+                return false;
+            }
+            depth = match child.depth.or(depth) {
+                Some(0) => return false,
+                Some(n) => Some(n - 1),
+                None => None,
+            };
+            current = &child.parent;
         }
-        // A nested agent can speak before its parent. Retain its parent ID
-        // but never introduce a cycle if the parent arrives later.
-        let mut ancestor = parent;
-        while let Some(known) = self.children.get(ancestor) {
-            if known.parent == id {
+        depth.is_none_or(|remaining| remaining == 0)
+    }
+
+    fn track_child(
+        &mut self,
+        id: &str,
+        parent: &str,
+        depth: Option<u64>,
+        title: &Value,
+        status: Option<&'static str>,
+        error: &Value,
+    ) -> Option<String> {
+        if !identifier(id) || id == self.root || !identifier(parent) || parent == id {
+            return None;
+        }
+        let parent = if parent == self.root { "" } else { parent };
+        if let Some(depth) = depth
+            && (depth == 0
+                || (depth == 1) != parent.is_empty()
+                || self
+                    .children
+                    .get(parent)
+                    .and_then(|c| c.depth)
+                    .is_some_and(|n| n != depth - 1))
+        {
+            return None;
+        }
+        if let Some(child) = self.children.get_mut(id) {
+            if child.parent != parent || child.depth.zip(depth).is_some_and(|(a, b)| a != b) {
                 return None;
             }
-            ancestor = &known.parent;
+            child.depth = child.depth.or(depth);
+            if !child.live() {
+                // An explicit new execution can resume the same identity.
+                // Keep the previous outcome and never revive it on late text.
+                if status != Some("running") {
+                    return None;
+                }
+                child.run += 1;
+            } else if status == Some("starting") || child.status == status.unwrap_or("running") {
+                return Some(id.into());
+            }
+            child.status = status.unwrap_or("running");
+        } else {
+            // A nested agent can speak before its parent. Retain its parent
+            // ID but never introduce a cycle if the parent arrives later.
+            let mut ancestor = parent;
+            while let Some(known) = self.children.get(ancestor) {
+                if known.parent == id {
+                    return None;
+                }
+                ancestor = &known.parent;
+            }
+            self.children.insert(
+                id.into(),
+                ChildSession {
+                    name: label(
+                        title
+                            .as_str()
+                            .filter(|v| !v.trim().is_empty())
+                            .unwrap_or(id),
+                    ),
+                    parent: parent.into(),
+                    depth,
+                    status: status.unwrap_or("running"),
+                    run: 0,
+                },
+            );
         }
-        let name = label(
-            child["title"]
-                .as_str()
-                .filter(|v| !v.trim().is_empty())
-                .unwrap_or(id),
-        );
-        self.children.insert(
-            id.into(),
-            ChildSession {
-                name: name.clone(),
-                parent: parent.into(),
-            },
-        );
+        if !self.children[id].live() {
+            self.settle(id);
+            for tool in self.tools.values_mut().filter(|tool| tool.actor == id) {
+                tool.finished = true;
+            }
+        }
+        let child = &self.children[id];
         self.row(Activity {
-            key: format!("agent/{id}"),
+            key: child.key(id),
             kind: "subagent".into(),
-            title: format!("Subagent · {name}"),
+            title: format!("Subagent · {}", child.name),
             actor: id.into(),
-            status: "running".into(),
+            status: child.status.into(),
+            text: if child.status == "failed" && error.is_object() {
+                failure(error).into()
+            } else {
+                String::new()
+            },
             ..Default::default()
         });
         Some(id.into())
@@ -535,7 +706,12 @@ impl<'a> Feed<'a> {
             self.row(Activity {
                 key,
                 actor: agent.into(),
-                status: "done".into(),
+                status: match self.children.get(agent).map(|child| child.status) {
+                    Some("failed") => "failed",
+                    Some("interrupted") => "interrupted",
+                    _ => "done",
+                }
+                .into(),
                 ..Default::default()
             });
         }
@@ -551,6 +727,10 @@ impl<'a> Feed<'a> {
 
     fn update(&mut self, u: &Value) {
         let Some(agent) = self.actor(u) else { return };
+        self.update_for(u, agent);
+    }
+
+    fn update_for(&mut self, u: &Value, agent: String) {
         let id = string(&u["messageId"]);
         match string(&u["sessionUpdate"]) {
             "agent_message_chunk" if u["content"]["type"] == "text" => {
@@ -626,11 +806,22 @@ impl<'a> Feed<'a> {
     /// Later updates only carry what changed.
     fn learn(&mut self, u: &Value, agent: String) -> String {
         let raw_id = string(&u["toolCallId"]);
-        if raw_id.is_empty() || raw_id.len() > 512 {
+        if raw_id.trim().is_empty() || raw_id.len() > 512 {
+            return String::new();
+        }
+        // OpenCode prefixes projected tool IDs with the child session ID.
+        // Never authorize one with missing or contradictory ownership.
+        if let Some((source, _)) = raw_id.split_once(':')
+            && (source.starts_with("ses_") || self.children.contains_key(source))
+            && source != agent
+        {
             return String::new();
         }
         let id = format!("{agent}/{raw_id}");
         let tool = self.tools.entry(id.clone()).or_default();
+        if tool.finished {
+            return String::new();
+        }
         for (field, key) in [
             (&mut tool.name, "name"),
             (&mut tool.kind, "kind"),
@@ -674,6 +865,7 @@ impl<'a> Feed<'a> {
             return;
         }
         let tool = self.tools.get_mut(&id).unwrap();
+        tool.finished = state != "in_progress";
         let since = *tool.since.get_or_insert_with(Instant::now);
         let tool = &self.tools[&id];
         let input = &tool.input;
@@ -771,6 +963,35 @@ impl<'a> Feed<'a> {
         self.row(row);
     }
 
+    // No decision can authorize a call that already ended.
+    fn expire_finished(&mut self, pending: &mut Approvals<Permission>) {
+        let before = pending.pending.len();
+        if before > 0 {
+            pending.cancel(
+                |request| self.tools.get(&request.tool).is_some_and(|t| t.finished),
+                self.emit,
+            );
+            self.incomplete_permission |= pending.pending.len() < before;
+        }
+    }
+
+    // ACP can return a successful end_turn even after an RPC error. Do
+    // not let that response advance a checklist or a queued follow-up.
+    async fn invalid_permission(
+        &mut self,
+        pipe: &mut Pipe,
+        id: &Value,
+        pending: &mut Approvals<Permission>,
+    ) -> Result<()> {
+        pending.seen.insert(id.to_string());
+        self.incomplete_permission = true;
+        (self.emit)(Signal::Denied);
+        (self.emit)(Signal::Status(
+            "Declined an invalid or expired OpenCode permission".into(),
+        ));
+        refuse(pipe, id).await
+    }
+
     /// Every request is answered once. Requests Mark cannot describe exactly
     /// are declined, and nothing is ever allowed for good.
     async fn request(
@@ -779,35 +1000,57 @@ impl<'a> Feed<'a> {
         p: &Value,
         id: &Value,
         pending: &mut Approvals<Permission>,
+        full_access: bool,
     ) -> Result<()> {
+        ensure!(
+            id.is_i64() || id.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 256),
+            "Malformed OpenCode permission ID"
+        );
+        if pending.seen.contains(&id.to_string()) {
+            return Ok(());
+        }
         let call = &p["toolCall"];
         let Some(agent) = self.actor(call) else {
-            return refuse(pipe, id).await;
+            return self.invalid_permission(pipe, id, pending).await;
         };
+        if !self.attached(&agent) {
+            return self.invalid_permission(pipe, id, pending).await;
+        }
         let tool = self.learn(call, agent.clone());
         if tool.is_empty() {
-            return refuse(pipe, id).await;
+            return self.invalid_permission(pipe, id, pending).await;
         }
+        let choices = array(&p["options"]);
         let choice = |kind: &str| {
-            array(&p["options"])
-                .iter()
-                .find(|o| o["kind"] == kind)
-                .and_then(|o| o["optionId"].as_str())
-                .map(str::to_owned)
+            let mut matching = choices.iter().filter(|o| o["kind"] == kind);
+            let id = matching.next()?["optionId"].as_str()?;
+            // ACP replies identify the option by ID alone. An ambiguous
+            // one-time option could also be an account-wide grant.
+            (!id.is_empty()
+                && matching.next().is_none()
+                && choices.iter().filter(|o| o["optionId"] == id).count() == 1)
+                .then(|| id.to_owned())
         };
         let Some(reject) = choice("reject_once") else {
-            return refuse(pipe, id).await;
+            return self.invalid_permission(pipe, id, pending).await;
         };
         let known = &self.tools[&tool];
         let input = &known.input;
-        let paths: Vec<_> = array(&call["locations"])
+        let locations = array(&call["locations"]);
+        let paths: Vec<_> = locations
             .iter()
             .filter_map(|l| l["path"].as_str())
             .collect();
         let inside = !paths.is_empty()
-            && paths
-                .iter()
-                .all(|p| Path::new(p).starts_with(self.cwd) && !p.contains("/../"));
+            && paths.len() == locations.len()
+            && paths.iter().all(|p| {
+                Path::new(p).strip_prefix(self.cwd).is_ok_and(|relative| {
+                    !relative.as_os_str().is_empty()
+                        && relative.components().all(|component| {
+                            matches!(component, std::path::Component::Normal(name) if name != ".git")
+                        })
+                })
+            });
         let near = || {
             paths
                 .iter()
@@ -835,10 +1078,12 @@ impl<'a> Feed<'a> {
             )),
             _ => None,
         }
-        .filter(|(_, detail)| !detail.trim().is_empty() && detail.len() <= 1500);
+        .filter(|(_, detail)| !detail.trim().is_empty() && (full_access || detail.len() <= 1500));
         let (Some((question, detail)), Some(allow)) = (question, choice("allow_once")) else {
             let name = label(&known.name);
+            pending.seen.insert(id.to_string());
             self.declined.insert(tool.clone());
+            (self.emit)(Signal::Denied);
             (self.emit)(Signal::Status(format!(
                 "Declined an unsupported request · {name}"
             )));
@@ -851,6 +1096,19 @@ impl<'a> Feed<'a> {
             .answer(pipe, false)
             .await;
         };
+        let permission = Permission {
+            id: id.clone(),
+            tool,
+            allow,
+            reject,
+        };
+        if full_access {
+            // Some sessions can still send an ACP request despite the process
+            // rules. Never select a persistent grant or answer a question.
+            pending.seen.insert(id.to_string());
+            self.decided(&permission.tool, true);
+            return permission.answer(pipe, true).await;
+        }
         let who = self
             .children
             .get(&agent)
@@ -860,18 +1118,13 @@ impl<'a> Feed<'a> {
             agent,
             id.to_string(),
             format!("{who}{question}\n{detail}"),
-            Permission {
-                id: id.clone(),
-                tool,
-                allow,
-                reject,
-            },
+            permission,
             self.emit,
         )
     }
 
-    /// ACP only guarantees that child notifications stop when this prompt
-    /// returns. A successful parent response cannot certify a child outcome.
+    /// A successful parent response cannot certify a child outcome. End
+    /// observation only for children whose own terminal event is missing.
     fn finish(&mut self, usage: &Value, completed: bool) {
         if completed {
             let answer = self.final_message.take();
@@ -884,9 +1137,12 @@ impl<'a> Feed<'a> {
             {
                 self.settle(&agent);
             }
-            for id in self.children.keys() {
+            for (id, child) in &self.children {
+                if !child.live() {
+                    continue;
+                }
                 self.row(Activity {
-                    key: format!("agent/{id}"),
+                    key: child.key(id),
                     kind: "subagent".into(),
                     actor: id.clone(),
                     status: "ended".into(),

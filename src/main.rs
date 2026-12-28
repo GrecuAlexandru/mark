@@ -10,6 +10,7 @@ mod http;
 mod icons;
 mod meter;
 mod preview;
+mod privacy;
 mod project;
 mod projects;
 mod revision;
@@ -135,6 +136,10 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let desktop = !smoke && !ui_smoke && !list && verify.is_none();
+    if desktop && !explicit {
+        profile = projects::implicit_profile(profile);
+    }
+    let mut reopened = None;
     // Never auto-load a profile supplied by a newly selected repository.
     if desktop && (!explicit && profile.is_none() || folder.is_some()) {
         let saved = projects::list()?;
@@ -144,11 +149,16 @@ fn main() -> Result<()> {
                 |root| root == &e.root,
             )
         }) {
+            if last.profile.is_some() {
+                reopened = Some(last.open()?);
+            }
             profile = last.profile.clone().or(profile);
             folder = Some(last.root.clone());
         }
     }
-    let mut project = if let Some(file) = profile.as_ref() {
+    let mut project = if let Some(project) = reopened {
+        project
+    } else if let Some(file) = profile.as_ref() {
         let project = Project::load(file)?;
         if let Some(root) = &folder {
             ensure!(
@@ -269,14 +279,19 @@ fn main() -> Result<()> {
                 | Event::Subscriptions(..)
                 | Event::Workspace { .. }
                 | Event::Replies(_)
+                | Event::GoalCommitted(..)
+                | Event::GoalHistory(..)
+                | Event::GoalDrafts(_)
                 | Event::Unsent(..)
                 | Event::Names(_)
                 | Event::Restored(..)
                 | Event::Flow(..)
+                | Event::Evicted(_)
                 | Event::Results(..)
                 | Event::Diff(..)
                 | Event::Evidence(..)
                 | Event::Checkout(..)
+                | Event::Submitted(..)
                 | Event::Saved(..) => {
                     continue;
                 }

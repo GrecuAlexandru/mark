@@ -6,6 +6,11 @@ impl Desk {
         self.project.items[self.index].is_chat()
     }
     pub(super) fn new_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Err(error) = self.project.verify_checkout() {
+            self.agents.error = Some(error.to_string());
+            cx.notify();
+            return;
+        }
         let provider = self
             .agents
             .panels
@@ -19,9 +24,16 @@ impl Desk {
             .enumerate()
             .rev()
             .find(|(i, item)| {
-                item.is_chat()
+                self.loaded
+                    && item.is_chat()
                     && !self.chat_titles.contains_key(i)
                     && !self.names.contains_key(i)
+                    && !self.goal_drafts.contains_key(i)
+                    && self
+                        .agents
+                        .unsent
+                        .get(i)
+                        .is_none_or(|s| s.trim().is_empty())
                     && self.agents.status(*i).is_none()
                     && self.agents.panels.get(i).is_none_or(|p| p.goal.is_none())
                     && self.briefs.get(i).is_none_or(|s| s.trim().is_empty())
@@ -49,7 +61,11 @@ impl Desk {
     }
 
     pub(super) fn submit_first(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.loaded || self.has_task() || self.agents.confirm.is_some() {
+        if !self.loaded
+            || self.submitting.contains(&self.index)
+            || self.has_task()
+            || self.agents.confirm.is_some()
+        {
             return;
         }
         let text = self.brief.read(cx).value().to_string();
@@ -65,6 +81,9 @@ impl Desk {
             return;
         };
         if self.command(action, cx) {
+            if self.is_chat() {
+                self.submitting.insert(self.index);
+            }
             self.focus.focus(window, cx);
         }
     }
@@ -130,6 +149,21 @@ initial="signal"
     cx.update_window(handle.into(), |_, window, cx| {
         // A starter fills the empty field. It never sends anything.
         menu_pick("compose-menu", 4, window, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let mut created = false;
+    let mut starter = false;
+    while let Ok(msg) = requests.try_recv() {
+        match msg {
+            Request::AddChat(1, _) => created = true,
+            Request::Brief(1, text) if !text.is_empty() => starter = true,
+            Request::Flow(..) | Request::ModelFlow(..) => panic!("A starter may only save a draft"),
+            _ => {}
+        }
+    }
+    assert!(created && starter);
+    cx.update_window(handle.into(), |_, window, cx| {
         window.press("ctrl-a", cx);
         window.input("Check the keyboard flow.", cx);
         window.press("shift-enter", cx);
@@ -137,16 +171,15 @@ initial="signal"
     })
     .unwrap();
     cx.run_until_parked();
-    let mut created = false;
     while let Ok(msg) = requests.try_recv() {
         assert!(!matches!(msg, Request::Flow(..)));
-        if matches!(msg, Request::AddChat(1, _)) {
-            created = true;
-        }
     }
-    assert!(created);
-    cx.update_window(handle.into(), |_, window, cx| window.press("enter", cx))
-        .unwrap();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.press("enter", cx);
+        window.press("ctrl-l", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
     cx.run_until_parked();
     let mut prompts = vec![];
     while let Ok(msg) = requests.try_recv() {
@@ -157,5 +190,36 @@ initial="signal"
     assert_eq!(
         prompts,
         ["Check the keyboard flow.\nExplain before editing."]
+    );
+    let original = prompts.remove(0);
+    // A worker rejection unlocks the exact draft without a second send.
+    events
+        .try_send(Event::Submitted(1, original.clone(), false))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.press("ctrl-l", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(
+        std::iter::from_fn(|| requests.try_recv().ok())
+            .any(|r| matches!(r,Request::Flow(1,Action::Chat(_,ref t)) if t==&original))
+    );
+    events
+        .try_send(Event::Submitted(1, original, true))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.press("ctrl-l", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(
+        !std::iter::from_fn(|| requests.try_recv().ok()).any(|r| matches!(r, Request::Flow(..)))
     );
 }

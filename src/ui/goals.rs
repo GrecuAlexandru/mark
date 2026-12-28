@@ -1,6 +1,7 @@
 //! Goal editing is a reading-column view like history search. The action
 //! that can start work always states its limit and needs an explicit click.
 use super::*;
+mod saved;
 use crate::engine::goals::{Edit, Goal, State as GoalState};
 
 pub(super) struct Editor {
@@ -11,6 +12,7 @@ pub(super) struct Editor {
     creating_for: Option<String>,
     confirm_cancel: bool,
     error: Option<String>,
+    earlier: saved::Earlier,
 }
 
 impl Desk {
@@ -48,7 +50,7 @@ impl Desk {
         }
         self.finder = None;
         self.git = None;
-        self.extensions = Default::default();
+        self.extensions.close_menu();
         self.agents.confirm = None;
         self.goal_editor = Some(Editor {
             field,
@@ -58,7 +60,9 @@ impl Desk {
             creating_for: None,
             confirm_cancel: false,
             error: None,
+            earlier: Default::default(),
         });
+        self.restore_goal_draft(provider, window, cx);
         cx.notify();
     }
 
@@ -69,35 +73,34 @@ impl Desk {
     }
 
     pub(super) fn goal_link(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        let g = self.goal()?;
-        if self.view_only() || g.state.finished() {
+        if self.view_only() {
             return None;
         }
-        let label = if self.agents.panels.get(&self.index)?.goal_running {
-            "Running"
+        let (summary, label, color) = if let Some(g) = self.goal().filter(|g| !g.state.finished()) {
+            let label = if self.agents.panels.get(&self.index)?.goal_running {
+                "Running"
+            } else {
+                g.state.label()
+            };
+            (
+                g.outcome.clone(),
+                label,
+                if g.state == GoalState::Blocked {
+                    AMBER
+                } else {
+                    MUTED
+                },
+            )
         } else {
-            g.state.label()
+            (self.draft_outcome()?, "Draft goal", MUTED)
         };
         Some(
             item("open-goal", "Open goal", false)
                 .test_support()
                 .px_1()
                 .child(icon(IconName::ListChecks, 14., MUTED))
-                .child(
-                    text(g.outcome.clone(), UI, BODY)
-                        .min_w_0()
-                        .flex_1()
-                        .truncate(),
-                )
-                .child(text(
-                    label,
-                    META,
-                    if g.state == GoalState::Blocked {
-                        AMBER
-                    } else {
-                        MUTED
-                    },
-                ))
+                .child(text(summary, UI, BODY).min_w_0().flex_1().truncate())
+                .child(text(label, META, color))
                 .child(icon(IconName::ChevronRight, 12., MUTED))
                 .on_click(cx.listener(|this, _, window, cx| this.open_goal(window, cx)))
                 .into_any_element(),
@@ -132,13 +135,15 @@ impl Desk {
             token_budget: editor.budget,
             native: editor.native,
         };
-        editor.field.update(cx, |f, cx| f.set_value("", window, cx));
         self.focus.focus(window, cx);
         self.send_goal(edit, cx);
     }
 
     pub(super) fn goal_view(&self, cx: &Context<Self>) -> Div {
         let editor = self.goal_editor.as_ref().unwrap();
+        if editor.earlier.visible() {
+            return self.earlier_goals(editor, cx);
+        }
         let goal = self
             .goal()
             .filter(|g| editor.creating_for.as_ref() != Some(&g.id));
@@ -146,6 +151,18 @@ impl Desk {
             row()
                 .child(heading(if goal.is_some() { "Goal" } else { "New goal" }))
                 .child(div().flex_1())
+                .when(editor.earlier.available(), |r| {
+                    r.child(
+                        action("earlier-goals", "Earlier goals")
+                            .ghost()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(editor) = &mut this.goal_editor {
+                                    editor.earlier.show();
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                })
                 .child(
                     tool("close-goal", IconName::X, "Back to conversation  Esc")
                         .on_click(cx.listener(|this, _, window, cx| this.close_goal(window, cx))),
@@ -175,6 +192,7 @@ impl Desk {
                                     5 => 8,
                                     _ => 1,
                                 };
+                                this.save_goal_draft(cx);
                                 cx.notify();
                             }
                         })),
@@ -191,6 +209,7 @@ impl Desk {
                                     50_000 => 100_000,
                                     _ => 10_000,
                                 };
+                                this.save_goal_draft(cx);
                                 cx.notify();
                             }
                         })),
@@ -216,6 +235,7 @@ impl Desk {
                     .on_click(cx.listener(|this, _, _, cx| {
                         if let Some(e) = this.goal_editor.as_mut() {
                             e.native = !e.native;
+                            this.save_goal_draft(cx);
                             cx.notify();
                         }
                     })),
@@ -224,7 +244,7 @@ impl Desk {
             content = content.child(text("Put the outcome on the first line. Add one verifiable milestone per line below it.", UI, BODY))
                 .child(field).child(limits)
                 .child(caption(if editor.native { "Codex manages continuation. Saving here starts no turns." } else {
-                    "Mark sends one step per turn. The budget is checked between turns."
+                    "Mark sends one step per turn and stops at the reported budget."
                 }))
                 .child(row().justify_end().child(action("save-goal", "Save goal").primary()
                     .on_click(cx.listener(|this, _, window, cx| this.save_goal(window, cx)))));
@@ -276,7 +296,7 @@ impl Desk {
         } else {
             "Mark checklist"
         };
-        let run = if g.max_turns == 1 {
+        let run = if g.max_turns == 1 || panel.unknown_owner.is_some() {
             "1 turn".into()
         } else {
             format!("{} turns", g.max_turns)
@@ -290,10 +310,10 @@ impl Desk {
         if g.turns > 0 {
             facts.push(agent::count_label(g.turns as usize, "turn"));
         }
-        if let Some(tokens) = g.tokens.filter(|n| *n > 0) {
+        if g.spent() > 0 {
             facts.push(format!(
                 "{} / {}k tokens",
-                insights::number(Some(tokens)),
+                insights::number(Some(g.spent())),
                 g.token_budget / 1000
             ));
         } else {
@@ -307,7 +327,16 @@ impl Desk {
             .gap_2()
             .child(title(g.outcome.clone()).line_height(px(23.)))
             .child(caption(facts.join("  ·  ")))
+            .when(g.extra_tokens > 0, |content| {
+                content.child(caption(format!(
+                    "Includes {} measured tokens after Codex paused its goal counter.",
+                    insights::number(Some(g.extra_tokens))
+                )))
+            })
             .child(text(g.checkpoint.clone(), UI, BODY).line_height(px(20.)))
+            .when(panel.replaces_goal, |r| {
+                r.child(text("Running this goal clears the completed goal in Codex and starts a fresh budget. Mark keeps the earlier goal and its evidence.", UI, AMBER).line_height(px(20.)))
+            })
             .when_some(g.blocker.clone(), |r, blocker| {
                 r.child(text(blocker, UI, AMBER))
             })
@@ -398,8 +427,10 @@ impl Desk {
                         && panel.pending.is_none()
                         && g.failures < 2
                         && (g.native || g.next_step().is_some())
-                        && g.tokens.unwrap_or_default() < g.token_budget;
-                    let label = if g.session.is_some() {
+                        && g.spent() < g.token_budget;
+                    let label = if panel.replaces_goal {
+                        "Replace and run"
+                    } else if g.session.is_some() {
                         "Resume goal"
                     } else {
                         "Run goal"
@@ -471,7 +502,7 @@ impl Desk {
                                 cx.notify();
                                 return;
                             }
-                            editor.field.update(cx, |f, cx| f.set_value("", window, cx));
+                            this.focus.focus(window, cx);
                             this.send_goal(Edit::Evidence(value), cx);
                         },
                     )),

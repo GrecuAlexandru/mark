@@ -1,3 +1,5 @@
+> **Archived checkpoint.** Local implementation continued after this handoff. See the [current guide](../README.md) and [protocol matrix](codex-local.md) for present behavior and verification. The instructions below are historical.
+
 # Finish Mark's local desktop implementation
 
 Act as lead engineer on this repository. Continue the existing implementation through a working Linux release. Treat the ten deliverables below as one goal. Use a persistent goal if available and keep a recoverable checklist in `target/mark-progress.md`. Record decisions, file ownership, test results, regressions, evidence and next steps at every milestone. Delegate parallel investigations, implementation, testing and a fresh independent review to subagents where supported. Reserve shared contracts for one integrator. Work through blockers independently and continue the other deliverables when a dependency is unavailable.

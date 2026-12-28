@@ -4,13 +4,12 @@ use anyhow::{Context, Result, ensure};
 use std::{
     collections::BTreeMap,
     fs::{DirBuilder, File, OpenOptions},
-    io::{BufRead, BufReader, Read, Write},
+    io::{Read, Write},
     os::{
         fd::AsRawFd,
-        unix::fs::{DirBuilderExt, OpenOptionsExt},
+        unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     },
     path::{Component, Path, PathBuf},
-    process::{Command, Stdio},
 };
 
 pub(crate) const LIMIT: usize = 64 * 1024 * 1024;
@@ -152,18 +151,39 @@ pub(crate) fn working(root: &Path, worktree: &Path) -> Result<Tree> {
         };
         let m = file.metadata()?;
         ensure!(
-            m.is_file(),
+            m.is_file() && m.nlink() == 1,
             "Refusing link, submodule or special file: {name}"
         );
-        total += m.len();
         ensure!(
-            total <= LIMIT as u64,
+            m.len() <= LIMIT as u64 - total,
             "Source exceeds preview limit of 64 MiB"
         );
-        let mut bytes = Vec::new();
-        file.take(m.len() + 1).read_to_end(&mut bytes)?;
+        total += m.len();
+        let mut bytes = Vec::with_capacity(m.len() as usize);
+        (&file).take(m.len() + 1).read_to_end(&mut bytes)?;
+        // A save can replace the inode or modify same-size contents in place
+        // while a report is being verified. Recheck the directory entry too.
+        let after = path.symlink_metadata()?;
         ensure!(
-            bytes.len() as u64 == m.len(),
+            bytes.len() as u64 == m.len()
+                && after.nlink() == 1
+                && (
+                    m.dev(),
+                    m.ino(),
+                    m.len(),
+                    m.mtime(),
+                    m.mtime_nsec(),
+                    m.ctime(),
+                    m.ctime_nsec()
+                ) == (
+                    after.dev(),
+                    after.ino(),
+                    after.len(),
+                    after.mtime(),
+                    after.mtime_nsec(),
+                    after.ctime(),
+                    after.ctime_nsec()
+                ),
             "Source changed while reading"
         );
         ensure!(
@@ -180,50 +200,25 @@ pub(crate) fn committed(root: &Path, revision: &str) -> Result<Tree> {
         "Expected a pinned commit"
     );
     let list = git(root, &["ls-tree", "-rz", revision])?;
-    let mut cmd = Command::new("git")
-        .current_dir(root)
-        .args(["cat-file", "--batch"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()?;
-    let read = || -> Result<Tree> {
-        let mut stdin = cmd.stdin.take().unwrap();
-        let mut out = BufReader::new(cmd.stdout.take().unwrap());
-        let mut tree = Tree::new();
-        let mut total = 0;
-        for row in list.split(|&b| b == 0).filter(|r| !r.is_empty()) {
-            let (meta, path) = std::str::from_utf8(row)?
-                .split_once('\t')
-                .context("Bad tree record")?;
-            if !allowed(path) {
-                continue;
-            }
-            let (mode, oid) = meta
-                .split_once(" blob ")
-                .context("Only regular file entries are supported")?;
-            ensure!(matches!(mode, "100644" | "100755"), "Refusing link: {path}");
-            writeln!(stdin, "{oid}")?;
-            let mut header = String::new();
-            out.read_line(&mut header)?;
-            let len = header
-                .trim()
-                .strip_prefix(&format!("{oid} blob "))
-                .context("Invalid git blob")?
-                .parse::<usize>()?;
-            ensure!(len <= LIMIT - total, "Source exceeds 64 MiB");
-            total += len;
-            let mut data = vec![0; len + 1];
-            out.read_exact(&mut data)?;
-            ensure!(data.pop() == Some(b'\n'), "Invalid git record");
-            tree.insert(path.to_owned(), (mode == "100755", data));
+    let mut objects = git::Objects::new(root)?;
+    let mut tree = Tree::new();
+    let mut remaining = LIMIT;
+    for row in list.split(|&b| b == 0).filter(|r| !r.is_empty()) {
+        let (meta, path) = std::str::from_utf8(row)?
+            .split_once('\t')
+            .context("Bad tree record")?;
+        if !allowed(path) {
+            continue;
         }
-        Ok(tree)
-    };
-    let mut read = read;
-    let tree = read();
-    let status = cmd.wait()?;
-    let tree = tree?;
-    ensure!(status.success(), "Could not read commit");
+        let (mode, oid) = meta
+            .split_once(" blob ")
+            .context("Only regular file entries are supported")?;
+        ensure!(matches!(mode, "100644" | "100755"), "Refusing link: {path}");
+        let data = objects.contents(oid, remaining)?;
+        remaining -= data.len();
+        tree.insert(path.to_owned(), (mode == "100755", data));
+    }
+    objects.finish()?;
     Ok(tree)
 }
 pub fn hash<'a>(files: impl Iterator<Item = (&'a str, bool, &'a [u8])>) -> String {

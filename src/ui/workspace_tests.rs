@@ -22,6 +22,7 @@ fn slot(view: Entity<Desk>, cx: &App) -> Slot {
     let p = view.read(cx).project.profile.as_ref().unwrap();
     Slot {
         entry: Entry {
+            checkout: None,
             name: p.name.clone(),
             root: p.root.clone(),
             profile: None,
@@ -125,7 +126,7 @@ fn switches_projects_preserving_the_agent_tree_and_isolating_the_catalog() {
         phase:Phase::Running,
         chat_title:Some("Keyboard navigation".into()),
         provider:Some(Provider::Codex), agent:"Codex · Astra · high".into(),can_steer:true,
-        choice:Some(crate::flow::Choice{provider:Provider::Codex,model:"gpt-6.2-astra".into(),effort:"high".into()}),
+        choice:Some(crate::flow::Choice{ login: None, provider:Provider::Codex,model:"gpt-6.2-astra".into(),effort:"high".into()}),
         metrics:Some(Box::new(metrics)), meter_at: Some(std::time::Instant::now()-Duration::from_millis(34500)),
         timeline: vec![
             line("u","","user","Check keyboard navigation in the menu and the dialog.",""),
@@ -381,7 +382,7 @@ fn switches_projects_preserving_the_agent_tree_and_isolating_the_catalog() {
         w.press("right",cx);
         w.press("escape",cx);
         let desk=first.read(cx);
-        let request=desk.model_request(Action::Chat(Provider::Codex,"Local fixture".into()));
+        let request=desk.model_request(Action::Chat(Provider::Codex,"Local fixture".into()),cx);
         assert!(matches!(request,Request::ModelFlow(i,c,Action::Chat(..)) if i==desk.index && c.model=="gpt-6.2-astra" && c.effort=="high"));
         w.press("ctrl-m",cx);
         assert!(w.try_find("model-menu").is_some());
@@ -450,7 +451,7 @@ fn closing_flushes_all_projects_and_releases_their_writers() {
     let key = "MARK_PROJECT_TEST_CHILD";
     if std::env::var_os(key).is_none() {
         let dir = tempfile::tempdir().unwrap();
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
+        let status = std::process::Command::new(crate::tests::TEST_BINARY)
             .args([
                 "--exact",
                 "ui::workspace::tests::closing_flushes_all_projects_and_releases_their_writers",
@@ -472,6 +473,13 @@ fn closing_flushes_all_projects_and_releases_their_writers() {
         crate::tests::init(root).unwrap();
     }
     let mut project = Project::folder(&roots[0]).unwrap();
+    // Simulate process loss before the background worker reaches schema
+    // creation. A later desktop launch can finish initializing both ledgers.
+    Engine::restore_chats(&mut project).unwrap();
+    drop(Engine::reserve(&project).unwrap());
+    assert!(projects::saved_chats(&roots[0]).unwrap().is_empty());
+    Engine::restore_chats(&mut project).unwrap();
+    assert!(project.items.is_empty());
     let index = project
         .push_chat(format!("@chat-{}", uuid::Uuid::new_v4()))
         .unwrap();
@@ -523,6 +531,48 @@ fn closing_flushes_all_projects_and_releases_their_writers() {
     primary
         .send(Request::Brief(index, "Unsent in first".into()))
         .unwrap();
+    // While the second desk is visible the first checkout is replaced.
+    // Opening its old controller keeps Stop reachable, but cannot create
+    // a chat in either the old desk or the unrelated active project.
+    let before = cx.update(|cx| {
+        host.read(cx)
+            .slots
+            .iter()
+            .map(|s| s.desk.as_ref().unwrap().read(cx).project.items.len())
+            .collect::<Vec<_>>()
+    });
+    let original = temp.path().join("original");
+    std::fs::rename(&roots[0], &original).unwrap();
+    std::fs::create_dir(&roots[0]).unwrap();
+    crate::tests::init(&roots[0]).unwrap();
+    cx.update_window(handle.into(), |_, w, cx| {
+        host.update(cx, |this, cx| {
+            let first = this
+                .slots
+                .iter()
+                .find(|s| s.entry.root == roots[0])
+                .unwrap()
+                .entry
+                .clone();
+            this.create_chat(first, w, cx);
+            assert!(
+                this.error
+                    .as_ref()
+                    .is_some_and(|s| s.contains("previous checkout"))
+            );
+            assert_eq!(this.current.read(cx).project.name(), "first");
+            assert_eq!(
+                before,
+                this.slots
+                    .iter()
+                    .map(|s| s.desk.as_ref().unwrap().read(cx).project.items.len())
+                    .collect::<Vec<_>>()
+            );
+        });
+    })
+    .unwrap();
+    std::fs::rename(&roots[0], temp.path().join("replacement")).unwrap();
+    std::fs::rename(original, &roots[0]).unwrap();
     shutdown(&primary, &workers).unwrap();
     thread.join().unwrap();
     assert_eq!(projects::list().unwrap().len(), 2);

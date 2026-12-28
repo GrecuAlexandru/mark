@@ -28,6 +28,7 @@ pub(super) struct Agent {
     task: String,
     pub(super) turn: Option<String>,
     pub(super) direct: bool,
+    metadata_checked: bool,
     ended: HashSet<String>,
     closed: bool,
     status: String,
@@ -56,6 +57,10 @@ pub(super) struct Feed<'a> {
     pub(super) emit: Sink<'a>,
     pub(super) children: HashMap<String, Agent>,
     pub(super) pending: Approvals<Approval>,
+    pub(super) declined: bool,
+    read_only: bool,
+    full_access: bool,
+    provider: &'static str,
     mcp: Option<&'a (String, String)>,
     orphans: HashMap<String, Orphan>,
     descendants: HashMap<String, Lineage>,
@@ -80,6 +85,10 @@ impl<'a> Feed<'a> {
             emit,
             children: HashMap::new(),
             pending: Approvals::new(),
+            declined: false,
+            read_only: t.options.read_only,
+            full_access: t.options.full_access(),
+            provider: model_provider(t),
             mcp: t.options.mcp.as_ref(),
             orphans: HashMap::new(),
             descendants: HashMap::new(),
@@ -151,9 +160,11 @@ impl<'a> Feed<'a> {
         let question = if mcp {
             let meta = &p["_meta"];
             let schema = &p["requestedSchema"];
-            let trusted = active
+            let trusted = !self.read_only
+                && active
                 && thread == self.root
                 && p["environmentId"].is_null()
+                && local_scope(p, cwd, false)
                 && p["mode"] == "form"
                 && schema["type"] == "object"
                 && schema["properties"]
@@ -172,7 +183,7 @@ impl<'a> Feed<'a> {
                 (self.emit)(Signal::Status(
                     "Declined an unselected MCP tool or unsupported form".into(),
                 ));
-                return Ok(false);
+                return Ok(!active);
             }
             let (server, tool) = self.mcp.take().context("Missing selected MCP tool")?;
             format!("Allow {server} to run {tool} once?")
@@ -185,9 +196,10 @@ impl<'a> Feed<'a> {
                 "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
                     let command = string(&p["command"]);
                     let decisions = &p["availableDecisions"];
-                    let allowed = !command.is_empty()
-                        && command.len() <= 1500
-                        && (p["environmentId"].is_null() || p["environmentId"] == "local")
+                    let allowed = !self.read_only
+                        && !command.is_empty()
+                        && (self.full_access || command.len() <= 1500)
+                        && local_scope(p, cwd, false)
                         && method == "item/commandExecution/requestApproval"
                         && p["networkApprovalContext"].is_null()
                         && p["additionalPermissions"].is_null()
@@ -202,9 +214,11 @@ impl<'a> Feed<'a> {
                     if !allowed {
                         pipe.send(ticket.response(false)).await?;
                         self.pending.seen.insert(key);
-                        (self.emit)(Signal::Status(
-                            "Declined an unsupported command or extended write request".into(),
-                        ));
+                        (self.emit)(Signal::Status(if self.read_only {
+                            "Declined tool access during read-only visual review".into()
+                        } else {
+                            "Declined an unsupported command or extended write request".into()
+                        }));
                         return Ok(false);
                     }
                     let who = self
@@ -229,14 +243,23 @@ impl<'a> Feed<'a> {
                 _ => {
                     unsupported(pipe, id).await?;
                     self.pending.seen.insert(key);
-                    (self.emit)(Signal::Status(format!(
-                        "Unsupported Codex request · {}",
-                        label(method)
-                    )));
+                    (self.emit)(Signal::Status(
+                        "Declined an unsupported Codex request".into(),
+                    ));
                     return Ok(false);
                 }
             }
         };
+        if self.full_access {
+            self.pending.seen.insert(key);
+            pipe.send(ticket.response(true)).await?;
+            (self.emit)(Signal::Status(if mcp {
+                "Allowed the selected local tool for this message".into()
+            } else {
+                "Allowed local command".into()
+            }));
+            return Ok(true);
+        }
         let actor = if thread == self.root {
             String::new()
         } else {
@@ -250,6 +273,7 @@ impl<'a> Feed<'a> {
     pub(super) fn register(&mut self, parent: &str, id: &str, name: &str, task: &str) {
         if id == self.root
             || self.rejected.contains(id)
+            || self.rejected.contains(parent)
             || self
                 .descendants
                 .get(id)
@@ -265,6 +289,7 @@ impl<'a> Feed<'a> {
             task: String::new(),
             turn: None,
             direct: false,
+            metadata_checked: false,
             closed: false,
             status: "running".into(),
             ended: HashSet::new(),
@@ -296,7 +321,32 @@ impl<'a> Feed<'a> {
         }
     }
 
-    pub(super) fn metadata(&mut self, t: &Value, cwd: &Path) {
+    // An unrecognized foreign branch can be ignored. If a valid spawn
+    // already admitted it, stop reading the stream immediately and retain
+    // all turn IDs so Runtime::finish can interrupt surviving descendants.
+    fn reject_branch(&mut self, id: &str) -> Result<()> {
+        ensure!(
+            !self.children.contains_key(id),
+            "Codex returned conflicting subagent metadata. Check the local checkout before resuming."
+        );
+        let mut branch = vec![id.to_owned()];
+        while let Some(id) = branch.pop() {
+            if !self.rejected.insert(id.clone()) {
+                continue;
+            }
+            branch.extend(
+                self.descendants
+                    .iter()
+                    .filter(|(_, child)| child.parent == id)
+                    .map(|(key, _)| key.clone()),
+            );
+            self.orphans.remove(&id);
+            self.descendants.remove(&id);
+        }
+        Ok(())
+    }
+
+    pub(super) fn metadata(&mut self, t: &Value, cwd: &Path) -> Result<()> {
         let source = &t["source"];
         let spawn = &source.get("subagent").unwrap_or(&source["subAgent"])["thread_spawn"];
         let parent = t["parentThreadId"]
@@ -304,10 +354,11 @@ impl<'a> Feed<'a> {
             .unwrap_or_else(|| string(&spawn["parent_thread_id"]));
         let id = string(&t["id"]);
         if id == self.root || !identifier(id) {
-            return;
+            return Ok(());
         }
         let depth = spawn["depth"].as_u64();
-        if !identifier(parent)
+        if self.read_only
+            || !identifier(parent)
             || id == parent
             || self.rejected.contains(parent)
             || self.rejected.contains(id)
@@ -326,19 +377,15 @@ impl<'a> Feed<'a> {
                 .as_str()
                 .is_some_and(|s| s != parent)
             || !t["cwd"].as_str().is_some_and(|s| Path::new(s) == cwd)
-            || t["modelProvider"].as_str().is_some_and(|s| s != "openai")
+            || !local_scope(t, cwd, false)
+            || t["modelProvider"]
+                .as_str()
+                .is_some_and(|s| s != self.provider)
             || matches!(source, Value::Object(_)) && spawn.is_null()
         {
             // A foreign workspace or conflicting ancestry can never become
             // eligible merely by repeating an otherwise plausible turn ID.
-            self.orphans.remove(id);
-            self.descendants.remove(id);
-            self.rejected.insert(id.into());
-            self.state(id, "ended", "");
-            if let Some(agent) = self.children.get_mut(id) {
-                agent.closed = true;
-            }
-            return;
+            return self.reject_branch(id);
         }
         let metadata = Lineage {
             parent: parent.into(),
@@ -359,9 +406,10 @@ impl<'a> Feed<'a> {
             if self.descendants.len() < 16 {
                 self.descendants.insert(id.into(), metadata);
             }
-            return;
+            return Ok(());
         }
         self.attach(id, metadata);
+        Ok(())
     }
 
     fn attach_descendants(&mut self, parent: &str) {
@@ -384,11 +432,14 @@ impl<'a> Feed<'a> {
         if let Some(agent) = self.children.get_mut(id)
             && agent.parent == metadata.parent
             && !agent.closed
-            && let Some(direct) = metadata.direct
-            && agent.direct != direct
         {
-            agent.direct = direct;
-            self.report(id, "");
+            agent.metadata_checked = true;
+            if let Some(direct) = metadata.direct
+                && agent.direct != direct
+            {
+                agent.direct = direct;
+                self.report(id, "");
+            }
         }
     }
 
@@ -412,6 +463,34 @@ impl<'a> Feed<'a> {
         };
         self.scope(id, &mut row);
         (self.emit)(Signal::Activity(row));
+    }
+
+    // agentsStates and subAgentActivity have no receiver turn ID. Their
+    // last-known status can arrive after a subsequent turn has started.
+    // Keep unbound reports on the sender instead of invalidating a live
+    // receiver or rewriting the result of a specific completed turn.
+    pub(super) fn aggregate(&mut self, id: &str, status: &str, text: &str) -> bool {
+        let Some(agent) = self.children.get(id) else {
+            return false;
+        };
+        if agent.closed || agent.turn.is_some() {
+            return false;
+        }
+        if !agent.ended.is_empty() {
+            if agent.ended.len() == 1
+                && status == "done"
+                && agent.status.split(" · ").next() == Some(status)
+                && !text.is_empty()
+            {
+                // A sole completed child can also have its result delivered
+                // by the parent. Retain the qualified status and duration.
+                self.report(id, text);
+                return true;
+            }
+            return false;
+        }
+        self.state(id, status, text);
+        true
     }
 
     pub(super) fn state(&mut self, id: &str, status: &str, text: &str) {
@@ -462,8 +541,9 @@ impl<'a> Feed<'a> {
         }
     }
 
-    // An unexpected child can precede its parent's spawn item. Request a
-    // metadata-only read when its explicit root correlation permits recovery.
+    // The app server can deliver a child's first turn without thread/started,
+    // even after a confirmed spawn. Read metadata once to get its name and
+    // input capability. Never load a child transcript just to inspect it.
     fn begin_child(&mut self, id: &str, started: &Value, root_turn: &str) -> bool {
         let key = string(&started["id"]);
         if !identifier(key)
@@ -480,8 +560,10 @@ impl<'a> Feed<'a> {
             if !a.closed && a.turn.is_none() && !a.ended.contains(key) {
                 a.turn = Some(key.into());
                 a.status = "running".into();
+                let lookup = !std::mem::replace(&mut a.metadata_checked, true);
                 self.report(id, "");
                 self.attach_descendants(id);
+                return lookup;
             }
         } else if started["rootTurnId"] == root_turn
             && !self.orphans.contains_key(id)
@@ -510,7 +592,17 @@ impl<'a> Feed<'a> {
     ) -> Result<bool> {
         let id = string(&p["threadId"]);
         match method {
-            "thread/started" => self.metadata(&p["thread"], cwd),
+            "thread/started" if p["thread"]["id"] == self.root => {
+                let root = &p["thread"];
+                ensure!(
+                    local_scope(root, cwd, self.read_only)
+                        && root
+                            .get("cwd")
+                            .is_none_or(|v| v.as_str().is_some_and(|s| Path::new(s) == cwd)),
+                    "Codex changed the local checkout. Check the conversation before resuming."
+                );
+            }
+            "thread/started" => self.metadata(&p["thread"], cwd)?,
             "turn/started" => return Ok(self.begin_child(id, &p["turn"], turn)),
             "turn/completed" => {
                 let state = match string(&p["turn"]["status"]) {

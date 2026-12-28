@@ -4255,6 +4255,7 @@ dependencies = [
  "jiff 0.2.46",
  "ksni",
  "libc",
+ "notify",
  "regex",
  "resvg",
  "rusqlite",

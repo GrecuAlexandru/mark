@@ -157,7 +157,7 @@ impl Desk {
                                         .into_iter()
                                         .find(|c| c.id == agent)
                                 })
-                                .map_or_else(|| agent.clone(), |c| c.name.to_owned())
+                                .map_or_else(|| agent.clone(), |c| c.label())
                         },
                         INK,
                     )
@@ -275,13 +275,16 @@ impl Desk {
                 ));
         }
         if panel.is_some_and(|p| p.can_compact) {
-            menu = menu.item(entry(
-                "Compact context…",
-                IconName::Layers,
-                |this, window, cx| {
-                    this.ask(agent::Confirm::Compact, window, cx);
-                },
-            ));
+            menu = menu.item(entry("Compact now", IconName::Layers, |this, _, cx| {
+                if this
+                    .agents
+                    .panels
+                    .get(&this.index)
+                    .is_some_and(|p| p.can_compact)
+                {
+                    this.command(Action::Compact, cx);
+                }
+            }));
         }
         if let Some(path) = panel.and_then(|p| p.workspace.clone()) {
             menu = menu.item(

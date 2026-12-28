@@ -37,6 +37,8 @@ def configure():
     state[p["configId"]]=p["value"]; reply(r, configOptions=options())
 assert sys.argv[-2:]==["opencode","acp"]
 r=expect("initialize")
+assert r["params"]["clientCapabilities"]["session"]["compaction"]=={}
+assert r["params"]["clientCapabilities"]["_meta"]["opencode/child-session-updates"] is True
 reply(r, protocolVersion=1, agentInfo=dict(name="OpenCode", version="2.6.7"))
 r=read()
 assert r["params"]["mcpServers"]==[]
@@ -97,7 +99,7 @@ async fn play_as(script: &str, allow: bool, edit: impl Fn(&mut Turn)) -> (Result
     (result.map(|_| ()), events.into_inner().unwrap())
 }
 async fn play(script: &str, allow: bool) -> (Result<()>, Vec<Signal>) {
-    play_as(script, allow, |_| {}).await
+    play_as(script, allow, |turn| turn.options.interactive = true).await
 }
 
 /// The rows a reader ends up with, the way the engine merges them.
@@ -284,6 +286,90 @@ fn nested_children_keep_their_own_ids_and_never_bill_the_parent() {
 }
 
 #[tokio::test]
+async fn full_access_auto_allows_only_scoped_operations_and_observes_native_compaction() {
+    let rules = config(true);
+    assert_eq!(rules["compaction"]["auto"], true);
+    assert_eq!(rules["permissions"][0]["effect"], "deny");
+    for action in [
+        "edit",
+        "read",
+        "glob",
+        "grep",
+        "shell",
+        "subagent",
+        "webfetch",
+        "websearch",
+        "external_directory",
+    ] {
+        assert!(
+            array(&rules["permissions"])
+                .iter()
+                .any(|r| r["action"] == action && r["effect"] == "allow")
+        );
+    }
+    assert!(
+        !array(&rules["permissions"])
+            .iter()
+            .any(|r| r["effect"] == "ask")
+    );
+    assert_eq!(rules["policies"], config(false)["policies"]);
+    let script = format!(
+        r#"{READY}
+assert ask(7, dict(toolCallId="a", name="shell", rawInput=dict(command="echo " + "x"*1700)))=="once"
+send(id=7,method="session/request_permission",params=dict(sessionId="ses_main",toolCall=dict(toolCallId="a",
+     name="shell",rawInput=dict(command="date"))))
+child={{"opencode/child-session":dict(id="tester",parentID="ses_main",title="Verify")}}
+assert ask(8,dict(toolCallId="b",_meta=child,name="edit",locations=[dict(path=os.getcwd()+"/source.ts")]))=="once"
+assert ask(9,dict(toolCallId="c",name="subagent",rawInput=dict(description="Test the source")))=="once"
+for _ in range(2):
+    update("compaction_update",compactionId="compact-a",status="completed")
+say("m1","Done")
+{END}"#
+    );
+    let (result, events) = play_as(&script, false, |_| {}).await;
+    result.unwrap();
+    assert!(!events.iter().any(|s| matches!(
+        s,
+        Signal::Denied | Signal::Approval(..) | Signal::Tickets(_)
+    )));
+    assert!(
+        events
+            .iter()
+            .any(|s| matches!(s,Signal::Usage(u) if u.compactions==Some(1)))
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|s| matches!(s,Signal::Usage(u) if u.compactions.is_some_and(|n|n>1)))
+    );
+    let refused = format!(
+        r#"{READY}
+assert ask(7,dict(toolCallId="a",name="question",rawInput=dict(command="pwd")))=="reject"
+assert ask(8,dict(toolCallId="b",name="edit",locations=[dict(path="/etc/hosts")]))=="reject"
+assert ask(9,dict(toolCallId="c",name="shell",rawInput=dict(command="pwd")),("always","reject"))=="reject"
+assert ask(10,dict(toolCallId="d",name="edit",locations=[dict(path=os.getcwd()+"/.git/config")]))=="reject"
+assert ask(11,dict(toolCallId="e",name="edit",locations=[dict(path=os.getcwd()+"/..")]))=="reject"
+assert ask(12,dict(toolCallId="f",name="edit",locations=[dict(path=os.getcwd()+"/main.rs"),dict()]))=="reject"
+send(id=13, method="session/request_permission", params=dict(sessionId="ses_main",
+     toolCall=dict(toolCallId="g",name="shell",rawInput=dict(command="pwd")),
+     options=[dict(optionId="yes",kind="allow_once"),dict(optionId="yes",kind="allow_always"),
+              dict(optionId="no",kind="reject_once")]))
+assert read()["result"]["outcome"]["optionId"]=="no"
+{END}"#
+    );
+    let (result, events) = play_as(&refused, true, |_| {}).await;
+    assert!(result.unwrap_err().to_string().contains("declined"));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|s| matches!(s, Signal::Denied))
+            .count(),
+        7
+    );
+    assert!(!events.iter().any(|s| matches!(s, Signal::Approval(..))));
+}
+
+#[tokio::test]
 async fn declining_does_not_authorize_another_turn_and_unknown_requests_are_never_shown() {
     let denied = format!(
         r#"{READY}
@@ -359,6 +445,24 @@ reply(prompt, stopReason="cancelled")"#
 
 #[tokio::test]
 async fn nothing_is_sent_with_another_session_model_or_version() {
+    for interactive in [true, false] {
+        let (result, events) = play_as("", true, |t| {
+            t.options.interactive = interactive;
+            t.options.read_only = true;
+        })
+        .await;
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("text coding sessions")
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, Signal::Session(_) | Signal::Approval(..)))
+        );
+    }
     // Billed by use. The client is not even asked.
     let (result, _) = play_as("", true, |t| t.model = "opencode/big-pickle".into()).await;
     assert!(result.unwrap_err().to_string().contains("billed by use"));
@@ -445,11 +549,40 @@ async fn a_signed_out_client_says_so() {
 }
 
 #[test]
-fn the_session_starts_closed_and_names_the_projects_instructions() {
-    let dir = tempfile::tempdir().unwrap();
-    let rules = config(dir.path());
+fn permission_changes_are_scoped_to_the_current_client_process() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path().join("home");
+    let state = tmp.path().join("conversation");
+    let settings = home.join(".config/opencode");
+    fs::create_dir_all(&settings)?;
+    let original = settings.join("opencode.json");
+    fs::write(&original, b"sentinel")?;
+    for full_access in [true, false] {
+        let mut command = Command::new("/usr/bin/bwrap");
+        prepare(&mut command, &home, &state, full_access)?;
+        let source = state.join("settings");
+        let process: Value = serde_json::from_slice(&fs::read(source.join("opencode.json"))?)?;
+        assert_eq!(process, config(full_access));
+        assert_eq!(fs::read(&original)?, b"sentinel");
+        let args: Vec<_> = command.as_std().get_args().collect();
+        assert!(args.windows(3).any(|window| {
+            window[0] == "--ro-bind"
+                && window[1] == source.as_os_str()
+                && window[2] == settings.as_os_str()
+        }));
+        assert!(command.as_std().get_envs().any(|(key, value)| {
+            key == "OPENCODE_DISABLE_PROJECT_CONFIG" && value.is_some_and(|v| v == "1")
+        }));
+    }
+    Ok(())
+}
+
+#[test]
+fn the_session_starts_closed_without_extra_project_instructions() {
+    let rules = config(false);
     assert_eq!(rules["share"], "disabled");
     assert_eq!(rules["instructions"], json!([]));
+    assert_eq!(rules["compaction"]["auto"], true);
     assert_eq!(
         rules["permissions"][0],
         json!({"action":"*","resource":"*","effect":"deny"})
@@ -467,14 +600,9 @@ fn the_session_starts_closed_and_names_the_projects_instructions() {
             "{tool}"
         );
     }
-    for source in ["plugin.use", "mcp.use"] {
+    for source in ["skill.use", "plugin.use", "mcp.use"] {
         assert_eq!(effect("policies", source).as_deref(), Some("deny"));
     }
-    std::fs::write(dir.path().join("AGENTS.md"), "Fixture").unwrap();
-    assert_eq!(
-        config(dir.path())["instructions"],
-        json!([dir.path().join("AGENTS.md")])
-    );
 }
 
 #[test]
@@ -491,4 +619,291 @@ fn the_allowance_is_read_only_when_it_is_complete() {
     );
     assert_eq!(limits[1].status, "rejected");
     assert!(allowance(&json!({"data":null})).is_empty());
+}
+
+#[tokio::test]
+async fn malformed_or_expired_acp_permission_disarms_continuation_even_after_end_turn() {
+    let script = format!(
+        r#"{READY}
+def permission(ident,call,options,session="ses_main"):
+    send(id=ident, method="session/request_permission", params=dict(sessionId=session,toolCall=call,options=options))
+    response=read()
+    assert response["id"]==ident and response["error"]["code"]==-32601
+yes=dict(optionId="yes",kind="allow_once")
+no=dict(optionId="no",kind="reject_once")
+request=dict(toolCallId="cmd",name="shell",rawInput=dict(command="echo hello"))
+permission(6,request,[yes,no],"another-session")
+permission(7,dict(request,_meta={{"opencode/child-session":dict(id="ses_main",parentID="ses_main")}}),[yes,no])
+permission(8,dict(request,toolCallId=""),[yes,no])
+permission(9,request,[yes,no,no])
+permission(10,request,[yes])
+call("old","shell","execute")
+tool("old","completed",content=[out("finished")])
+permission(11,dict(request,toolCallId="old"),[yes,no])
+say("m1","Incomplete")
+{END}"#
+    );
+    for interactive in [false, true] {
+        let (result, events) =
+            play_as(&script, true, |t| t.options.interactive = interactive).await;
+        assert!(result.unwrap_err().to_string().contains("declined"));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|s| matches!(s, Signal::Denied))
+                .count(),
+            5
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|s| matches!(s, Signal::Approval(..) | Signal::Answer(_)))
+        );
+    }
+}
+
+#[test]
+fn finished_acp_calls_revoke_pending_permissions_without_hiding_other_children() {
+    let events = Mutex::new(Vec::new());
+    let emit = |signal| events.lock().unwrap().push(signal);
+    let mut feed = Feed::new(Path::new("/project"), "root", &emit);
+    let mut pending = Approvals::new();
+    for agent in ["left", "right"] {
+        let permission = Permission {
+            id: json!(agent),
+            tool: format!("{agent}/cmd"),
+            allow: "once".into(),
+            reject: "no".into(),
+        };
+        pending
+            .ask_for(agent.into(), agent.into(), "Run?".into(), permission, &emit)
+            .unwrap();
+    }
+    let old_key = pending.pending.front().unwrap().0.clone();
+    feed.update(
+        &json!({"sessionUpdate":"tool_call_update","toolCallId":"cmd","status":"failed",
+        "_meta":{"opencode/child-session":{"id":"left","parentID":"root"}}}),
+    );
+    feed.expire_finished(&mut pending);
+    assert!(feed.incomplete_permission);
+    assert!(pending.resolve(&old_key, &emit).is_none());
+    assert_eq!(pending.pending.len(), 1);
+    assert_eq!(pending.pending.front().unwrap().2.tool, "right/cmd");
+    let events = events.into_inner().unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|s| matches!(s, Signal::Denied))
+            .count(),
+        1
+    );
+    assert!(events.iter().any(|s| matches!(s, Signal::Withdrawn)));
+}
+
+// Mirrors the 2.6.7 wire cases in packages/cli/test/acp/turn.test.ts.
+// The generic peers above still exercise the projected fallback.
+const CHILDREN: &str = r#"
+def metadata(id,parent="ses_main",depth=1):
+    return {"opencode/child-session":dict(id=id,parentID=parent,depth=depth,title="Check")}
+def child(meta,kind="status",root="ses_main",**data):
+    m=meta["opencode/child-session"]
+    send(method="opencode/session/child_update",params=dict(rootSessionId=root,childSessionId=m["id"],
+        parentSessionId=m["parentID"],depth=m["depth"],title=m["title"],type=kind,**data))
+def stream(meta,what,**data):
+    child(meta,"update",update=dict(sessionUpdate=what,_meta=meta,**data))
+def speak(meta,text):
+    stream(meta,"agent_message_chunk",messageId="shared",content=dict(type="text",text=text))
+left=metadata("ses_left")
+right=metadata("ses_right")
+inner=metadata("ses_inner","ses_left",2)
+for who in [left,right,inner]:
+    child(who,status="created")
+    child(who,status="running")
+"#;
+
+#[tokio::test]
+async fn native_child_events_keep_nested_outcomes_separate_from_root_and_siblings() {
+    let script = format!(
+        r#"{READY}{CHILDREN}
+say("shared","Root reply")
+for who in [left,right,inner]:
+    id=who["opencode/child-session"]["id"]
+    stream(who,"tool_call",toolCallId=id+":read",name="shell",kind="execute",status="pending")
+    stream(who,"tool_call_update",toolCallId=id+":read",status="in_progress",rawInput=dict(command="echo "+id))
+assert ask(7,dict(toolCallId="ses_inner:read",name="shell",_meta=inner,rawInput=dict(command="echo ses_inner")))=="once"
+stream(inner,"tool_call_update",toolCallId="ses_inner:read",status="completed",content=[out("child result")])
+stream(left,"tool_call_update",toolCallId="ses_left:read",status="completed",content=[out("other result")])
+stream(right,"tool_call_update",toolCallId="ses_right:read",status="failed",content=[out("stopped")])
+speak(left,"Left text")
+speak(right,"Right text")
+speak(inner,"Inner text")
+stream(inner,"usage_update",used=100000,size=120000)
+stream(inner,"compaction_update",status="completed",compactionId="child")
+child(inner,status="failed",error=dict(statusCode=429,message="HIDDEN failure"))
+child(inner,status="completed")
+child(inner,status="created")
+speak(inner,"HIDDEN late")
+child(right,status="interrupted")
+child(left,status="completed")
+child(left,status="running")
+child(left,"update",update=dict(sessionUpdate="agent_message_chunk",messageId="new",content=dict(type="text",text="Resumed")))
+child(left,status="completed")
+child(metadata("ses_unfinished"),status="created")
+child(metadata("ses_stale"),root="unrelated",status="created")
+{END}"#
+    );
+    for interactive in [false, true] {
+        let (result, events) =
+            play_as(&script, true, |t| t.options.interactive = interactive).await;
+        result.unwrap();
+        assert!(!format!("{events:?}").contains("HIDDEN"));
+        let list = rows(&events);
+        let row = |key: &str| list.iter().find(|r| r.key == key).unwrap();
+        assert_eq!(row("agent/ses_inner").parent, "ses_left");
+        assert_eq!(row("agent/ses_inner").status, "failed");
+        assert!(row("agent/ses_inner").text.contains("rate limit"));
+        assert_eq!(row("agent/ses_right").status, "interrupted");
+        assert_eq!(row("agent/ses_left").status, "done");
+        assert_eq!(row("agent/ses_left/1").status, "done");
+        assert_eq!(row("agent/ses_unfinished").status, "ended");
+        assert!(!list.iter().any(|r| r.actor == "ses_stale"));
+        assert_eq!(row("message/ses_left/new").text, "Resumed");
+        assert_eq!(row("message/ses_left/shared").text, "Left text");
+        assert_eq!(row("message/ses_right/shared").text, "Right text");
+        assert_eq!(row("message/ses_inner/shared").parent, "ses_left");
+        assert_eq!(row("tool/ses_inner/ses_inner:read").text, "child result");
+        assert_eq!(row("tool/ses_left/ses_left:read").text, "other result");
+        assert!(
+            events
+                .iter()
+                .any(|s| matches!(s,Signal::Answer(a) if a=="Root reply"))
+        );
+        assert!(!events.iter().any(
+            |s| matches!(s,Signal::Usage(u) if u.context_used.is_some() || u.compactions==Some(1))
+        ));
+        assert_eq!(
+            events.iter().any(
+                |s| matches!(s,Signal::Tickets(items) if items.iter().any(|(id,_)|id=="ses_inner"))
+            ),
+            interactive
+        );
+    }
+}
+
+#[tokio::test]
+async fn native_child_events_never_reparent_or_approve_stale_and_conflicting_calls() {
+    let script = format!(
+        r#"{READY}{CHILDREN}
+speak(metadata("ses_inner","ses_right",2),"HIDDEN reparent")
+speak(metadata("ses_inner","ses_left",1),"HIDDEN depth")
+speak(metadata("ses_main","ses_left",2),"HIDDEN root")
+child(left,"update",update=dict(sessionUpdate="agent_message_chunk",messageId="bad",_meta=right,content=dict(type="text",text="HIDDEN mismatch")))
+child(inner,status="completed")
+for request,actor,tool in [(8,inner,"ses_inner:late"),(9,left,"ses_inner:stolen"),(10,{{}},"ses_left:stripped")]:
+    send(id=request,method="session/request_permission",params=dict(sessionId="ses_main",
+        toolCall=dict(toolCallId=tool,_meta=actor,name="shell",rawInput=dict(command="echo x")),
+        options=[dict(optionId="once",kind="allow_once"),dict(optionId="reject",kind="reject_once")]))
+    response=read()
+    assert response["id"]==request and response["error"]["code"]==-32601
+say("reply","Incomplete")
+{END}"#
+    );
+    for interactive in [false, true] {
+        let (result, events) =
+            play_as(&script, true, |t| t.options.interactive = interactive).await;
+        assert!(result.unwrap_err().to_string().contains("declined"));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|s| matches!(s, Signal::Denied))
+                .count(),
+            3
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|s| matches!(s, Signal::Approval(..) | Signal::Answer(_)))
+        );
+        assert!(!format!("{events:?}").contains("HIDDEN"));
+    }
+}
+
+#[test]
+fn native_terminal_notification_withdraws_only_that_childs_tickets() {
+    let events = Mutex::new(Vec::new());
+    let emit = |signal| events.lock().unwrap().push(signal);
+    let mut feed = Feed::new(Path::new("/project"), "root", &emit);
+    let mut pending = Approvals::new();
+    for agent in ["left", "right"] {
+        let call = json!({"toolCallId":"test","name":"shell","_meta":{"opencode/child-session":{"id":agent,"parentID":"root"}}});
+        let actor = feed.actor(&call).unwrap();
+        let permission = Permission {
+            id: json!(agent),
+            tool: feed.learn(&call, actor),
+            allow: "allow".into(),
+            reject: "reject".into(),
+        };
+        pending
+            .ask_for(agent.into(), agent.into(), "Run?".into(), permission, &emit)
+            .unwrap();
+    }
+    feed.child_update(&json!({"rootSessionId":"root","childSessionId":"left","parentSessionId":"root","depth":1,"type":"status","status":"interrupted"}));
+    feed.expire_finished(&mut pending);
+    assert!(feed.incomplete_permission);
+    assert_eq!(pending.pending.len(), 1);
+    assert_eq!(pending.pending.front().unwrap().2.tool, "right/test");
+    assert!(
+        events
+            .into_inner()
+            .unwrap()
+            .iter()
+            .any(|s| matches!(s, Signal::Withdrawn))
+    );
+}
+
+#[tokio::test]
+async fn unlinked_descendants_need_confirmed_ancestry_and_a_new_permission_request() {
+    let script = format!(
+        r#"{READY}{CHILDREN}
+orphan=metadata("ses_orphan","ses_missing",2)
+speak(orphan,"Early report")
+def command(id):
+    return dict(toolCallId="ses_orphan:"+id,name="shell",_meta=orphan,rawInput=dict(command="echo ok"))
+def attempt():
+    send(id=12,method="session/request_permission",params=dict(sessionId="ses_main",
+        toolCall=command("pending"),
+        options=[dict(optionId="once",kind="allow_once"),dict(optionId="reject",kind="reject_once")]))
+attempt()
+response=read()
+assert response["id"]==12 and response["error"]["code"]==-32601
+child(metadata("ses_missing"),status="running")
+attempt()
+assert ask(13, command("fresh"))=="once"
+child(orphan,status="completed")
+say("reply","Incomplete")
+{END}"#
+    );
+    for interactive in [false, true] {
+        let (result, events) =
+            play_as(&script, true, |t| t.options.interactive = interactive).await;
+        assert!(result.unwrap_err().to_string().contains("declined"));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|s| matches!(s, Signal::Denied))
+                .count(),
+            1
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|s| matches!(s, Signal::Approval(..)))
+                .count(),
+            usize::from(interactive)
+        );
+        assert!(rows(&events).iter().any(|r| r.actor == "ses_orphan"
+            && r.parent == "ses_missing"
+            && r.text == "Early report"));
+        assert!(!events.iter().any(|s| matches!(s, Signal::Answer(_))));
+    }
 }

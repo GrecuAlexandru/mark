@@ -60,13 +60,28 @@ impl Models {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Lookup {
+    id: Uuid,
+    unbound: bool,
+}
+
+impl Lookup {
+    fn stale(self, current: Option<&str>, answer: Option<&str>) -> bool {
+        // The first limits response can identify the account while an
+        // earlier model query is still running. A different or anonymous
+        // answer must not displace that more recent confirmation.
+        self.unbound && current.is_some() && current != answer
+    }
+}
+
 /// What each client last reported, shared by every open project.
 #[derive(Default)]
 pub(super) struct Catalogs {
     lists: [Option<Catalog>; COUNT],
     read_at: [i64; COUNT],
     problems: [Option<Problem>; COUNT],
-    loading: [Option<Uuid>; COUNT],
+    loading: [Option<Lookup>; COUNT],
     account: [Option<String>; COUNT],
     // A previous list stays out of the menu until a fresh response from
     // this provider confirms the same login.
@@ -145,7 +160,10 @@ impl Catalogs {
         }
         let id = Uuid::new_v4();
         let sent = tx.send(Request::Models(p, id)).is_ok();
-        self.loading[i] = sent.then_some(id);
+        self.loading[i] = sent.then_some(Lookup {
+            id,
+            unbound: self.account[i].is_none(),
+        });
         if !sent {
             self.problems[i] = Some(Problem::Other("The workspace has stopped".into()));
         }
@@ -153,7 +171,13 @@ impl Catalogs {
 
     #[cfg(all(test, feature = "ui-tests"))]
     pub(super) fn fixture_request(&mut self, p: Provider) -> Uuid {
-        *self.loading[p.slot()].get_or_insert_with(Uuid::new_v4)
+        let ix = p.slot();
+        self.loading[ix]
+            .get_or_insert_with(|| Lookup {
+                id: Uuid::new_v4(),
+                unbound: self.account[ix].is_none(),
+            })
+            .id
     }
 
     fn models(&self, p: Provider) -> &[Model] {
@@ -316,14 +340,16 @@ pub(super) fn receive(
 ) -> bool {
     let ix = provider.slot();
     let catalogs = cx.default_global::<Catalogs>();
-    if catalogs.loading[ix] != Some(id) {
+    let Some(lookup) = catalogs.loading[ix].filter(|request| request.id == id) else {
         return false;
-    }
-    if std::mem::take(&mut catalogs.again[ix]) {
+    };
+    let account = result.as_ref().ok().and_then(|list| list.account.clone());
+    if std::mem::take(&mut catalogs.again[ix])
+        || lookup.stale(catalogs.account[ix].as_deref(), account.as_deref())
+    {
         catalogs.loading[ix] = None;
         return true;
     }
-    let account = result.as_ref().ok().and_then(|list| list.account.clone());
     let connected = match &result {
         Ok(_) => Some(true),
         Err(Problem::Missing(_) | Problem::SignedOut(_)) => Some(false),
@@ -460,6 +486,7 @@ impl Desk {
             .map(|profile| profile.agents.default_for(p))
             .unwrap_or_default();
         Choice {
+            login: None,
             provider: p,
             model: model.into(),
             effort: effort.into(),
@@ -486,6 +513,7 @@ impl Desk {
             catalogs.usable(&standard).or_else(|| {
                 let model = catalogs.models(p).iter().find(|m| !m.efforts.is_empty())?;
                 Some(Choice {
+                    login: None,
                     provider: p,
                     model: model.id.clone(),
                     effort: effort_for(&model.efforts, &standard.effort)?,
@@ -515,13 +543,27 @@ impl Desk {
         }
     }
 
-    pub(super) fn model_request(&self, action: Action) -> Request {
+    pub(super) fn supports_views(&self, p: Provider, cx: &App) -> bool {
+        if p == Provider::OpenCode {
+            return false;
+        }
+        let choice = self.choice(p);
+        cx.try_global::<Catalogs>()
+            .and_then(|lists| lists.models(p).iter().find(|m| m.id == choice.model))
+            .is_none_or(|model| model.images)
+    }
+
+    pub(super) fn model_request(&self, action: Action, cx: &App) -> Request {
         let p = match &action {
             Action::Chat(p, _)
             | Action::Create(p, _)
             | Action::Continue(p, _)
             | Action::AnalyzeVisual(_, p) => Some(*p),
-            Action::Resume(_) => self.agents.panels.get(&self.index).and_then(|p| p.provider),
+            Action::Resume(_)
+            | Action::Compact
+            | Action::Goal(_, crate::engine::goals::Edit::Run) => {
+                self.agents.panels.get(&self.index).and_then(|p| p.provider)
+            }
             _ => None,
         };
         let choice = self
@@ -529,7 +571,26 @@ impl Desk {
             .choices
             .get(&self.index)
             .or_else(|| self.agents.panels.get(&self.index)?.choice.as_ref());
-        match choice.filter(|c| Some(c.provider) == p) {
+        let known = choice.filter(|c| Some(c.provider) == p);
+        if let Some(provider) = p
+            && matches!(
+                action,
+                Action::Chat(..)
+                    | Action::Create(..)
+                    | Action::Continue(..)
+                    | Action::AnalyzeVisual(..)
+            )
+            && let Some(owner) = cx
+                .try_global::<Catalogs>()
+                .and_then(|lists| lists.account[provider.slot()].as_ref())
+        {
+            let mut selected = known.cloned().unwrap_or_else(|| self.standard(provider));
+            if !selected.model.is_empty() {
+                selected.login = Some(owner.clone());
+                return Request::ModelFlow(self.index, selected, action);
+            }
+        }
+        match known {
             Some(c) => Request::ModelFlow(self.index, c.clone(), action),
             None => Request::Flow(self.index, action),
         }
@@ -678,6 +739,7 @@ impl Desk {
                 let effort = self.choice(self.agents.provider(self.index)).effort;
                 let choice = cx.try_global::<Catalogs>().and_then(|catalogs| {
                     catalogs.usable(&Choice {
+                        login: None,
                         provider,
                         model,
                         effort,
@@ -792,10 +854,12 @@ impl Desk {
         let open = self.models.open;
         div()
             .relative()
-            .flex_shrink_0()
+            .min_w_0()
             .child(
                 row()
                     .id("model-picker")
+                    .min_w_0()
+                    .max_w_full()
                     .role(Role::Button)
                     .aria_label("Choose model and effort")
                     .aria_expanded(open)
@@ -814,6 +878,7 @@ impl Desk {
                     .child(
                         div()
                             .max_w(px(200.))
+                            .min_w_0()
                             .truncate()
                             .child(self.model_name(&c, cx)),
                     )
@@ -1133,10 +1198,36 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn a_first_quota_reply_binds_models_without_a_stale_account_overwrite() {
+        let p = Provider::Codex;
+        let i = p.slot();
+        let mut catalogs = Catalogs::default();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        catalogs.request(p, &tx);
+        let Ok(Request::Models(_, id)) = rx.try_recv() else {
+            panic!("expected a model query")
+        };
+        catalogs.bind(p, Some("confirmed".into()));
+        let initial = catalogs.loading[i].take().unwrap();
+        assert_eq!(initial.id, id);
+        assert!(initial.stale(catalogs.account[i].as_deref(), Some("previous")));
+        assert!(initial.stale(catalogs.account[i].as_deref(), None));
+        assert!(!initial.stale(catalogs.account[i].as_deref(), Some("confirmed")));
+        // A lookup issued *after* binding can still observe a real switch.
+        catalogs.request(p, &tx);
+        let fresh = catalogs.loading[i].unwrap();
+        assert_ne!(fresh.id, id);
+        assert!(!fresh.stale(catalogs.account[i].as_deref(), Some("changed")));
+        catalogs.bind(p, Some("changed".into()));
+        assert!(catalogs.loading[i].is_none());
+    }
+
+    #[::core::prelude::v1::test]
     fn only_a_matching_live_identity_unlocks_cached_models_and_preferences() {
         let p = Provider::Claude;
         let i = p.slot();
         let old = Choice {
+            login: None,
             provider: p,
             model: "previous".into(),
             effort: "high".into(),
@@ -1179,6 +1270,7 @@ mod tests {
         catalogs.problems[p.slot()] = Some(Problem::SignedOut("Sign in".into()));
         assert!(catalogs.access(p).closed());
         let choice = |effort: &str| Choice {
+            login: None,
             provider: p,
             model: "claude-opus-5-6".into(),
             effort: effort.into(),

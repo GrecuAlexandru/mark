@@ -1,6 +1,10 @@
 //! Exercise the full worker and protocol around an intentionally dirty local
 //! checkout. The peer is offline. Its child processes and Git edits are real.
 use super::*;
+
+#[cfg(feature = "ui-tests")]
+mod pressure;
+mod recovery;
 use crate::{
     checkout::Scope,
     engine::{
@@ -41,14 +45,20 @@ def hello():
     read("initialized")
     reply("account/read",account=dict(type="chatgpt",email="offline@example.invalid",planType="plus"))
     reply("model/list",data=[dict(model="fixture",supportedReasoningEfforts=[dict(reasoningEffort="high")],inputModalities=["image"])])
-def session(first=False):
+def session(first=False,full=False,mcp=False):
     r=read("thread/start" if first else "thread/resume")
     assert r["params"]["cwd"]==os.getcwd()
     if not first: assert r["params"]["threadId"]=="main" and r["params"]["excludeTurns"] is True
+    policy="never" if full and not mcp else "on-request"
+    assert r["params"]["approvalPolicy"]==policy
+    assert r["params"]["sandbox"]==("danger-full-access" if full else "workspace-write")
+    assert r["params"]["config"]["model_post_turn_compact_threshold_percent"]==80
+    sandbox=dict(type="dangerFullAccess") if full else dict(type="workspaceWrite",writableRoots=[],
+        networkAccess=False,excludeSlashTmp=True,excludeTmpdirEnvVar=True)
     send(id=r["id"],result=dict(thread=dict(id="main",cwd=os.getcwd(),modelProvider="openai",status=dict(type="idle")),
-        sandbox=dict(type="workspaceWrite",writableRoots=[],networkAccess=False,excludeSlashTmp=True,excludeTmpdirEnvVar=True),
-        model="fixture",modelProvider="openai",reasoningEffort="high",cwd=os.getcwd(),approvalPolicy="on-request",approvalsReviewer="user"))
-def start(message):
+        sandbox=sandbox,model="fixture",modelProvider="openai",reasoningEffort="high",cwd=os.getcwd(),
+        approvalPolicy=policy,approvalsReviewer="user"))
+def start(message,full=False,mcp=False):
     r=read()
     if r.get("method")=="thread/turns/list":
         old=(root/"dispatch").read_text()
@@ -61,16 +71,19 @@ def start(message):
     p=r["params"]
     assert p["threadId"]=="main" and message in p["input"][0]["text"]
     assert p["cwd"]==os.getcwd()
+    assert p["approvalPolicy"]==("never" if full and not mcp else "on-request")
+    assert p["sandboxPolicy"]["type"]==("dangerFullAccess" if full else "workspaceWrite")
     dispatch=root/"dispatch"
     if dispatch.exists(): assert dispatch.read_text()!=p["clientUserMessageId"]
     dispatch.write_text(p["clientUserMessageId"])
     mark("send "+message)
     send(id=r["id"],result=dict(turn=dict(id="first")))
+    return p["input"][0]["text"]
 def answer(message,total=1000):
     for _ in range(2):
         event("thread/tokenUsage/updated",tokenUsage=dict(total=dict(inputTokens=total-100,outputTokens=100,totalTokens=total),
             last=dict(totalTokens=400),modelContextWindow=32000))
-        item("msg","agentMessage",text=message)
+        item("msg","agentMessage",text=message,phase="final_answer")
     done()
 hello()
 "#;
@@ -360,24 +373,36 @@ answer("Recovered once")
             p.goal.as_ref().is_some_and(|g| g.state == State::Complete)
         })
         .await;
-        fs::write(root.join("owner.txt"), "changed outside Mark").unwrap();
-        let token = Uuid::new_v4();
-        tx.send(Request::Evidence(0, report.key(), token)).unwrap();
-        let mut updated = false;
+        // An open viewer should turn historical without another explicit
+        // read when an editor writes outside Mark.
+        tx.send(Request::History(0)).unwrap();
+        let first_view = Uuid::new_v4();
+        tx.send(Request::Evidence(0, report.key(), first_view))
+            .unwrap();
         loop {
-            match next(&rx).await {
-                Event::Evidence(id, res) if id == token => {
-                    assert!(res.unwrap().historical());
-                    break;
-                }
-                Event::Flow(0, p) if p.visual.as_ref().is_some_and(|r| r.historical()) => {
-                    updated = true
-                }
-                _ => {}
+            if let Event::Evidence(id, view) = next(&rx).await
+                && id == first_view
+            {
+                assert!(!view.unwrap().historical());
+                break;
             }
         }
-        if !updated {
-            until(&rx, |p| p.visual.as_ref().is_some_and(|r| r.historical())).await;
+        fs::write(root.join("owner.txt"), "changed outside Mark").unwrap();
+        timeout(
+            Duration::from_secs(8),
+            until(&rx, |p| p.visual.as_ref().is_some_and(|r| r.historical())),
+        )
+        .await
+        .expect("The open visual report was not invalidated");
+        let token = Uuid::new_v4();
+        tx.send(Request::Evidence(0, report.key(), token)).unwrap();
+        loop {
+            if let Event::Evidence(id, res) = next(&rx).await
+                && id == token
+            {
+                assert!(res.unwrap().historical());
+                break;
+            }
         }
         action(Action::AnalyzeVisual(revision, Provider::Codex));
         until(&rx, |p| p.status.contains("Run the visual agent first")).await;

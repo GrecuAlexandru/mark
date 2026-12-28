@@ -15,6 +15,12 @@ pub struct Usage {
     /// Context gauges refer to the latest model request.
     pub context_used: Option<u64>,
     pub context_limit: Option<u64>,
+    /// Codex can recompute retained context locally between model requests.
+    pub context_estimated: bool,
+    /// A synthetic counter baseline carries no new spend. Only the resulting
+    /// cursor belongs on disk, never this event flag.
+    #[serde(skip)]
+    pub reset_counters: bool,
     /// Always per turn, even for thread-cumulative token counters.
     pub compactions: Option<u64>,
     pub cumulative: bool,
@@ -63,6 +69,18 @@ pub(super) fn codex_limits(reply: &Value) -> Vec<Limit> {
                     .unwrap_or(id),
             ),
         };
+        // A low percentage does not imply the backend allows included use.
+        // Keep explicit restrictions alongside the reported window, without
+        // turning a missing permission field into an availability claim.
+        let status = if snapshot["spendControlReached"] == true {
+            "spend_control_reached".into()
+        } else if let Some(reason) = snapshot["rateLimitReachedType"].as_str() {
+            label(reason)
+        } else if id == "codex" && reply["ordinaryUsageAllowed"] == false {
+            "included_usage_unavailable".into()
+        } else {
+            String::new()
+        };
         for key in ["primary", "secondary"] {
             let w = &snapshot[key];
             if !w.is_object() || !seen.insert((id, key)) {
@@ -80,11 +98,7 @@ pub(super) fn codex_limits(reply: &Value) -> Vec<Limit> {
                 window_minutes,
                 used_percent: w["usedPercent"].as_f64().filter(|x| *x >= 0.),
                 resets_at: reset(&w["resetsAt"]),
-                status: label(
-                    snapshot["rateLimitReachedType"]
-                        .as_str()
-                        .unwrap_or_default(),
-                ),
+                status: status.clone(),
             });
         }
     }
@@ -173,6 +187,7 @@ pub(super) fn claude_report(report: &Value) -> Option<Vec<Limit>> {
 #[derive(Default)]
 pub(super) struct Codex {
     prev: Option<Usage>,
+    recomputed: bool,
     compactions: HashSet<String>,
 }
 
@@ -184,9 +199,46 @@ fn codex_total(bucket: &Value) -> Option<u64> {
     })
 }
 
+// codex-rs/core/src/session/mod.rs::recompute_token_usage reports a local
+// estimate with all component counters explicitly zero. Missing fields are
+// not proof of an estimate (older clients can send only totalTokens).
+fn zero_components(bucket: &Value) -> bool {
+    bucket["inputTokens"].as_u64() == Some(0)
+        && bucket["outputTokens"].as_u64() == Some(0)
+        && [
+            "cachedInputTokens",
+            "cacheWriteInputTokens",
+            "reasoningOutputTokens",
+        ]
+        .iter()
+        .all(|&key| bucket[key].as_u64().unwrap_or_default() == 0)
+}
+
+pub(super) fn codex_estimate(usage: &Value) -> bool {
+    zero_components(&usage["last"])
+}
+
+// TokenUsageInfo::fill_to_context_window replaces the cumulative count with
+// the window size, even if the previous cumulative count was much larger.
+// Its "last" is a synthetic difference, not a measured request.
+pub(super) fn codex_full_window(usage: &Value) -> bool {
+    positive(&usage["modelContextWindow"])
+        .is_some_and(|window| usage["total"]["totalTokens"].as_u64() == Some(window))
+        && zero_components(&usage["total"])
+        && codex_estimate(usage)
+}
+
 impl Codex {
     pub(super) fn snapshot(&mut self, usage: &Value, emit: Sink<'_>) {
         let total = &usage["total"];
+        let reset_counters = codex_full_window(usage);
+        let context_limit = positive(&usage["modelContextWindow"]);
+        let context_estimated = codex_estimate(usage);
+        let context_used = if reset_counters {
+            context_limit
+        } else {
+            codex_total(&usage["last"])
+        };
         let current = Usage {
             input: total["inputTokens"].as_u64(),
             output: total["outputTokens"].as_u64(),
@@ -194,17 +246,20 @@ impl Codex {
             cache_write: total["cacheWriteInputTokens"].as_u64(),
             reasoning_output: total["reasoningOutputTokens"].as_u64(),
             total: codex_total(total),
-            context_used: codex_total(&usage["last"]),
-            context_limit: positive(&usage["modelContextWindow"]),
+            context_used,
+            context_limit,
+            context_estimated,
+            reset_counters,
             compactions: Some(self.compactions.len() as u64),
             cumulative: true,
         };
-        if self
-            .prev
-            .as_ref()
-            .and_then(|u| u.total)
-            .zip(current.total)
-            .is_some_and(|(previous, next)| next < previous)
+        if !reset_counters
+            && self
+                .prev
+                .as_ref()
+                .and_then(|u| u.total)
+                .zip(current.total)
+                .is_some_and(|(previous, next)| next < previous)
         {
             return;
         }
@@ -215,6 +270,7 @@ impl Codex {
                 || current.context_used.is_some()
                 || current.context_limit.is_some())
         {
+            self.recomputed = current.context_estimated && !current.reset_counters;
             self.prev = Some(current.clone());
             emit(Signal::Usage(Box::new(current)));
         }
@@ -224,13 +280,20 @@ impl Codex {
         if id.is_empty() || !self.compactions.insert(id.into()) {
             return;
         }
-        let current = self.prev.get_or_insert_with(Usage::default);
-        current.compactions = Some(self.compactions.len() as u64);
-        // The last request preceded compaction. Only a new snapshot can
-        // establish how much room is available now.
-        current.context_used = None;
+        let previous = self.prev.get_or_insert_with(Usage::default);
+        previous.compactions = Some(self.compactions.len() as u64);
+        // Keep the raw snapshot for deduplication. A rate-limit update can
+        // repeat it after this item, without a new model request.
+        let mut current = previous.clone();
+        // Codex recomputes context *before* completing the compaction item.
+        // Keep that estimate, but never carry the previous request's gauge
+        // or a synthetic full-window warning across the boundary.
+        if !std::mem::take(&mut self.recomputed) {
+            current.context_used = None;
+            current.context_estimated = false;
+        }
         current.cumulative = true;
-        emit(Signal::Usage(Box::new(current.clone())));
+        emit(Signal::Usage(Box::new(current)));
     }
 }
 
@@ -251,6 +314,7 @@ struct ClaudeStream {
     before: Usage,
     input: ClaudeInput,
     output: Option<u64>,
+    reported_context: Option<u64>,
 }
 
 #[derive(Default)]
@@ -292,7 +356,10 @@ impl ClaudeStream {
         u.cached_input = add(self.before.cached_input, self.input.cached);
         u.cache_write = add(self.before.cache_write, self.input.writes);
         u.output = add(self.before.output, self.output);
-        u.context_used = input.or(u.context_used);
+        if let Some(used) = self.reported_context.or(input) {
+            u.context_used = Some(used);
+            u.context_estimated = false;
+        }
     }
 }
 
@@ -304,10 +371,15 @@ impl Claude {
         // One assistant envelope per content block, with placeholder output
         // tokens. Trust only message_delta and the terminal result for output.
         if let Some(stream) = self.active.as_mut().filter(|s| s.id == id) {
-            if stream.input.raw.is_none() {
-                stream.input.update(&msg["usage"]);
-                stream.apply(&mut self.current);
-            }
+            // A block can supply a missing cache bucket, even if the raw
+            // input arrived earlier. Older blocks must not undo corrections
+            // from message_delta.
+            let mut reported = ClaudeInput::default();
+            reported.update(&msg["usage"]);
+            stream.input.raw = stream.input.raw.or(reported.raw);
+            stream.input.cached = stream.input.cached.or(reported.cached);
+            stream.input.writes = stream.input.writes.or(reported.writes);
+            stream.apply(&mut self.current);
             return;
         }
         if !self.messages.insert(id.to_owned()) {
@@ -320,6 +392,7 @@ impl Claude {
             before: self.current.clone(),
             input,
             output: None,
+            reported_context: None,
         };
         stream.apply(&mut self.current);
         if streaming {
@@ -335,8 +408,15 @@ impl Claude {
                 // model limit as they reflect the actual auto-compact window.
                 let context = &v["context_usage"];
                 if let Some(used) = context["total_tokens"].as_u64() {
+                    if let Some(stream) = self.active.as_mut()
+                        && v["message"]["id"] == stream.id
+                    {
+                        stream.reported_context = Some(used);
+                    }
                     self.current.context_used = Some(used);
-                    self.current.context_limit = positive(&context["raw_max_tokens"]);
+                    self.current.context_estimated = false;
+                    self.current.context_limit =
+                        positive(&context["raw_max_tokens"]).or(self.current.context_limit);
                 }
             }
             Some("stream_event") => {
@@ -369,7 +449,10 @@ impl Claude {
                     return;
                 }
                 self.active = None;
-                self.current.context_used = None;
+                // The CLI's post-compaction size describes the rebuilt
+                // context. Only the next model request measures its input.
+                self.current.context_used = positive(&v["compact_metadata"]["post_tokens"]);
+                self.current.context_estimated = self.current.context_used.is_some();
             }
             Some("result") => {
                 // result.usage replaces provisional whole-invocation values.
@@ -415,3 +498,6 @@ impl Claude {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

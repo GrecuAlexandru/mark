@@ -9,19 +9,40 @@ import { once } from "node:events";
 import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
 import { demoProbe, noteProbe } from "./probe.mjs";
-import { capture, layout, observe, viewports } from "./visual.mjs";
+import { capture, layout, observe, syncTheme, viewports } from "./visual.mjs";
+
+// Playwright errors can include preview HTML, private selectors, console
+// output or the URL of a disposable server. Only return fixed diagnoses.
+class ReviewError extends Error {}
+async function stage(message, action) {
+  try {
+    return await action();
+  } catch (error) {
+    if (error instanceof ReviewError) throw error;
+    throw new ReviewError(message);
+  }
+}
 
 const lines = createInterface({ input: process.stdin });
 const send = (type, fields = {}) =>
   process.stdout.write(JSON.stringify({ v: 1, type, ...fields }) + "\n");
 let closing = false,
   browser,
+  stopping,
   pending;
+function stopBrowser() {
+  if (browser) {
+    stopping ??= browser.close().catch(() => {
+      process.exitCode = 1;
+    });
+  }
+  return stopping;
+}
 function close() {
   if (closing) return;
   closing = true;
   pending?.(false);
-  void browser?.close();
+  void stopBrowser();
   lines.close();
   process.stdin.pause();
 }
@@ -37,16 +58,20 @@ async function start(cfg) {
   const origins = new Set([controller, ...urls].map((u) => new URL(u).origin));
   assert.equal(origins.size, 3);
   assert([...origins].every((o) => /^http:\/\/127\.0\.0\.1:\d+$/.test(o)));
-  browser = await chromium.launch({
-    channel: "chromium",
-    headless: !!visual || smoke,
-    chromiumSandbox: true,
-    args: [
-      "--disable-background-networking",
-      "--disable-sync",
-      "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
-    ],
-  });
+  browser = await stage(
+    "Chromium could not start. Check the browser runtime and sandbox.",
+    () =>
+      chromium.launch({
+        channel: "chromium",
+        headless: !!visual || smoke,
+        chromiumSandbox: true,
+        args: [
+          "--disable-background-networking",
+          "--disable-sync",
+          "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
+        ],
+      }),
+  );
   if (closing) return;
   browser.once("disconnected", close);
   if (!visual) return review(cfg, origins);
@@ -65,19 +90,31 @@ async function review(cfg, origins, viewport) {
     acceptDownloads: false,
     serviceWorkers: "block",
     colorScheme: "light",
+    reducedMotion: "no-preference",
   });
+  const previews = new Set(urls.map((url) => url.split("#")[0]));
   await context.route("**/*", (route) => {
     const req = route.request();
     const origin = new URL(req.url()).origin;
     if (!origins.has(origin)) return route.abort();
     if (viewport && !["GET", "HEAD"].includes(req.method()))
       return route.abort();
-    if (
-      req.isNavigationRequest() &&
-      req.frame() === page.mainFrame() &&
-      req.url() !== controller
-    )
-      return route.abort();
+    if (req.isNavigationRequest()) {
+      // Playwright may see the initial request for a popup before a frame
+      // exists. There is no legitimate navigation to an unknown surface.
+      let owner;
+      try {
+        owner = req.frame();
+      } catch {
+        return route.abort();
+      }
+      if (owner.page() !== page) return route.abort();
+      if (owner === page.mainFrame()) {
+        if (req.url() !== controller) return route.abort();
+      } else if (viewport && !previews.has(req.url().split("#")[0])) {
+        return route.abort();
+      }
+    }
     return route.continue();
   });
   await context.routeWebSocket("**/*", (socket) => {
@@ -90,11 +127,8 @@ async function review(cfg, origins, viewport) {
   context.on("page", (popup) => {
     if (popup !== page) void popup.close();
   });
-  const errors = [];
-  if (!viewport)
-    page.on("pageerror", (err) => {
-      errors.push(err.message.slice(0, 200));
-    });
+  let errors = 0;
+  if (smoke) page.on("pageerror", () => errors++);
   page.setDefaultTimeout(20000);
   function binding(name, fn) {
     if (viewport && name !== "markConfig") return;
@@ -133,19 +167,19 @@ async function review(cfg, origins, viewport) {
     });
   }
   let dark = false;
-  async function syncTheme() {
+  async function applyTheme() {
     if (!cfg.dark) return;
-    await Promise.all(
-      frames.map(async (frame) => {
-        const selector = dark ? cfg.dark : cfg.light;
-        const button = frame.locator(selector).first();
-        if (await button.count()) await button.evaluate((el) => el.click());
-        await frame
-          .locator(dark ? cfg.light : cfg.dark)
-          .first()
-          .waitFor({ state: "attached" });
-      }),
-    );
+    // Both sides share one real pointer during an automated check.
+    const [selector, expected] = dark
+      ? [cfg.dark, cfg.light]
+      : [cfg.light, cfg.dark];
+    for (const [i, frame] of frames.entries()) {
+      await stage(
+        "Preview " + "AB"[i] +
+          " could not switch themes. Select one enabled button outside a form.",
+        () => syncTheme(frame, selector, expected, !viewport),
+      );
+    }
   }
   async function setMedia(value, reduce) {
     dark = value;
@@ -153,7 +187,7 @@ async function review(cfg, origins, viewport) {
       colorScheme: dark ? "dark" : "light",
       reducedMotion: reduce ? "reduce" : "no-preference",
     });
-    await syncTheme();
+    await applyTheme();
   }
   await binding("markMedia", setMedia);
   const frames = ["A", "B"].map((side) =>
@@ -197,35 +231,48 @@ async function review(cfg, origins, viewport) {
         resolve?.(reply.ok);
       }
     });
+  let verified = false;
+  async function checkSide(frame, i) {
+    const marker = frame.locator(ready || "body").first();
+    const h = heading && frame.locator(heading).first();
+    await marker.waitFor({
+      state: "attached",
+      timeout: verified ? 5000 : 90000,
+    });
+    // A server-rendered default can appear before hydration. Wait for
+    // the route and ready marker together without reading private text
+    // back into the bridge process.
+    for (let attempt = 0; attempt < 100; attempt++) {
+      const settled = await marker.evaluate(
+        (el, url) =>
+          location.href === url &&
+          document.readyState !== "loading" &&
+          !el.closest('[aria-busy="true" i]'),
+        urls[i],
+      );
+      if (settled && !h) return;
+      if (
+        settled &&
+        await h.evaluate(
+          (el, value) => el.innerText.trim().toLowerCase() === value.toLowerCase(),
+          title,
+        )
+      ) return;
+      await delay(100);
+    }
+    throw Error("Readiness timed out");
+  }
   async function verify() {
     await Promise.all(
-      frames.map(async (frame, i) => {
-        await frame
-          .locator(ready || "body")
-          .first()
-          .waitFor({ state: "attached", timeout: 90000 });
-        if (heading) {
-          const h = frame.locator(heading).first();
-          await h.waitFor({ state: "attached" });
-          // A server-rendered default may be visible before the client reads the route.
-          let actual = "";
-          for (let attempt = 0; attempt < 100; attempt++) {
-            actual = (await h.innerText()).trim();
-            if (actual.toLowerCase() === title.toLowerCase()) break;
-            await delay(100);
-          }
-          assert.equal(
-            actual.toLowerCase(),
-            title.toLowerCase(),
-            "Expected “" + title + "”, found “" + actual + "” on " + "AB"[i],
-          );
-        }
-        assert.equal(
-          await frame.locator("html").evaluate(() => location.href),
-          urls[i],
-        );
-      }),
+      frames.map((frame, i) =>
+        stage(
+          "Preview " + "AB"[i] +
+            " was not ready. Check the route, heading and readiness selector.",
+          () => checkSide(frame, i),
+        ),
+      ),
     );
+    verified = true;
   }
   await binding("markReset", async () => {
     await Promise.all(
@@ -236,14 +283,18 @@ async function review(cfg, origins, viewport) {
           frame.goto(frame.url(), { waitUntil: "domcontentloaded" }),
         ),
     );
+    verified = false;
     await verify();
-    await syncTheme();
+    await applyTheme();
   });
   const diagnostics = viewport && observe(page, urls, controller);
-  await page.goto(controller, {
-    waitUntil: "domcontentloaded",
-    timeout: 90000,
-  });
+  await stage(
+    "The local review page could not load. Check the preview process.",
+    () => page.goto(controller, {
+      waitUntil: "domcontentloaded",
+      timeout: 90000,
+    }),
+  );
   await verify();
   // A hash change inside the lab can silently replace the reviewed component.
   const expected = new Map(
@@ -270,19 +321,14 @@ async function review(cfg, origins, viewport) {
     }
   });
   if (viewport) {
-    const result = await capture(
-      page,
-      frames,
-      viewport,
-      diagnostics,
-      cfg.visual,
-      verify,
-      {
+    const result = await stage(
+      "Chromium could not measure both previews. Check the layout and capture size.",
+      () => capture(page, frames, viewport, diagnostics, cfg.visual, verify, {
         target: cfg.target,
         browser: browser.version(),
         setMedia,
         themeButtons: !!cfg.dark,
-      },
+      }),
     );
     await context.close();
     return result;
@@ -296,7 +342,8 @@ async function review(cfg, origins, viewport) {
         await import(pathToFileURL(cfg.probe))
       ).default({ page, frames, ids });
     await noteProbe(page);
-    assert.deepEqual(errors, []);
+    if (errors)
+      throw new ReviewError("The review encountered a browser script error.");
     send("passed");
   } else {
     await once(page, "close");
@@ -308,10 +355,14 @@ try {
   await start(JSON.parse(first));
 } catch (error) {
   if (!closing) {
-    send("error", { message: String(error.message).slice(0, 1000) });
+    send("error", {
+      message: error instanceof ReviewError
+        ? error.message
+        : "Chromium review failed. Check the preview, browser runtime and project settings.",
+    });
     process.exitCode = 1;
   }
 } finally {
   close();
-  await browser?.close();
+  await stopBrowser();
 }

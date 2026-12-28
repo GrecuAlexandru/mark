@@ -121,6 +121,10 @@ impl From<Vec<Line>> for Timeline {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Choice {
+    /// Captured at submit time only. Never persist an authorization in the
+    /// model preference cache. The task records its own verified identity.
+    #[serde(skip)]
+    pub login: Option<String>,
     pub provider: Provider,
     pub model: String,
     pub effort: String,
@@ -129,11 +133,15 @@ pub struct Choice {
 pub struct Panel {
     pub goal: Option<Box<crate::engine::goals::Goal>>,
     pub goal_running: bool,
+    pub replaces_goal: bool,
     pub participants: Vec<Participant>,
     pub tickets: Vec<(String, String)>,
     pub scheduled: bool,
     pub uncertain: bool,
     pub can_compact: bool,
+    pub problem: bool,
+    /// Single-use proof for this session only. Never persist a confirmation.
+    pub unknown_owner: Option<uuid::Uuid>,
     pub choice: Option<Choice>,
     pub meter_at: Option<std::time::Instant>,
     pub visual: Option<Box<crate::visual::Report>>,
@@ -164,8 +172,9 @@ pub struct Version {
     pub files: Vec<String>,
     pub reviewed: bool,
 }
-#[derive(Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Action {
+    ConfirmSession(uuid::Uuid, Box<Action>),
     WithExtension(Box<(Action, crate::extensions::Selection)>),
     Goal(Option<String>, crate::engine::goals::Edit),
     Child(ChildTarget, Option<String>),
@@ -189,6 +198,20 @@ pub enum Action {
     Verify,
     Discover(Provider),
     New,
+}
+
+impl Action {
+    /// Local annotations and stopping a live turn never load a session.
+    pub fn reuses_session(&self, goal: Option<&crate::engine::goals::Goal>) -> bool {
+        use crate::engine::goals::Edit;
+        match self {
+            Self::Resume(_) | Self::Compact | Self::Goal(_, Edit::Run) => true,
+            Self::Goal(_, Edit::Cancel | Edit::Complete | Edit::Checklist) => {
+                goal.is_some_and(|g| g.linked())
+            }
+            _ => false,
+        }
+    }
 }
 
 /// A read-only slice of saved conversation activity, newest matches first.

@@ -7,7 +7,7 @@ use gpui::{
     component::text::{TextView, TextViewState, TextViewStyle},
 };
 
-use std::time::Instant;
+use std::{cell::OnceCell, time::Instant};
 
 #[path = "conversation/explore.rs"]
 mod explore;
@@ -189,16 +189,22 @@ fn run_title(kind: Kind, lines: &[&Line]) -> String {
     }
 }
 
+enum Bookmark {
+    Tail,
+    Row(String, ListOffset),
+}
+
 /// The scroll position and measured rows of one conversation or agent.
 struct View {
     list: ListState,
     blocks: Vec<Block>,
     fresh: bool,
+    bookmark: Option<Bookmark>,
     /// The entry that was just opened, until it has been brought into view.
     opened: Option<String>,
     /// Rows that arrived while the conversation was open, for as long as they
     /// take to fade in.
-    born: Vec<(String, Instant)>,
+    born: HashMap<String, Instant>,
 }
 impl Default for View {
     fn default() -> Self {
@@ -208,17 +214,69 @@ impl Default for View {
             list,
             blocks: Vec::new(),
             fresh: false,
+            bookmark: None,
             opened: None,
-            born: Vec::new(),
+            born: HashMap::new(),
         }
     }
 }
 impl View {
+    fn evict(&mut self) {
+        let bookmark = self.bookmark.take().unwrap_or_else(|| {
+            let top = self.list.logical_scroll_top();
+            if !self.list.is_following_tail()
+                && let Some(row) = self.blocks.get(top.item_ix)
+            {
+                Bookmark::Row(row.key().to_owned(), top)
+            } else {
+                Bookmark::Tail
+            }
+        });
+        *self = Self {
+            bookmark: Some(bookmark),
+            ..Self::default()
+        };
+    }
+
+    fn restore_position(&mut self) {
+        match self.bookmark.take() {
+            Some(Bookmark::Tail) => self.list.set_follow_mode(FollowMode::Tail),
+            Some(Bookmark::Row(key, mut top)) => {
+                top.item_ix = self
+                    .blocks
+                    .iter()
+                    .position(|b| b.contains(&key))
+                    .unwrap_or_else(|| top.item_ix.min(self.blocks.len().saturating_sub(1)));
+                self.list.scroll_to(top);
+            }
+            None => {}
+        }
+    }
+
     fn arriving(&self, block: &Block) -> bool {
         self.born
-            .iter()
-            .any(|(key, at)| at.elapsed() < ARRIVAL && key == block.key())
+            .get(block.key())
+            .is_some_and(|at| at.elapsed() < ARRIVAL)
     }
+
+    // At the timeline limit a new entry evicts an old one. Keep measurements
+    // for the shared interior. Rebuild both edges because grouping and the
+    // first/last row padding can change even for an otherwise identical line.
+    fn shifted(old: &[Block], next: &[Block]) -> Option<std::ops::Range<usize>> {
+        if old.len() < 4 || next.len() < 3 {
+            return None;
+        }
+        let start = 2 + old[2..old.len() - 1]
+            .iter()
+            .position(|b| b.same(&next[1]))?;
+        let count = old[start..old.len() - 1]
+            .iter()
+            .zip(&next[1..next.len() - 1])
+            .take_while(|(a, b)| a.same(b))
+            .count();
+        Some(start..start + count)
+    }
+
     /// Replace only the rows that changed, and keep the reader in place.
     fn update(&mut self, next: Vec<Block>) {
         let old = &self.blocks;
@@ -240,21 +298,46 @@ impl View {
                 self.list.remeasure_items(was);
             }
         } else {
-            self.born.retain(|(_, at)| at.elapsed() < ARRIVAL);
+            let shifted = Self::shifted(&old[was.clone()], &next[now.clone()]);
+            let at = Instant::now();
+            self.born
+                .retain(|_, born| at.duration_since(*born) < ARRIVAL);
             // The first page appears at once. Later rows fade in.
-            if !old.is_empty() {
+            if !old.is_empty() && self.bookmark.is_none() {
+                // Include every member of groups that might have split.
+                let mut known = HashSet::with_capacity(was.len());
+                for block in &old[was.clone()] {
+                    match block {
+                        Block::Run(_, lines) => known.extend(lines.iter().map(|l| l.key.as_str())),
+                        Block::Crew(members) => {
+                            for member in members {
+                                known.extend(member.lines.iter().map(|l| l.key.as_str()));
+                            }
+                        }
+                        _ => {
+                            known.insert(block.key());
+                        }
+                    }
+                }
                 let new = next[now.clone()]
                     .iter()
-                    .filter(|b| !b.fixed() && !old[was.clone()].iter().any(|a| a.contains(b.key())))
-                    .map(|b| (b.key().to_owned(), Instant::now()));
+                    .filter(|b| !b.fixed() && !known.contains(b.key()))
+                    .map(|b| (b.key().to_owned(), at));
                 self.born.extend(new);
             }
             let top = self.list.logical_scroll_top();
             let anchor = (was.contains(&top.item_ix) && !self.list.is_following_tail())
-                .then(|| old[top.item_ix].key().to_owned());
-            self.list.splice(was, now.len());
+                .then(|| old[top.item_ix].key());
+            if let Some(keep) = shifted {
+                // Splice from the end so the earlier indices stay valid.
+                self.list
+                    .splice(was.start + keep.end..was.end, now.len() - keep.len() - 1);
+                self.list.splice(was.start..was.start + keep.start, 1);
+            } else {
+                self.list.splice(was, now.len());
+            }
             if let Some(key) = anchor
-                && let Some(ix) = next.iter().position(|b| b.contains(&key))
+                && let Some(ix) = next.iter().position(|b| b.contains(key))
             {
                 self.list.scroll_to(ListOffset {
                     item_ix: ix,
@@ -269,31 +352,48 @@ impl View {
     }
 }
 
+struct ParsedRow {
+    used: u64,
+    // Recognize unchanged snapshots without retaining old output bodies.
+    source: std::sync::Weak<Line>,
+    state: Entity<TextViewState>,
+}
+
 #[derive(Default)]
 struct Parsed {
-    states: HashMap<String, (u64, Entity<TextViewState>)>,
+    states: HashMap<String, ParsedRow>,
     clock: u64,
 }
 impl Parsed {
-    fn get(&mut self, id: &str, body: &str, cx: &mut App) -> Entity<TextViewState> {
+    fn get(&mut self, id: &str, line: &Arc<Line>, cx: &mut App) -> Entity<TextViewState> {
         self.clock += 1;
-        if let Some((used, state)) = self.states.get_mut(id) {
-            *used = self.clock;
-            state.update(cx, |state, cx| state.set_text(body, cx));
-            return state.clone();
+        if let Some(row) = self.states.get_mut(id) {
+            row.used = self.clock;
+            if row.source.as_ptr() != Arc::as_ptr(line) {
+                row.state
+                    .update(cx, |state, cx| state.set_text(message_body(line), cx));
+                row.source = Arc::downgrade(line);
+            }
+            return row.state.clone();
         }
         if self.states.len() >= PARSED
             && let Some(oldest) = self
                 .states
                 .iter()
-                .min_by_key(|(_, (used, _))| *used)
+                .min_by_key(|(_, row)| row.used)
                 .map(|(id, _)| id.clone())
         {
             self.states.remove(&oldest);
         }
-        let state = cx.new(|cx| TextViewState::markdown(body, cx));
-        self.states
-            .insert(id.to_owned(), (self.clock, state.clone()));
+        let state = cx.new(|cx| TextViewState::markdown(message_body(line), cx));
+        self.states.insert(
+            id.to_owned(),
+            ParsedRow {
+                used: self.clock,
+                source: Arc::downgrade(line),
+                state: state.clone(),
+            },
+        );
         state
     }
 }
@@ -314,10 +414,21 @@ pub(in crate::ui) struct Conversation {
     full: HashSet<String>,
     copied: Option<String>,
     parsed: Parsed,
+    roster: OnceCell<Roster>,
 }
 
 impl Conversation {
+    pub(super) fn evict(&mut self) {
+        self.parsed = Parsed::default();
+        self.roster.take();
+        self.view.evict();
+        for view in self.aside.values_mut() {
+            view.evict();
+        }
+    }
+
     pub(in crate::ui) fn latest(&mut self) {
+        self.view.bookmark = None;
         self.view.list.set_follow_mode(FollowMode::Tail);
     }
     #[cfg(all(test, feature = "ui-tests"))]
@@ -330,10 +441,63 @@ impl Conversation {
 
     /// The next frame rebuilds its rows from the current panel.
     pub(in crate::ui) fn changed(&mut self) {
+        self.roster.take();
         self.view.fresh = false;
+        self.invalidate_aside();
+    }
+
+    fn invalidate_aside(&mut self) {
         for view in self.aside.values_mut() {
             view.fresh = false;
         }
+    }
+
+    // A streaming reply usually replaces one Arc at the end of the timeline.
+    // Verify the shared prefix against the panel we are about to replace, so
+    // neither a second timeline nor a fresh set of grouped rows is needed.
+    fn update_chat(&mut self, old: &Panel, next: &Panel, status: bool) -> bool {
+        let view = &mut self.view;
+        if !view.fresh
+            || self.agent.is_some()
+            || view.blocks.is_empty()
+            || old.timeline.is_empty()
+            || status != matches!(view.blocks.last(), Some(Block::Status))
+            || old.timeline.len() != next.timeline.len()
+        {
+            return false;
+        }
+        let shared = old
+            .timeline
+            .iter()
+            .zip(next.timeline.iter())
+            .take_while(|(a, b)| Arc::ptr_eq(a, b))
+            .count();
+        let end = view.blocks.len();
+        let mut start = end - usize::from(status);
+        if shared != old.timeline.len() {
+            let before = &old.timeline[shared];
+            let after = &next.timeline[shared];
+            if shared + 1 != old.timeline.len()
+                || before.kind != "assistant"
+                || after.kind != "assistant"
+                || before.key != after.key
+                || !after.identity().is_empty()
+                || after.text.is_empty()
+                || !matches!(view.blocks[..start].last(), Some(Block::Message(line)) if Arc::ptr_eq(line, before))
+            {
+                return false;
+            }
+            start -= 1;
+            view.blocks[start] = Block::Message(after.clone());
+        }
+        if start < end {
+            view.list.remeasure_items(start..end);
+        }
+        if old.participants != next.participants || old.tickets != next.tickets {
+            self.roster.take();
+        }
+        self.invalidate_aside();
+        true
     }
 
     pub(in crate::ui) fn show(&mut self, agent: Option<String>) {
@@ -384,9 +548,66 @@ pub(in crate::ui) struct Child<'a> {
     pub(in crate::ui) depth: usize,
     pub(in crate::ui) elapsed: Option<i64>,
     pub(in crate::ui) name: &'a str,
+    ordinal: Option<usize>,
     pub(in crate::ui) status: &'a str,
     pub(in crate::ui) assignment: &'a str,
     lifecycle: bool,
+}
+
+impl Child<'_> {
+    pub(in crate::ui) fn label(&self) -> String {
+        match self.ordinal {
+            Some(n) => format!("{} {n}", self.name),
+            None => self.name.to_owned(),
+        }
+    }
+}
+
+// One snapshot can show the same participants in several turns and in the
+// live status row. Keep only the presentation data those rows share. Elapsed
+// time in the sidebar still comes from the current clock.
+#[derive(Default)]
+struct Roster {
+    members: HashMap<String, MemberLabel>,
+    running: usize,
+}
+
+struct MemberLabel {
+    ix: usize,
+    name: String,
+    note: String,
+    status: (&'static str, u32),
+}
+
+impl MemberLabel {
+    fn new(ix: usize, child: Child<'_>) -> Self {
+        let task = child
+            .assignment
+            .strip_prefix("Subagent · ")
+            .unwrap_or(child.assignment);
+        Self {
+            ix,
+            name: child.label(),
+            note: first_line(task, 120),
+            status: activity_status(child.status),
+        }
+    }
+}
+
+impl Conversation {
+    fn roster(&self, panel: &Panel) -> &Roster {
+        self.roster.get_or_init(|| {
+            let mut roster = Roster::default();
+            for (ix, child) in children(panel).into_iter().enumerate() {
+                let label = MemberLabel::new(ix, child);
+                if matches!(label.status.0, "Running" | "Starting") {
+                    roster.running += 1;
+                }
+                roster.members.insert(child.id.to_owned(), label);
+            }
+            roster
+        })
+    }
 }
 
 fn gather<'a>(lines: impl Iterator<Item = &'a Arc<Line>>) -> Vec<Child<'a>> {
@@ -400,6 +621,7 @@ fn gather<'a>(lines: impl Iterator<Item = &'a Arc<Line>>) -> Vec<Child<'a>> {
                 depth: 0,
                 elapsed: None,
                 name: &line.agent,
+                ordinal: None,
                 status: "",
                 assignment: "",
                 lifecycle: false,
@@ -421,10 +643,11 @@ fn gather<'a>(lines: impl Iterator<Item = &'a Arc<Line>>) -> Vec<Child<'a>> {
     list
 }
 pub(in crate::ui) fn children(panel: &Panel) -> Vec<Child<'_>> {
-    let mut list = gather(panel.timeline.iter());
     if panel.participants.is_empty() {
-        return list;
+        return gather(panel.timeline.iter());
     }
+    let mut list = Vec::with_capacity(panel.participants.len());
+    let mut ids = HashSet::with_capacity(panel.participants.len());
     // A rollout can outlive the 600-row text window. Use the small durable
     // participant records for its tree, and always key selection by identity.
     let now = crate::subscriptions::now();
@@ -432,6 +655,7 @@ pub(in crate::ui) fn children(panel: &Panel) -> Vec<Child<'_>> {
         let child = Child {
             id: &agent.id,
             name: &agent.name,
+            ordinal: None,
             parent: &agent.parent,
             status: if panel.tickets.iter().any(|(id, _)| id == &agent.id) {
                 "waiting"
@@ -449,14 +673,32 @@ pub(in crate::ui) fn children(panel: &Panel) -> Vec<Child<'_>> {
                     .max(0)
             }),
         };
-        if let Some(row) = list.iter_mut().find(|c| c.id == agent.id) {
-            *row = child;
-        } else {
-            list.push(child);
+        ids.insert(child.id);
+        list.push(child);
+    }
+    // Preserve the saved order even when an early line is scrolled out.
+    // Number only duplicate display names. All actions keep the real ID.
+    let old = gather(
+        panel
+            .timeline
+            .iter()
+            .filter(|l| !l.identity().is_empty() && !ids.contains(l.identity())),
+    );
+    ids.extend(old.iter().map(|c| c.id));
+    list.extend(old);
+    let mut names = HashMap::<&str, (usize, usize)>::new();
+    for child in &list {
+        names.entry(child.name).or_default().0 += 1;
+    }
+    for child in &mut list {
+        if let Some((count, n)) = names.get_mut(child.name)
+            && *count > 1
+        {
+            *n += 1;
+            child.ordinal = Some(*n);
         }
     }
     let mut by_parent = HashMap::<&str, Vec<Child>>::new();
-    let ids = list.iter().map(|c| c.id).collect::<HashSet<_>>();
     for &child in &list {
         by_parent
             .entry(if ids.contains(child.parent) {
@@ -487,9 +729,10 @@ pub(in crate::ui) fn children(panel: &Panel) -> Vec<Child<'_>> {
     result.extend(list.into_iter().filter(|c| !seen.contains(c.id)));
     result
 }
-/// The names and states the sidebar shows for a conversation.
-pub(in crate::ui) fn crew(panel: &Panel) -> impl Iterator<Item = (&str, &'static str)> {
-    children(panel)
+/// The durable participant list and outstanding tickets are compared by
+/// Shape. Only legacy name-based rows need a second check on text frames.
+pub(in crate::ui) fn legacy_crew(panel: &Panel) -> impl Iterator<Item = (&str, &'static str)> {
+    gather(panel.timeline.iter().filter(|line| line.actor.is_empty()))
         .into_iter()
         .map(|c| (c.name, activity_status(c.status).0))
 }
@@ -541,6 +784,14 @@ fn label(line: &Line) -> (&'static str, IconName) {
 
 fn message(line: &Line) -> bool {
     matches!(line.kind.as_str(), "user" | "assistant")
+}
+
+fn message_body(line: &Line) -> &str {
+    if line.text.is_empty() {
+        &line.title
+    } else {
+        &line.text
+    }
 }
 
 fn status_text(line: &Line) -> String {
@@ -817,6 +1068,18 @@ fn markdown(state: &Entity<TextViewState>, streaming: bool) -> TextView {
 }
 
 impl Desk {
+    pub(super) fn update_conversation(&mut self, next: &Panel) {
+        if self.is_chat()
+            && let Some(old) = self.agents.panels.get(&self.index)
+        {
+            let status = self.status_line(next).is_some();
+            if self.agents.thread.update_chat(old, next, status) {
+                return;
+            }
+        }
+        self.agents.thread.changed();
+    }
+
     pub(in crate::ui) fn choose_agent(&mut self, name: Option<String>, cx: &mut Context<Self>) {
         let Some(panel) = self.agents.panels.get(&self.index) else {
             return;
@@ -882,12 +1145,22 @@ impl Desk {
             let first = self.agents.thread.view.blocks.is_empty();
             let next = self.arranged();
             let page = !self.has_task();
+            let restore = self.agents.thread.view.bookmark.is_some()
+                && self
+                    .agents
+                    .panels
+                    .get(&self.index)
+                    .is_some_and(|p| !p.timeline.is_empty());
             let view = &mut self.agents.thread.view;
             view.update(next);
             view.fresh = true;
             if first && page {
                 // A component page reads from the top until work starts.
                 view.list.scroll_to(ListOffset::default());
+            }
+            // Metadata can arrive ahead of the transcript after eviction.
+            if restore {
+                view.restore_position();
             }
         }
         let list = self.agents.thread.view.list.clone();
@@ -1026,39 +1299,35 @@ impl Desk {
     /// Each subagent is one line. Opening it shows its own conversation.
     fn crew_rows(&mut self, members: &[Member], cx: &mut Context<Self>) -> Div {
         let mut rows = column().w_full().min_w_0().py_1();
-        let order = self
-            .agents
-            .panels
-            .get(&self.index)
-            .map(|p| {
-                children(p)
-                    .iter()
-                    .map(|c| c.id.to_owned())
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
         for member in members {
-            let child = gather(member.lines.iter()).remove(0);
-            let ix = order.iter().position(|n| *n == member.id).unwrap_or(0);
-            let (state, color) = activity_status(child.status);
-            let work = member
-                .lines
-                .iter()
-                .rev()
-                .find(|l| l.kind != "subagent" && l.kind != "user")
-                .map(|l| activity_title(l));
-            // Say what it is doing now, or what it was asked to do.
-            let note = match work {
-                Some(work) if color == FOCUS => work,
-                _ => first_line(
-                    child
-                        .assignment
-                        .strip_prefix("Subagent · ")
-                        .unwrap_or(child.assignment),
-                    120,
-                ),
+            let fallback;
+            let label = match self
+                .agents
+                .panels
+                .get(&self.index)
+                .and_then(|p| self.agents.thread.roster(p).members.get(&member.id))
+            {
+                Some(label) => label,
+                None => {
+                    fallback = MemberLabel::new(0, gather(member.lines.iter()).remove(0));
+                    &fallback
+                }
             };
-            let name = child.name.to_owned();
+            let ix = label.ix;
+            let name = &label.name;
+            let (state, color) = label.status;
+            // Say what it is doing now, or what it was asked to do.
+            let note = if color == FOCUS
+                && let Some(work) = member
+                    .lines
+                    .iter()
+                    .rev()
+                    .find(|l| l.kind != "subagent" && l.kind != "user")
+            {
+                activity_title(work)
+            } else {
+                label.note.clone()
+            };
             let identity = member.id.clone();
             let group = SharedString::from(format!("crew-{ix}-{}", member.lines[0].key));
             rows = rows.child(
@@ -1078,7 +1347,7 @@ impl Desk {
                     .focus_visible(|r| r.bg(rgb(HOVER)))
                     .child(icon(IconName::GitFork, 14., MUTED))
                     .child(
-                        text(first_line(&name, 40), UI, INK)
+                        text(first_line(name, 40), UI, INK)
                             .font_weight(FontWeight::MEDIUM)
                             .flex_shrink_0(),
                     )
@@ -1114,12 +1383,15 @@ impl Desk {
     fn copy_activity(
         &self,
         id: String,
-        value: &str,
+        line: &Arc<Line>,
+        value: fn(&Line) -> &str,
         hint: &'static str,
         cx: &Context<Self>,
     ) -> Button {
         let copied = self.agents.thread.copied.as_ref() == Some(&id);
-        let value = value.to_owned();
+        // Keep the exact snapshot the reader sees. Large output only needs
+        // copying once the button is clicked.
+        let line = line.clone();
         tool(
             id.clone(),
             if copied {
@@ -1130,23 +1402,24 @@ impl Desk {
             hint,
         )
         .on_click(cx.listener(move |this, _, _, cx| {
-            cx.write_to_clipboard(ClipboardItem::new_string(value.clone()));
+            cx.write_to_clipboard(ClipboardItem::new_string(value(&line).to_owned()));
             this.agents.thread.copied = Some(id.clone());
             this.refresh(Region::Stream, cx);
         }))
     }
 
-    pub(in crate::ui) fn message_line(&mut self, line: &Line, cx: &mut Context<Self>) -> Div {
-        let value = if line.text.is_empty() {
-            &line.title
-        } else {
-            &line.text
-        };
+    pub(in crate::ui) fn message_line(&mut self, line: &Arc<Line>, cx: &mut Context<Self>) -> Div {
         let group = SharedString::from(format!("message-row-{}", line.key));
-        let copy = self.copy_activity(format!("copy-line-{}", line.key), value, "Copy message", cx);
+        let copy = self.copy_activity(
+            format!("copy-line-{}", line.key),
+            line,
+            message_body,
+            "Copy message",
+            cx,
+        );
         let id = format!("message-{}", line.key);
         if line.kind == "user" {
-            let body = value.clone();
+            let body = line.clone();
             let actions = row()
                 .gap(px(2.))
                 .children(clock(line.at).map(|time| figures(time, MUTED).pr_1()))
@@ -1158,9 +1431,9 @@ impl Desk {
                             IconName::Undo2,
                             "Put back in the message field",
                         )
-                        .on_click(
-                            cx.listener(move |this, _, window, cx| this.reuse(&body, window, cx)),
-                        ),
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| this.reuse(message_body(&body), window, cx),
+                        )),
                     )
                 });
             return row()
@@ -1180,11 +1453,13 @@ impl Desk {
                         .py(px(8.))
                         .text_size(px(READ))
                         .line_height(px(22.))
-                        .child(SelectableText::new(id, value.clone()).in_paint_order()),
+                        .child(
+                            SelectableText::new(id, message_body(line).to_owned()).in_paint_order(),
+                        ),
                 );
         }
         let color = tone(&line.status);
-        let state = self.agents.thread.parsed.get(&id, value, cx);
+        let state = self.agents.thread.parsed.get(&id, line, cx);
         column()
             .group(group.clone())
             .relative()
@@ -1329,7 +1604,7 @@ impl Desk {
         }
     }
 
-    pub(in crate::ui) fn tool_line(&mut self, line: &Line, cx: &mut Context<Self>) -> Div {
+    pub(in crate::ui) fn tool_line(&mut self, line: &Arc<Line>, cx: &mut Context<Self>) -> Div {
         if let Some(words) = pondered(line) {
             // Nothing was reported that could be opened.
             return column().child(
@@ -1392,7 +1667,7 @@ impl Desk {
         area
     }
 
-    fn activity_output(&mut self, line: &Line, cx: &mut Context<Self>) -> AnyElement {
+    fn activity_output(&mut self, line: &Arc<Line>, cx: &mut Context<Self>) -> AnyElement {
         let command = line.kind == "command";
         let rich = matches!(
             line.kind.as_str(),
@@ -1401,7 +1676,7 @@ impl Desk {
         let has_body = !line.text.is_empty() && (line.text != line.title || command);
         if rich && has_body {
             let id = format!("output-{}", line.key);
-            let state = self.agents.thread.parsed.get(&id, &line.text, cx);
+            let state = self.agents.thread.parsed.get(&id, line, cx);
             let group = SharedString::from(format!("detail-{}", line.key));
             return column()
                 .id(format!("result-{}", line.key))
@@ -1420,7 +1695,8 @@ impl Desk {
                         group,
                         self.copy_activity(
                             format!("copy-line-{}", line.key),
-                            &line.text,
+                            line,
+                            |line| &line.text,
                             "Copy details",
                             cx,
                         ),
@@ -1483,7 +1759,8 @@ impl Desk {
                     )
                     .child(self.copy_activity(
                         format!("copy-title-{}", line.key),
-                        &line.title,
+                        line,
+                        |line| &line.title,
                         if command {
                             "Copy command"
                         } else {
@@ -1558,7 +1835,8 @@ impl Desk {
                 .when(has_body, |r| {
                     r.child(self.copy_activity(
                         format!("copy-line-{}", line.key),
-                        &line.text,
+                        line,
+                        |line| &line.text,
                         if command {
                             "Copy output"
                         } else {
@@ -1604,6 +1882,153 @@ impl Desk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn reply(n: usize) -> Line {
+        Line {
+            key: format!("line-{n}"),
+            kind: "assistant".into(),
+            text: format!("Answer {n}"),
+            ..Default::default()
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn streaming_updates_only_the_last_reply_and_keeps_the_reader_in_place() {
+        let panel = Panel {
+            timeline: (0..600).map(reply).collect::<Vec<_>>().into(),
+            ..Default::default()
+        };
+        let mut thread = Conversation::default();
+        let mut blocks = arrange(panel.timeline.iter(), true);
+        blocks.push(Block::Status);
+        thread.view.update(blocks);
+        thread.view.fresh = true;
+        thread.view.list.scroll_to(ListOffset {
+            item_ix: 300,
+            offset_in_item: px(17.),
+        });
+        let mut next = panel.clone();
+        Arc::make_mut(&mut next.timeline[599]).text.push_str(" …");
+        assert!(thread.update_chat(&panel, &next, true));
+        assert!(thread.view.blocks[599].same(&Block::Message(next.timeline[599].clone())));
+        assert!(thread.view.born.is_empty());
+        assert_eq!(thread.view.list.item_count(), 601);
+        assert_eq!(thread.view.list.logical_scroll_top().item_ix, 300);
+        assert_eq!(
+            thread.view.list.logical_scroll_top().offset_in_item,
+            px(17.)
+        );
+        assert!(!thread.view.list.is_following_tail());
+        thread.latest();
+        assert!(thread.update_chat(&next, &panel, true));
+        assert!(thread.view.list.is_following_tail());
+
+        // A changed prefix, disappearing status, hidden reply or new actor
+        // needs a full grouping pass. Never leave a partial update behind.
+        assert!(!thread.update_chat(&panel, &next, false));
+        let mut revised = next.clone();
+        Arc::make_mut(&mut revised.timeline[0]).kind = "user".into();
+        assert!(!thread.update_chat(&panel, &revised, true));
+        Arc::make_mut(&mut next.timeline[599]).actor = "child".into();
+        assert!(!thread.update_chat(&panel, &next, true));
+        let last = Arc::make_mut(&mut next.timeline[599]);
+        last.actor.clear();
+        last.text.clear();
+        assert!(!thread.update_chat(&panel, &next, true));
+        assert!(thread.view.blocks[599].same(&Block::Message(panel.timeline[599].clone())));
+    }
+
+    #[::core::prelude::v1::test]
+    fn shifting_a_full_timeline_preserves_anchors_and_fades_only_new_entries() {
+        let lines: Vec<_> = (0..602).map(|n| Arc::new(reply(n))).collect();
+        let mut view = View::default();
+        let window = |offset: usize| arrange(lines[offset..offset + 600].iter(), true);
+        view.update(window(0));
+        view.list.scroll_to(ListOffset {
+            item_ix: 351,
+            offset_in_item: px(9.),
+        });
+        let next = window(1);
+        assert_eq!(View::shifted(&view.blocks, &next), Some(2..599));
+        view.update(next);
+        assert_eq!(view.list.item_count(), 600);
+        assert_eq!(view.list.logical_scroll_top().item_ix, 350);
+        assert_eq!(view.list.logical_scroll_top().offset_in_item, px(9.));
+        assert_eq!(view.born.len(), 1);
+        assert!(view.born.contains_key("line-600"));
+        view.list.set_follow_mode(FollowMode::Tail);
+        view.update(window(2));
+        assert!(view.list.is_following_tail());
+        assert_eq!(view.list.item_count(), 600);
+    }
+
+    #[::core::prelude::v1::test]
+    fn evicting_parked_views_releases_bodies_and_restores_each_position() {
+        let mut thread = Conversation::default();
+        let lines: Vec<_> = (0..10).map(|n| Arc::new(reply(n))).collect();
+        let body = Arc::downgrade(&lines[4]);
+        thread.view.update(arrange(lines.iter(), true));
+        thread.view.list.scroll_to(ListOffset {
+            item_ix: 4,
+            offset_in_item: px(7.),
+        });
+        thread.toggle("line-4");
+        thread.show(Some("child".into()));
+        thread.view.update(arrange(lines.iter(), false));
+        thread.evict();
+        drop(lines);
+        assert!(body.upgrade().is_none());
+        assert!(thread.view.blocks.is_empty());
+        assert!(thread.aside[&None].blocks.is_empty());
+
+        let restored: Vec<_> = (1..11).map(|n| Arc::new(reply(n))).collect();
+        thread.view.update(arrange(restored.iter(), false));
+        thread.view.restore_position();
+        assert!(thread.view.list.is_following_tail());
+        thread.show(None);
+        // A metadata-only frame before the read completes keeps the bookmark.
+        thread.view.update(vec![Block::Status]);
+        thread.view.update(arrange(restored.iter(), true));
+        thread.view.restore_position();
+        assert_eq!(thread.view.list.logical_scroll_top().item_ix, 3);
+        assert_eq!(thread.view.list.logical_scroll_top().offset_in_item, px(7.));
+        assert!(!thread.view.list.is_following_tail());
+        assert!(thread.open("line-4"));
+        assert!(thread.view.born.is_empty());
+    }
+
+    #[::core::prelude::v1::test]
+    fn roster_refreshes_on_tickets_and_preserves_duplicate_name_ordinals() {
+        let panel = Panel {
+            participants: ["a", "b", "c"]
+                .map(|id| crate::flow::Participant {
+                    id: id.into(),
+                    parent: if id == "c" { "a".into() } else { String::new() },
+                    name: "Aster".into(),
+                    status: "running".into(),
+                    ..Default::default()
+                })
+                .into(),
+            timeline: vec![reply(0)].into(),
+            ..Default::default()
+        };
+        let mut thread = Conversation::default();
+        thread.view.update(arrange(panel.timeline.iter(), true));
+        thread.view.fresh = true;
+        let roster = thread.roster(&panel);
+        assert_eq!(roster.running, 3);
+        assert_eq!(roster.members["c"].ix, 1);
+        assert_eq!(roster.members["c"].name, "Aster 3");
+        let mut next = panel.clone();
+        next.tickets.push(("c".into(), "Review".into()));
+        assert!(thread.update_chat(&panel, &next, false));
+        let roster = thread.roster(&next);
+        assert_eq!(roster.running, 2);
+        assert_eq!(roster.members["c"].status.0, "Waiting");
+        assert_eq!(roster.members["b"].name, "Aster 2");
+        thread.changed();
+        assert!(thread.roster.get().is_none());
+    }
 
     #[::core::prelude::v1::test]
     fn new_groups_preserve_expanded_output_and_allow_collapsing() {

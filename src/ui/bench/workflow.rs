@@ -51,6 +51,116 @@ fn ready() -> Event {
     }
 }
 
+#[test]
+fn history_replaces_pending_queries_and_scrolls_each_page_from_the_top() {
+    use crate::flow::Page;
+    use gpui::{ScrollDelta, point};
+
+    let mut cx = app();
+    let (tx, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let (events, rx) = async_channel::unbounded();
+    let project = fixture(Path::new("/fixture/studio"));
+    let panel = Panel {
+        phase: Phase::Ready,
+        provider: Some(Provider::Codex),
+        timeline: lines(1, "current").into(),
+        can_resume: true,
+        ..Default::default()
+    };
+    events.try_send(ready()).unwrap();
+    events.try_send(Event::flow(0, panel)).unwrap();
+    let handle = cx
+        .open_window(size(px(1040.), px(570.)), |window, cx| {
+            let desk = cx.new(|cx| Desk::new(project, 0, 0, tx, rx, window, cx));
+            cx.new(|cx| gpui::base::Root::new(desk, window, cx))
+        })
+        .unwrap();
+    cx.run_until_parked();
+    while requests.try_recv().is_ok() {}
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.press("ctrl-f", cx);
+        w.input("test", cx);
+        w.press("enter", cx);
+        w.press("enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let Ok(Request::Search(0, first, initial, i64::MAX)) = requests.try_recv() else {
+        panic!("Missing opening page");
+    };
+    let Ok(Request::Search(0, token, query, i64::MAX)) = requests.try_recv() else {
+        panic!("New search was ignored while the first page was loading");
+    };
+    assert!(initial.is_empty() && query == "test" && first != token);
+    assert!(
+        requests.try_recv().is_err(),
+        "Repeated Enter restarted the pending search"
+    );
+
+    let page = |prefix, older| Page {
+        entries: (0..24)
+            .map(|i| {
+                Arc::new(Line {
+                    key: format!("{prefix}-{i}"),
+                    kind: "command".into(),
+                    title: "cargo test".into(),
+                    text: "test passed".into(),
+                    ..Default::default()
+                })
+            })
+            .collect(),
+        older,
+    };
+    events
+        .try_send(Event::Results(token, Ok(page("hit", Some(42)))))
+        .unwrap();
+    events
+        .try_send(Event::Results(first, Ok(Page::default())))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find("quote-hit-0").is_some());
+        assert!(w.try_find("quote-hit-23").is_none());
+        // ListState starts with estimated heights. Scroll across actual
+        // layouts, allowing longer rows to extend the range as they appear.
+        for _ in 0..10 {
+            if w.try_find("quote-hit-23").is_some() {
+                break;
+            }
+            w.scroll(
+                "history-results",
+                ScrollDelta::Pixels(point(px(0.), px(-400.))),
+                cx,
+            );
+        }
+        assert!(
+            w.try_find("quote-hit-23").is_some(),
+            "Rendered hits after scrolling: {:?}",
+            (0..24)
+                .filter(|i| w.try_find(format!("quote-hit-{i}")).is_some())
+                .collect::<Vec<_>>()
+        );
+        w.click("older", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let Ok(Request::Search(0, next, query, 42)) = requests.try_recv() else {
+        panic!("Missing next page");
+    };
+    assert_eq!(query, "test");
+    events
+        .try_send(Event::Results(next, Ok(page("older", None))))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find("quote-older-0").is_some());
+        assert!(w.try_find("quote-older-23").is_none());
+    })
+    .unwrap();
+}
+
 // The harness can prefix stdout with the test name. Flush each sentinel for
 // the parent, which times from before spawn using one monotonic clock.
 fn cold_child() {
@@ -101,10 +211,9 @@ fn cold_child() {
 fn cold() {
     let mut shell = Vec::new();
     let mut input = Vec::new();
-    let exe = std::env::current_exe().unwrap();
     for _ in 0..3 {
         let start = Instant::now();
-        let mut child = Command::new(&exe)
+        let mut child = Command::new(crate::tests::TEST_BINARY)
             .args([
                 "--exact",
                 "ui::bench::workflow::bench_workflow",
@@ -323,18 +432,29 @@ fn bench_workflow() {
     let mut page_time = Vec::new();
     let mut rare_time = Vec::new();
     let mut hits_time = Vec::new();
+    let mut rare_input = Vec::new();
+    let mut rare_enter = Vec::new();
+    let mut rare_display = Vec::new();
+    let mut hits_enter = Vec::new();
+    // TestWindowExt::input draws a frame for every character, while the
+    // previous page is still visible. Keep these full interaction samples
+    // comparable, and time Enter through the first result frame separately.
     for q in std::iter::once("").chain(["test", "oldest-marker"].into_iter().cycle().take(24)) {
         let start = Instant::now();
-        cx.update_window(handle.into(), |_, w, cx| {
-            if q.is_empty() {
-                w.press("ctrl-f", cx);
-            } else {
-                w.press("ctrl-a", cx);
-                w.input(q, cx);
-                w.press("enter", cx);
-            }
-        })
-        .unwrap();
+        let enter = cx
+            .update_window(handle.into(), |_, w, cx| {
+                if q.is_empty() {
+                    w.press("ctrl-f", cx);
+                    start
+                } else {
+                    w.press("ctrl-a", cx);
+                    w.input(q, cx);
+                    let enter = Instant::now();
+                    w.press("enter", cx);
+                    enter
+                }
+            })
+            .unwrap();
         cx.run_until_parked();
         let Ok(Request::Search(0, token, query, before)) = requests.try_recv() else {
             panic!("History field did not submit the search");
@@ -355,22 +475,32 @@ fn bench_workflow() {
         if q == "oldest-marker" {
             assert_eq!(page.entries.len(), 1);
             assert_eq!(page.entries[0].key, "archive-0");
-            page_time.push(begin_read.elapsed());
         } else {
             assert_eq!(page.entries.len(), 24);
         }
+        let received = Instant::now();
         events.try_send(response).unwrap();
         frame(&mut cx);
+        let displayed = Instant::now();
         if q == "test" {
-            hits_time.push(start.elapsed());
+            hits_time.push(displayed - start);
+            hits_enter.push(displayed - enter);
         }
         if q == "oldest-marker" {
-            rare_time.push(start.elapsed());
+            rare_time.push(displayed - start);
+            page_time.push(received - begin_read);
+            rare_input.push(enter - start);
+            rare_enter.push(displayed - enter);
+            rare_display.push(displayed - received);
         }
     }
     report("SQLite oldest match", page_time);
     report("search to 24 hits", hits_time);
     report("search to oldest match", rare_time);
+    report("Enter to 24 hits", hits_enter);
+    report("oldest query typing", rare_input);
+    report("Enter to oldest match", rare_enter);
+    report("oldest response to frame", rare_display);
     cx.update_window(handle.into(), |_, w, cx| w.press("escape", cx))
         .unwrap();
 

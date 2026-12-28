@@ -191,8 +191,10 @@ struct Desk {
     search: Entity<InputState>,
     focus: FocusHandle,
     brief: Entity<TextareaState>,
+    composer_rows: usize,
     briefs: HashMap<usize, String>,
     pending: HashSet<usize>,
+    submitting: HashSet<usize>,
     pinned: HashSet<usize>,
     pinned_only: bool,
     loaded: bool,
@@ -209,8 +211,34 @@ struct Desk {
     renaming: Option<threads::Rename>,
     finder: Option<find::Finder>,
     goal_editor: Option<goals::Editor>,
+    goal_drafts: HashMap<usize, String>,
     git: Option<git::Inspector>,
     extensions: extensions::Picker,
+}
+
+/// Drain only the frames already available. A Flow is a complete snapshot,
+/// so a newer text frame can replace its predecessor. Preserve every status
+/// change, permission, error, and non-stream event in its original order.
+fn event_batch(first: Event, rx: &Events) -> Vec<Event> {
+    const BURST: usize = 64;
+    let mut batch = vec![first];
+    for _ in 1..BURST {
+        let Ok(next) = rx.try_recv() else {
+            break;
+        };
+        if let (Some(Event::Flow(i, prev)), Event::Flow(j, incoming)) = (batch.last(), &next)
+            && i == j
+            && prev.phase == Phase::Running
+            && !prev.problem
+            && prev.chat_title == incoming.chat_title
+            && prev.meter_at == incoming.meter_at
+            && agent::Shape::of(prev) == agent::Shape::of(incoming)
+        {
+            batch.pop();
+        }
+        batch.push(next);
+    }
+    batch
 }
 
 impl Desk {
@@ -253,7 +281,10 @@ impl Desk {
                     this.submit_first(window, cx);
                     return;
                 }
-                if !matches!(ev, InputEvent::Change) || !this.loaded {
+                if !matches!(ev, InputEvent::Change)
+                    || !this.loaded
+                    || this.submitting.contains(&this.index)
+                {
                     return;
                 }
                 let value = editor.read(cx).value().to_string();
@@ -291,8 +322,13 @@ impl Desk {
         .detach();
         cx.spawn_in(window, async move |view, cx| {
             while let Ok(event) = rx.recv().await {
+                let batch = event_batch(event, &rx);
                 if view
-                    .update_in(cx, |this, window, cx| this.accept(event, window, cx))
+                    .update_in(cx, |this, window, cx| {
+                        for event in batch {
+                            this.accept(event, window, cx);
+                        }
+                    })
                     .is_err()
                 {
                     break;
@@ -359,6 +395,8 @@ impl Desk {
             renaming: None,
             finder: None,
             goal_editor: None,
+            goal_drafts: HashMap::new(),
+            composer_rows: 10,
             git: None,
             extensions: Default::default(),
             list,
@@ -370,6 +408,7 @@ impl Desk {
             brief,
             briefs: HashMap::new(),
             pending: HashSet::new(),
+            submitting: HashSet::new(),
             pinned: HashSet::new(),
             pinned_only: false,
             loaded: false,
@@ -390,6 +429,12 @@ impl Desk {
     fn accept(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
         match event {
             Event::Interrupted => cx.quit(),
+            Event::Evicted(i) => {
+                if i != self.index {
+                    self.agents.evict(i);
+                }
+                return;
+            }
             Event::Flow(i, panel) => return self.accept_flow(i, *panel, window, cx),
             Event::Models(provider, id, result) => {
                 if models::receive(provider, id, result, cx) {
@@ -408,21 +453,32 @@ impl Desk {
             Event::Restored(i, brief, reply, pinned) => {
                 self.restore_slot(i, brief, reply, pinned, window, cx)
             }
-            Event::Unsent(i, draft) => {
+            Event::Unsent(i, receipt, draft) => {
+                let newer = if i == self.index {
+                    self.agents.reply.read(cx).value().to_string()
+                } else {
+                    self.agents.unsent.remove(&i).unwrap_or_default()
+                };
+                let value = merged_draft(draft, newer);
+                if self
+                    .tx
+                    .send(Request::RestoredReply(i, receipt, value.clone()))
+                    .is_err()
+                {
+                    self.agents.error =
+                        Some("The worker closed. Copy your message before leaving.".into());
+                }
                 if i == self.index {
-                    let newer = self.agents.reply.read(cx).value().to_string();
-                    let value = merged_draft(draft, newer);
-                    self.save_reply(i, value.clone());
                     self.agents
                         .reply
                         .update(cx, |field, cx| field.set_value(value, window, cx));
                 } else {
-                    let newer = self.agents.unsent.remove(&i).unwrap_or_default();
-                    let value = merged_draft(draft, newer);
-                    self.save_reply(i, value.clone());
                     self.agents.unsent.insert(i, value);
                 }
             }
+            Event::GoalDrafts(drafts) => self.goal_drafts.extend(drafts),
+            Event::GoalCommitted(index, saved) => self.goal_committed(index, saved, window, cx),
+            Event::GoalHistory(token, page) => self.received_goals(token, page),
             Event::Replies(mut replies) => {
                 if let Some(text) = replies.remove(&self.index)
                     && self.agents.reply.read(cx).value().is_empty()
@@ -445,6 +501,20 @@ impl Desk {
                 }
             }
             Event::SaveFailed(error) => self.save_error = Some(error),
+            Event::Submitted(i, text, accepted) => {
+                if self.submitting.remove(&i) {
+                    if accepted && self.briefs.get(&i) == Some(&text) {
+                        self.briefs.remove(&i);
+                        self.pending.remove(&i);
+                    }
+                    if i == self.index {
+                        self.set_editor(window, cx);
+                        if !accepted && self.front {
+                            self.focus_composer(window, cx);
+                        }
+                    }
+                }
+            }
             Event::Saved(i, value) => {
                 if self.briefs.get(&i) == Some(&value) {
                     self.pending.remove(&i);
@@ -509,7 +579,7 @@ impl Desk {
         let shape = before.map(agent::Shape::of) != Some(agent::Shape::of(&panel));
         let crew = shape
             || before.is_none_or(|p| {
-                !agent::conversation::crew(p).eq(agent::conversation::crew(&panel))
+                !agent::conversation::legacy_crew(p).eq(agent::conversation::legacy_crew(&panel))
             });
         let decision = here
             && panel.approval.is_some()
@@ -586,6 +656,7 @@ impl Desk {
             && self.chat_titles.remove(&i).is_some()
         {
             self.briefs.remove(&i);
+            self.pending.remove(&i);
             self.rename(i, String::new());
             let _ = self.tx.send(Request::Brief(i, String::new()));
             if i == self.index {
@@ -744,6 +815,34 @@ impl Desk {
             }
             return;
         }
+        if self.agents.confirm.as_ref().is_some_and(|intent| {
+            !matches!(
+                intent,
+                agent::Confirm::Check(_) | agent::Confirm::Inspect(_)
+            )
+        }) {
+            // Modal controls share GPUI's normal button activation. Keep
+            // focus in the question, even when it overlays a goal editor.
+            let cancel = &self.agents.cancel_focus;
+            let approve = &self.agents.confirm_focus;
+            match key.key.as_str() {
+                "escape" => {
+                    self.agents.confirm = None;
+                    self.restore_focus(window, cx);
+                    cx.notify();
+                }
+                "tab" => return,
+                "enter" | "space"
+                    if !event.is_held
+                        && (cancel.is_focused(window) || approve.is_focused(window)) =>
+                {
+                    return;
+                }
+                _ => {}
+            }
+            cx.stop_propagation();
+            return;
+        }
         if self.extensions.showing() {
             if self.extension_key(key, window, cx) {
                 cx.stop_propagation();
@@ -760,6 +859,10 @@ impl Desk {
             return;
         }
         if self.goal_editor.is_some() {
+            if key.key == "escape" && self.leave_goal_history(cx) {
+                cx.stop_propagation();
+                return;
+            }
             if key.key == "escape" || (key.modifiers.control && key.key == "g") {
                 self.close_goal(window, cx);
                 cx.stop_propagation();
@@ -936,6 +1039,9 @@ fn measure() -> Div {
 
 impl Render for Desk {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.agents.focus_cancel) && self.agents.confirm.is_some() {
+            self.agents.cancel_focus.focus(window, cx);
+        }
         let open = self.rail_open(cx);
         let notice = if !self.project.is_available(self.index) {
             Some(
@@ -1000,7 +1106,7 @@ impl Render for Desk {
 
 #[cfg(all(test, feature = "ui-tests"))]
 #[path = "ui/bench.rs"]
-mod bench;
+pub(crate) mod bench;
 #[cfg(all(test, feature = "ui-tests"))]
 #[path = "ui/shell_tests.rs"]
 mod shell_tests;

@@ -29,6 +29,7 @@ impl Engine {
             i < self.project.items.len() && !self.closing,
             "Workspace closed"
         );
+        self.project.verify_checkout()?;
         let task = self.tasks.get(&i);
         let point = task.filter(|t| t.local).and_then(|t| t.checkpoint.clone());
         let note = task.and_then(|t| t.checkpoint_error.clone());
@@ -39,6 +40,7 @@ impl Engine {
                 !self.working() && self.queue.is_empty() && !reviewing && !self.writes_blocked,
                 "Stop active work and close review before undoing a file"
             );
+            self.load_conversation(i)?;
             let checkpoint = point.context("No turn checkpoint here")?;
             // No other request can pass the idle gate between the comparison
             // and the journaled exchange. The checkout layer still rechecks

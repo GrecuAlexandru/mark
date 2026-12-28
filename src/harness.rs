@@ -77,6 +77,8 @@ impl From<anyhow::Error> for Problem {
     }
 }
 
+pub const MAX_MESSAGE_BYTES: usize = 1_000_000;
+
 pub struct Turn {
     pub options: TurnOptions,
     pub provider: Provider,
@@ -102,18 +104,49 @@ pub enum NativeOperation {
     CompleteGoal,
 }
 
+/// Identity and high-water marks reported by the provider for the goal
+/// currently bound to this session. A same-name replacement is a new goal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalVersion {
+    pub created: Option<i64>,
+    pub updated: Option<i64>,
+    pub tokens: u64,
+    pub seconds: u64,
+}
+
 /// Authorization is scoped to one dispatch. Never serialize this struct.
 #[derive(Default)]
 pub struct TurnOptions {
+    /// The trusted profile can request the original per-tool approval path.
+    pub interactive: bool,
+    #[cfg(test)]
+    pub scripted_codex: bool,
+    /// A separate, non-resumable image review. Never an ordinary attachment.
+    pub read_only: bool,
+    pub checkout: Option<crate::project::Checkout>,
+    pub extension_source: Option<crate::project::ProfileSource>,
     pub extension: Option<crate::extensions::Selection>,
     pub operation: NativeOperation,
     pub dispatch_id: Option<Uuid>,
     pub reconcile_dispatch: Option<Uuid>,
     pub reconcile_goal: bool,
+    pub fresh_goal: bool,
+    pub goal_reserve: u64,
+    pub previous_goal: Option<(String, u64)>,
     pub expected_goal: Option<(String, u64)>,
+    pub expected_version: Option<GoalVersion>,
+    pub image_revision: Option<String>,
+    pub attachment: Option<SingleView>,
+    pub report: Option<Box<crate::visual::Report>>,
     pub account: Option<String>,
     pub skill: Option<(String, PathBuf)>,
     pub mcp: Option<(String, String)>,
+}
+
+impl TurnOptions {
+    pub fn full_access(&self) -> bool {
+        !self.read_only && !self.interactive
+    }
 }
 
 // Only the public identity fields returned by the authenticated client are
@@ -124,8 +157,20 @@ fn account_id(provider: Provider, fields: &[&str]) -> Option<String> {
     }
     let mut hash = blake3::Hasher::new();
     hash.update(provider.program().as_bytes());
-    for field in fields {
-        let value = field.trim().to_ascii_lowercase();
+    for (index, field) in fields.iter().enumerate() {
+        // Provider IDs are opaque and can be case-sensitive. Normalize
+        // human login addresses only, never stable user or workspace IDs.
+        let email = match (provider, fields) {
+            (Provider::Claude, _) => index == 0,
+            (Provider::Codex, ["workspace", _, kind, _]) => index == 3 && *kind == "email",
+            (Provider::Codex, _) => index == 2,
+            _ => false,
+        };
+        let value = if email {
+            field.trim().to_ascii_lowercase()
+        } else {
+            field.trim().to_owned()
+        };
         hash.update(&(value.len() as u64).to_le_bytes());
         hash.update(value.as_bytes());
     }
@@ -152,6 +197,8 @@ pub struct Activity {
 #[derive(Debug)]
 pub enum Signal {
     BeforeSend(tokio::sync::oneshot::Sender<()>),
+    GoalSlot(tokio::sync::oneshot::Sender<()>),
+    GoalVersion(GoalVersion),
     Account(String),
     Tickets(Vec<(String, String)>),
     Proof(crate::checkout::Proof),
@@ -161,11 +208,21 @@ pub enum Signal {
         seconds: u64,
     },
     GoalTurn,
+    /// Total measured root spend outside the native (paused) goal counter.
+    GoalReserve(u64),
+    /// The earlier completed objective is still installed after an interrupted replacement.
+    PreviousGoal,
+    /// A refusal must disarm subsequent automatic work.
+    Denied,
     Activity(Activity),
     Usage(Box<Usage>),
     Limits(Vec<Limit>),
     Session(String),
     Steerable,
+    /// No more live input. Process cleanup and sealing local edits can take longer.
+    ClientFinished {
+        success: bool,
+    },
     Text(String),
     /// A completed root assistant answer. Never infer it from deltas.
     Answer(String),
@@ -188,16 +245,93 @@ pub enum Control {
 type Sink<'a> = &'a (dyn Fn(Signal) + Send + Sync);
 type Controls = UnboundedReceiver<Control>;
 
+/// A manual comparison remains attached until its request has a durable
+/// delivery receipt. Retaking, detaching or editing it invalidates a request
+/// already waiting for login or model discovery.
+pub struct SingleView {
+    path: PathBuf,
+    file: fs::File,
+    revision: (u64, u64, u64, i64, i64),
+}
+
+impl SingleView {
+    pub fn open(path: &Path) -> Result<Self> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)?;
+        let metadata = file.metadata()?;
+        ensure!(metadata.is_file(), "Expected a regular attached image");
+        Ok(Self {
+            path: path.to_owned(),
+            file,
+            revision: Self::stamp(&metadata),
+        })
+    }
+    fn stamp(m: &fs::Metadata) -> (u64, u64, u64, i64, i64) {
+        (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec())
+    }
+    fn check(&self) -> Result<()> {
+        ensure!(
+            self.path
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file() && Self::stamp(&m) == self.revision),
+            "The attached capture changed. Check the latest view before sending again."
+        );
+        Ok(())
+    }
+    fn claim(&self, dispatch: Uuid) -> Result<()> {
+        self.check()?;
+        let path = self.path.with_file_name(format!("{dispatch}.png"));
+        fs::rename(&self.path, &path)?;
+        if path
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file() && Self::stamp(&m) == self.revision)
+        {
+            return Ok(());
+        }
+        // Never overwrite another attachment in a concurrent retake.
+        let _ = fs::hard_link(&path, &self.path);
+        bail!("The attached comparison changed. Check the latest view before sending again.")
+    }
+}
+
 /// The engine must durably disarm replay *before* a potentially billable
 /// write. A dropped or delayed receipt means the adapter may not send it.
 async fn before_send(turn: &Turn, emit: Sink<'_>) -> Result<()> {
-    if turn.options.dispatch_id.is_some() {
+    // Login and model discovery can outlast an editor save. Revalidate
+    // immediately before granting delivery of any source-bound images.
+    if let Some(expected) = &turn.options.image_revision {
+        let path = turn.cwd.clone();
+        let digest = tokio::task::spawn_blocking(move || {
+            crate::snapshot::stable(&path, &path).map(|files| crate::snapshot::digest(&files))
+        })
+        .await??;
+        ensure!(
+            &digest == expected,
+            "The local files changed before sending. Save a new revision and capture the views again."
+        );
+    }
+    if let Some(view) = &turn.options.attachment {
+        view.check()?;
+    }
+    if let Some(checkout) = &turn.options.checkout {
+        checkout.verify(&turn.cwd)?;
+    }
+    if let Some(source) = &turn.options.extension_source {
+        source.verify()?;
+    }
+    if let Some(dispatch) = turn.options.dispatch_id {
         let (receipt, wait) = tokio::sync::oneshot::channel();
         emit(Signal::BeforeSend(receipt));
         timeout(Duration::from_secs(12), wait)
             .await
             .context("Checkpoint timed out before sending")?
             .context("Stopped before sending")?;
+        if let Some(view) = &turn.options.attachment {
+            view.claim(dispatch)?;
+        }
     }
     Ok(())
 }
@@ -270,13 +404,19 @@ impl<T> Approvals<T> {
         let first = self.pending.front().is_some_and(|entry| matches(&entry.2));
         let prior = self.pending.len();
         self.pending.retain(|entry| !matches(&entry.2));
+        if prior == self.pending.len() {
+            return;
+        }
+        // Losing any outstanding permission (also a non-visible one) means
+        // a successful result can no longer authorize subsequent work.
+        emit(Signal::Denied);
         if first {
             emit(Signal::Withdrawn);
             emit(Signal::Status(
                 "Provider withdrew a permission request".into(),
             ));
             self.show(emit);
-        } else if prior != self.pending.len() {
+        } else {
             self.tickets(emit);
         }
     }
@@ -390,20 +530,34 @@ fn read_images(turn: &Turn) -> Result<Vec<String>> {
     ensure!(turn.images.len() <= 2, "Attach up to two PNG captures");
     turn.images
         .iter()
-        .map(|path| {
+        .enumerate()
+        .map(|(index, path)| {
             ensure!(
                 path.is_absolute() && path.symlink_metadata()?.is_file(),
                 "Expected an absolute PNG capture path"
             );
             let mut bytes = Vec::new();
             const MAX: u64 = 5_000_000;
-            fs::File::open(path)?
-                .take(MAX + 1)
-                .read_to_end(&mut bytes)?;
+            if let Some(view) = &turn.options.attachment {
+                ensure!(index == 0 && view.path == *path, "Unexpected capture");
+                view.check()?;
+                (&view.file).take(MAX + 1).read_to_end(&mut bytes)?;
+            } else {
+                use std::os::unix::fs::OpenOptionsExt;
+                fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                    .open(path)?
+                    .take(MAX + 1)
+                    .read_to_end(&mut bytes)?;
+            }
             ensure!(
                 bytes.len() <= MAX as usize && bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
                 "Each capture must be a PNG no larger than 5 MB"
             );
+            if let Some(report) = &turn.options.report {
+                report.verify_image(index, path, &bytes)?;
+            }
             Ok(STANDARD.encode(bytes))
         })
         .collect()
@@ -460,13 +614,20 @@ fn validate_checkout(cwd: &Path, root: &Path) -> Result<()> {
     Ok(())
 }
 
-fn isolated(cwd: &Path, state: &Path, root: &Path, read_only: bool) -> Result<(Command, PathBuf)> {
+fn isolated(
+    provider: Provider,
+    cwd: &Path,
+    state: &Path,
+    root: &Path,
+    read_only: bool,
+) -> Result<(Command, PathBuf)> {
     let home = PathBuf::from(env::var_os("HOME").context("Missing HOME")?).canonicalize()?;
     ensure!(
         cwd.is_dir()
             && cwd.canonicalize()? == cwd
             && cwd != home
             && !root.starts_with(cwd)
+            && state.parent() == Some(root)
             && !state.starts_with(cwd)
             && !cwd.starts_with(state),
         "Invalid workspace"
@@ -507,9 +668,14 @@ fn isolated(cwd: &Path, state: &Path, root: &Path, read_only: bool) -> Result<(C
     if sockets.is_dir() {
         cmd.arg("--tmpfs").arg(sockets);
     }
+    crate::privacy::isolate(&mut cmd, Some(provider), Some(cwd))?;
     cmd.arg(if read_only { "--ro-bind" } else { "--bind" })
         .arg(cwd)
         .arg(cwd);
+    // Reserve a mount point only in the empty namespace. Keep the parent
+    // read-only even for nested tools. A client binds just its selected
+    // state directory after this, and probes retain their own scratch mount.
+    cmd.arg("--dir").arg(state).arg("--remount-ro").arg(root);
     // Keep Git history and index visible for status/diff, without granting
     // implicit permission to change branches, stage files or create worktrees.
     if local && !read_only {
@@ -566,7 +732,7 @@ fn sandbox(
     root: &Path,
     read_only: bool,
 ) -> Result<Command> {
-    sandbox_with_extension(provider, cwd, state, root, read_only, None)
+    sandbox_with_extension(provider, cwd, state, root, read_only, None, false)
 }
 
 fn sandbox_with_extension(
@@ -576,8 +742,9 @@ fn sandbox_with_extension(
     root: &Path,
     read_only: bool,
     extension: Option<&crate::extensions::Selection>,
+    full_access: bool,
 ) -> Result<Command> {
-    let (mut cmd, home) = isolated(cwd, state, root, read_only)?;
+    let (mut cmd, home) = isolated(provider, cwd, state, root, read_only)?;
     find(provider)?;
     match provider {
         Provider::Codex => {
@@ -618,6 +785,9 @@ fn sandbox_with_extension(
                 .arg(state)
                 .arg(projects)
                 .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+                // Keep delegation attached to the live turn. Claude can
+                // otherwise return its result before a default Agent finishes.
+                .env("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "1")
                 .env("DISABLE_AUTOUPDATER", "1")
                 .args([
                     "--",
@@ -625,10 +795,10 @@ fn sandbox_with_extension(
                     "--restricted",
                     "--strict-mcp-config",
                     "--settings",
-                    r#"{"disableAllHooks":true,"autoMemoryEnabled":false}"#,
+                    claude::SETTINGS,
                 ]);
         }
-        Provider::OpenCode => opencode::prepare(&mut cmd, &home, cwd, state)?,
+        Provider::OpenCode => opencode::prepare(&mut cmd, &home, state, full_access)?,
     }
     Ok(cmd)
 }
@@ -739,7 +909,15 @@ pub async fn discover(
     let state = tempfile::Builder::new()
         .prefix("client-")
         .tempdir_in(&root)?;
-    let mut cmd = sandbox(provider, cwd.path(), state.path(), &root, false)?;
+    let mut cmd = sandbox_with_extension(
+        provider,
+        cwd.path(),
+        state.path(),
+        &root,
+        false,
+        None,
+        config.is_some_and(|agents| !agents.ask_for_permissions),
+    )?;
     if let Some(agents) = config {
         let (model, effort) = agents.default_for(provider);
         ensure!(
@@ -749,7 +927,10 @@ pub async fn discover(
         // Exercise the configured client startup in a throwaway empty directory.
         // Never call a turn method or send a user block on the discovery path.
         let settings = Turn {
-            options: Default::default(),
+            options: TurnOptions {
+                interactive: agents.ask_for_permissions,
+                ..Default::default()
+            },
             provider,
             cwd: cwd.path().into(),
             prompt: String::new(),
@@ -770,13 +951,18 @@ pub async fn discover(
             let confirmed = match provider {
                 Provider::Codex => {
                     codex::start_thread(&mut pipe, &settings).await?;
-                    "workspace sandbox and approval policy confirmed"
+                    "sandbox and approval policy confirmed"
                 }
-                Provider::Claude => "catalog and manual permissions confirmed",
+                Provider::Claude => "catalog and tool policy confirmed",
                 Provider::OpenCode => "catalog confirmed",
             };
+            let permissions = if settings.options.full_access() {
+                "full local permissions"
+            } else {
+                "interactive permissions"
+            };
             Ok::<_, anyhow::Error>(format!(
-                "{} · {model} · {effort} · {confirmed} · no prompt sent",
+                "{} · {model} · {effort} · {permissions} · {confirmed} · no prompt sent",
                 catalog.source
             ))
         })
@@ -795,13 +981,39 @@ pub async fn discover(
     .await
 }
 
+fn validate_scope(turn: &Turn) -> Result<()> {
+    if let Some(source) = &turn.options.extension_source {
+        source.verify()?;
+    }
+    if turn.options.read_only {
+        ensure!(
+            matches!(turn.provider, Provider::Claude | Provider::Codex)
+                && !turn.images.is_empty()
+                && turn.options.attachment.is_none()
+                && matches!(turn.options.operation, NativeOperation::Message)
+                && turn.session.is_none()
+                && !turn.options.reconcile_goal
+                && turn.options.extension.is_none()
+                && turn.options.skill.is_none()
+                && turn.options.mcp.is_none(),
+            "Use a fresh visual review with images only. Extensions and session controls are unavailable."
+        );
+    } else {
+        ensure!(
+            turn.options.report.is_none(),
+            "Visual reports require read-only review"
+        );
+    }
+    Ok(())
+}
+
 pub async fn run(
     turn: Turn,
     task_key: &str,
-    read_only: bool,
     emit: impl Fn(Signal) + Send + Sync + 'static,
     mut controls: Controls,
 ) -> Result<()> {
+    validate_scope(&turn)?;
     ensure!(Uuid::parse_str(task_key).is_ok(), "Invalid local task");
     ensure!(
         model_id(turn.provider, &turn.model)
@@ -812,7 +1024,9 @@ pub async fn run(
     ensure!(
         (!matches!(turn.options.operation, NativeOperation::Message)
             || !turn.prompt.trim().is_empty())
-            && turn.prompt.len() <= 1_000_000,
+            // Component prompts can carry both the original objective and
+            // this message, plus revision metadata and owner feedback.
+            && turn.prompt.len() <= 2 * MAX_MESSAGE_BYTES + 512 * 1024,
         "Empty or oversized brief"
     );
     let root = storage_root()?;
@@ -853,8 +1067,9 @@ pub async fn run(
         &turn.cwd,
         &state,
         &root,
-        read_only,
+        turn.options.read_only,
         turn.options.extension.as_ref(),
+        turn.options.full_access(),
     )?;
     crate::extensions::configure(&mut cmd, &turn)?;
     if turn.provider == Provider::Codex
@@ -873,6 +1088,13 @@ pub async fn run(
         "Checking {:?} sign-in and model",
         turn.provider
     )));
+    if turn.provider == Provider::Claude && turn.session.is_some() && turn.options.account.is_some()
+    {
+        // Claude accepts the saved identifier on its command line. Before
+        // starting a process that can read it, verify the subscription in an
+        // empty directory without access to this task's provider state.
+        preflight_claude(&turn, catalog(Provider::Claude), &emit, &mut controls).await?;
+    }
     drive(
         cmd,
         turn.provider,
@@ -892,6 +1114,7 @@ pub(crate) async fn fixture(
     emit: impl Fn(Signal) + Send + Sync + 'static,
     mut controls: Controls,
 ) -> Result<()> {
+    validate_scope(&turn)?;
     let images = read_images(&turn)?;
     drive(
         cmd,
@@ -916,6 +1139,24 @@ async fn cancel_before_start(controls: &mut Controls, emit: Sink<'_>) {
     }
 }
 
+async fn preflight_claude(
+    turn: &Turn,
+    probe: impl Future<Output = Result<Catalog>>,
+    emit: Sink<'_>,
+    controls: &mut Controls,
+) -> Result<()> {
+    let identity = tokio::select! {
+        biased;
+        _ = cancel_before_start(controls, emit) => bail!("Stopped before loading the saved session"),
+        result = probe => result?,
+    };
+    ensure!(
+        identity.account.is_some() && identity.account == turn.options.account,
+        "The signed-in Claude account changed or cannot be verified. Switch back or start a new session."
+    );
+    identity.verify(turn)
+}
+
 async fn drive(
     mut cmd: Command,
     provider: Provider,
@@ -925,6 +1166,11 @@ async fn drive(
     controls: &mut Controls,
 ) -> Result<String> {
     ensure!(
+        provider != Provider::OpenCode
+            || (images.is_empty() && turn.is_none_or(|t| t.images.is_empty())),
+        "OpenCode cannot send these images. Select a model with image support or detach the views."
+    );
+    ensure!(
         !matches!(provider, Provider::OpenCode) || turn.is_none_or(|t| t.options.account.is_none()),
         "OpenCode cannot verify this session owner. Start a new conversation."
     );
@@ -933,7 +1179,12 @@ async fn drive(
     let outcome = async {
         let mut session = String::new();
         let init = async {
+            let account_only = provider == Provider::Codex && turn.is_some_and(|t|
+                matches!(t.options.operation, NativeOperation::ClearGoal | NativeOperation::CompleteGoal));
             let catalog = match (provider, turn) {
+                // Cleanup operates on an unloaded thread. Its original model
+                // may have retired. Always verify the owner in the outer gate.
+                (Provider::Codex, _) if account_only => codex::account_only(&mut pipe).await?,
                 (Provider::Codex, _) => codex::initialize(&mut pipe).await?,
                 (Provider::Claude, _) => claude::initialize(&mut pipe).await?,
                 // A session is opened in the project it works in, so its
@@ -944,7 +1195,7 @@ async fn drive(
                 }
                 (Provider::OpenCode, None) => bail!("Use the catalog to check OpenCode"),
             };
-            if let Some(t) = turn {
+            if let Some(t) = turn && !account_only {
                 catalog.verify(t)?;
             }
             Ok::<_, anyhow::Error>(catalog)
@@ -963,11 +1214,21 @@ async fn drive(
                 emit(Signal::Account(identity.clone()));
             }
             emit(Signal::Status(format!("Requested {} · {}", t.model, t.effort)));
-            match provider {
-                Provider::Codex => codex::run(&mut pipe, t, images, emit, controls).await?,
-                Provider::Claude => claude::run(&mut pipe, t, images, emit, controls).await?,
-                Provider::OpenCode => opencode::run(&mut pipe, t, &session, emit, controls).await?,
+            let result = match provider {
+                Provider::Codex => codex::run(&mut pipe, t, images, emit, controls).await,
+                Provider::Claude => claude::run(&mut pipe, t, images, emit, controls).await,
+                Provider::OpenCode => opencode::run(&mut pipe, t, &session, emit, controls).await,
+            };
+            // The final event can race a user action. Stop accepting controls
+            // before waiting for process exit. Never replay a late instruction.
+            controls.close();
+            while let Ok(control) = controls.try_recv() {
+                if matches!(control, Control::Steer(_) | Control::Child { text: Some(_), .. }) {
+                    emit(Signal::Status("The turn ended. The instruction was not sent.".into()));
+                }
             }
+            emit(Signal::ClientFinished { success: result.is_ok() });
+            result?;
         }
         Ok(catalog.summary())
     }.await;

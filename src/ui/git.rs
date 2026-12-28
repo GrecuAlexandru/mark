@@ -58,7 +58,7 @@ impl Desk {
         }
         let id = Uuid::new_v4();
         self.goal_editor = None;
-        self.extensions = Default::default();
+        self.extensions.close_menu();
         self.finder = None;
         self.agents.confirm = None;
         self.git = Some(Inspector {

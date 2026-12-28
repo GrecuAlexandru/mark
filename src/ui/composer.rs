@@ -4,6 +4,35 @@ use super::agent::{Confirm, Followup, active, editable};
 use super::*;
 use gpui::component::menu::DropdownMenu;
 
+/// Share the space left by the action rows between the scrollable parts of
+/// the dock. Keeping the editor's own row limit in sync preserves caret
+/// scrolling when a permission arrives in the middle of a long draft.
+#[derive(Clone, Copy)]
+struct DockLimits {
+    rows: usize,
+    question: Pixels,
+    queued: Pixels,
+}
+
+impl DockLimits {
+    const FULL: Self = Self {
+        rows: 10,
+        question: px(180.),
+        queued: px(120.),
+    };
+
+    fn fit(height: f32, approval: bool, expanded_queue: bool) -> Self {
+        let total =
+            220. + if approval { 180. } else { 0. } + if expanded_queue { 120. } else { 0. };
+        let fraction = (height / total).clamp(0., 1.);
+        Self {
+            rows: ((10. * fraction).floor() as usize).max(1),
+            question: px((9. * fraction).floor().max(2.) * 20.),
+            queued: px((6. * fraction).floor().max(2.) * 20.),
+        }
+    }
+}
+
 const STARTERS: [(&str, IconName, &str); 3] = [
     (
         "Explore project",
@@ -71,24 +100,76 @@ impl Desk {
                     .children(status)
                     .children(self.goal_link(cx))
                     .children(self.problem(cx))
-                    .child(self.composer(window, cx)),
+                    .child(self.composer(DockLimits::FULL, window, cx)),
             )
     }
 
     pub(super) fn dock(&mut self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let goal = self.goal_link(cx);
+        let problem = self.problem(cx);
+        let draft = self.draft_bar(cx);
+        let panel = self.agents.panels.get(&self.index);
+        let approval = panel.is_some_and(|p| p.approval.is_some());
+        let queued = panel.is_some_and(|p| p.pending.is_some());
+        let expanded = queued && self.agents.thread.pending_open;
+        let height = f32::from(chrome::content_size(window).height) - chrome::HEIGHT;
+        let details = if goal.is_some() || problem.is_some() || draft.is_some() {
+            let mut max = 0_f32;
+            if goal.is_some() {
+                max += ROW + 8.;
+            }
+            if problem.is_some() {
+                max += 88.;
+            }
+            if draft.is_some() {
+                max += if self.agents.thread.draft_open {
+                    326.
+                } else {
+                    46.
+                };
+            }
+            Some(max.min(height * if approval || queued { 0.15 } else { 0.4 }))
+        } else {
+            None
+        };
+        // Reserve the toolbar, field padding, dock margins and a few lines
+        // of transcript. Only bodies scroll, never the decision or Stop.
+        let mut available = height - 156. - details.unwrap_or_default();
+        if approval {
+            available -= 96.;
+        }
+        if queued {
+            available -= if expanded { 18. } else { 42. };
+        }
+        if self.viewing_child() {
+            available -= 36.;
+        }
+        if panel.is_some_and(|p| p.uncertain) || !self.project.is_available(self.index) {
+            available -= 56.;
+        }
+        let limits = DockLimits::fit(available, approval, expanded);
         measure()
             .flex_shrink_0()
             .gap_2()
             .pt_1()
             .pb_4()
-            .children(self.approval(cx))
-            .children(self.goal_link(cx))
-            .children(self.problem(cx))
-            .children(self.draft_bar(cx))
+            .children(self.approval(limits, cx))
+            .when_some(details, |dock, max| {
+                dock.child(
+                    column()
+                        .id("conversation-details")
+                        .gap_2()
+                        .max_h(px(max))
+                        .overflow_y_scroll()
+                        .children(goal)
+                        .children(problem)
+                        .children(draft),
+                )
+            })
             .child(if self.view_only() {
                 self.retired(cx).into_any_element()
             } else {
-                self.composer(window, cx)
+                self.composer(limits, window, cx)
             })
     }
 
@@ -154,11 +235,22 @@ impl Desk {
     }
 
     /// A decision blocks the agent, so it sits where the next message would go.
-    fn approval(&self, cx: &Context<Self>) -> Option<AnyElement> {
+    fn approval(&self, limits: DockLimits, cx: &Context<Self>) -> Option<AnyElement> {
         let index = self.index;
         let panel = self.agents.panels.get(&index)?;
         let (id, question) = panel.approval.clone()?;
         let pending = panel.tickets.len();
+        let lines = question.lines().count();
+        let scroll = px(20. * lines as f32) > limits.question;
+        let owner = panel.tickets.first().and_then(|(actor, _)| {
+            agent::conversation::children(panel)
+                .into_iter()
+                .find(|c| c.id == actor && !actor.is_empty())
+        });
+        let heading = owner.map_or_else(
+            || "Permission request".into(),
+            |c| format!("Permission request · {}", c.label()),
+        );
         let answer = |allow: bool| {
             let id = id.clone();
             action(
@@ -180,41 +272,86 @@ impl Desk {
                 }
             }))
         };
-        Some(
-            column()
-                .id("approval")
-                .role(Role::Alert)
-                .aria_label("Permission request")
-                .test_support()
-                .gap_2()
-                .p_3()
-                .bg(rgb(RAISED))
-                .border_1()
-                .border_color(rgb(0x5a4a2e))
-                .rounded(px(RADIUS_L))
-                .child(
-                    row()
-                        .child(icon(IconName::ShieldCheck, 15., AMBER))
-                        .child(title("Permission request").text_size(px(UI)))
-                        .when(pending > 1, |r| {
-                            r.child(caption(format!("{} more waiting", pending - 1)))
-                        }),
-                )
-                .child(
+        let card = column()
+            .id("approval")
+            .role(Role::Alert)
+            .aria_label(heading.clone())
+            .test_support()
+            .gap_2()
+            .p_3()
+            .bg(rgb(RAISED))
+            .border_1()
+            .border_color(rgb(0x5a4a2e))
+            .rounded(px(RADIUS_L))
+            .child(
+                row()
+                    .child(icon(IconName::ShieldCheck, 15., AMBER))
+                    .child(title(heading).text_size(px(UI)).truncate().min_w_0())
+                    .when(pending > 1, |r| {
+                        r.child(caption(format!("{} more waiting", pending - 1)))
+                    }),
+            )
+            .child(
+                div().id("approval-question").test_support().child(
                     div()
-                        .id("approval-question")
-                        .max_h(px(180.))
-                        .overflow_y_scroll()
-                        .child(text(question, UI, INK).line_height(px(20.))),
-                )
-                .child(row().justify_end().child(answer(false)).child(answer(true)))
+                        .h_auto()
+                        .max_h(limits.question)
+                        .pr_2()
+                        .child(
+                            text(question, UI, INK)
+                                .id("approval-copy")
+                                .test_support()
+                                .line_height(px(20.)),
+                        )
+                        .overflow_y_scrollbar(),
+                ),
+            )
+            .child(
+                row()
+                    .justify_end()
+                    .when(scroll, |r| {
+                        r.child(
+                            caption(format!("Scroll to review all {lines} lines"))
+                                .id("permission-more")
+                                .test_support()
+                                .truncate()
+                                .min_w_0()
+                                .flex_1(),
+                        )
+                    })
+                    .child(answer(false))
+                    .child(answer(true)),
+            );
+        // A provider can withdraw the visible ticket between press and
+        // release. Give each ticket its own GPUI click and scroll state.
+        Some(
+            div()
+                .id(format!("ticket-{index}-{id}"))
+                .child(card)
                 .into_any_element(),
         )
     }
 
+    fn viewing_child(&self) -> bool {
+        self.agents
+            .thread
+            .agent
+            .as_ref()
+            .is_some_and(|id| !id.is_empty())
+    }
+
+    fn stop_label(&self, p: &Panel) -> &'static str {
+        if p.phase == Phase::Checking {
+            "Stop checks"
+        } else if self.viewing_child() {
+            "Stop entire turn"
+        } else {
+            "Stop agent"
+        }
+    }
+
     pub(super) fn stop_button(&self, p: &Panel, cx: &Context<Self>) -> Button {
-        let checks = p.phase == Phase::Checking;
-        let name = if checks { "Stop checks" } else { "Stop agent" };
+        let name = self.stop_label(p);
         Button::new("stop-agent")
             .primary()
             .child(div().size(px(10.)).rounded(px(2.)).bg(rgb(BASE)))
@@ -252,26 +389,31 @@ impl Desk {
     ) -> gpui::component::menu::PopupMenu {
         use chrome::menu_item;
         let fresh = !self.has_task();
+        let decision = self
+            .agents
+            .panels
+            .get(&self.index)
+            .is_some_and(|p| p.approval.is_some());
         menu = menu.item(
             menu_item("Goal…", desk, |this, window, cx| {
                 this.open_goal(window, cx)
             })
             .icon(IconName::ListChecks)
-            .disabled(!self.loaded),
+            .disabled(!self.loaded || decision),
         );
         menu = menu.item(
             menu_item("Local changes…", desk, |this, window, cx| {
                 this.open_git(window, cx)
             })
             .icon(IconName::GitFork)
-            .disabled(!self.loaded),
+            .disabled(!self.loaded || decision),
         );
         menu = menu.item(
             menu_item("Extensions…", desk, |this, window, cx| {
                 this.open_extensions(window, cx)
             })
             .icon(IconName::ListChecks)
-            .disabled(!self.may_choose_model() || !self.loaded),
+            .disabled(!self.may_choose_model() || !self.loaded || decision),
         );
         if self.is_chat() {
             let field = if fresh {
@@ -333,8 +475,11 @@ impl Desk {
         } else {
             &self.brief
         };
-        if self.loaded && field.read(cx).value().is_empty() {
-            field.update(cx, |field, cx| field.set_value(body.to_owned(), window, cx));
+        if self.loaded
+            && !self.submitting.contains(&self.index)
+            && field.read(cx).value().is_empty()
+        {
+            field.update(cx, |field, cx| field.insert(body.to_owned(), window, cx));
         }
         self.focus_composer(window, cx);
         cx.notify();
@@ -342,6 +487,9 @@ impl Desk {
 
     /// Put an earlier message back in the field. Nothing is sent.
     pub(super) fn reuse(&mut self, body: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.loaded {
+            return;
+        }
         self.agents.edit_brief = false;
         let current = self.agents.reply.read(cx).value().to_string();
         let next = if current.trim().is_empty() {
@@ -364,7 +512,7 @@ impl Desk {
         cx.notify();
     }
 
-    fn queued(&self, message: &str, cx: &Context<Self>) -> Div {
+    fn queued(&self, message: &str, limits: DockLimits, cx: &Context<Self>) -> Div {
         let open = self.agents.thread.pending_open;
         let scheduled = self
             .agents
@@ -391,11 +539,17 @@ impl Desk {
                             .min_w_0()
                             .flex_1()
                             .child(if open {
-                                text(message.to_owned(), UI, BODY)
+                                div()
                                     .id("queued-text")
-                                    .max_h(px(120.))
-                                    .overflow_y_scroll()
-                                    .line_height(px(20.))
+                                    .test_support()
+                                    .child(
+                                        text(message.to_owned(), UI, BODY)
+                                            .h_auto()
+                                            .pr_2()
+                                            .max_h(limits.queued)
+                                            .line_height(px(20.))
+                                            .overflow_y_scrollbar(),
+                                    )
                                     .into_any_element()
                             } else {
                                 text(
@@ -412,16 +566,21 @@ impl Desk {
                             })),
                     )
                     .when(!scheduled, |r| {
-                        r.child(action("edit-pending", "Edit").ghost().on_click(cx.listener(
-                            move |this, _, window, cx| {
-                                if this.agents.panels.get(&this.index).is_some_and(|p| {
-                                    p.pending.as_ref() == Some(&draft) && !p.scheduled
-                                }) {
-                                    this.reuse(&draft, window, cx);
-                                    this.command(Action::Dequeue, cx);
-                                }
-                            },
-                        )))
+                        r.child(
+                            action("edit-pending", "Edit")
+                                .ghost()
+                                .disabled(!self.loaded)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if this.loaded
+                                        && this.agents.panels.get(&this.index).is_some_and(|p| {
+                                            p.pending.as_ref() == Some(&draft) && !p.scheduled
+                                        })
+                                    {
+                                        this.reuse(&draft, window, cx);
+                                        this.command(Action::Dequeue, cx);
+                                    }
+                                })),
+                        )
                     })
                     .child(
                         tool("dequeue", IconName::X, "Remove from the queue").on_click(
@@ -444,8 +603,18 @@ impl Desk {
             .as_ref()
             .map(|p| p.root.display().to_string())
             .unwrap_or_default();
+        let interactive = self
+            .project
+            .profile
+            .as_ref()
+            .is_some_and(|p| p.agents.ask_for_permissions);
+        let policy = if interactive {
+            "Tool approvals enabled."
+        } else {
+            "Full permissions. Commands and edits run without asking."
+        };
         let hint = format!(
-            "Agents edit {folder} directly on its current branch. Show local changes (Ctrl+Shift+G)."
+            "{policy} Agents edit {folder} directly on its current branch. Show local changes (Ctrl+Shift+G)."
         );
         row()
             .id("environment")
@@ -455,7 +624,7 @@ impl Desk {
             .child(icon(IconName::Folder, 14., MUTED))
             .child(caption("Local"))
             .test_support()
-            .aria_label("Works in the local checkout")
+            .aria_label(format!("Local checkout. {policy}"))
             .role(Role::Button)
             .cursor_pointer()
             .rounded(px(RADIUS))
@@ -464,7 +633,36 @@ impl Desk {
             .tooltip(move |window, cx| Tooltip::new(hint.clone()).max_w(px(280.)).build(window, cx))
     }
 
-    fn composer(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn composer(
+        &mut self,
+        limits: DockLimits,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if self.composer_rows != limits.rows {
+            let shrinking = self.composer_rows > limits.rows;
+            self.composer_rows = limits.rows;
+            for field in [&self.brief, &self.agents.reply] {
+                field.update(cx, |field, cx| {
+                    field.set_auto_grow(1, limits.rows, cx);
+                    // Auto-grow alone doesn't scroll an existing caret back
+                    // into view when the viewport gets shorter.
+                    if shrinking
+                        && field.focus_handle(cx).is_focused(window)
+                        && let Some((caret, line)) = field.cursor_layout()
+                        && let Some(bounds) = field.text_bounds()
+                    {
+                        let offset = field.scroll_offset();
+                        let bottom = caret.bottom() + offset.y;
+                        let next = bounds.top() + line * limits.rows as f32;
+                        if bottom <= bounds.bottom() && bottom > next {
+                            field
+                                .set_scroll_offset(point(offset.x, offset.y - (bottom - next)), cx);
+                        }
+                    }
+                });
+            }
+        }
         let brief = !self.has_task() || self.agents.edit_brief;
         let field = if brief {
             &self.brief
@@ -483,7 +681,7 @@ impl Desk {
             .bordered(false)
             .text_size(px(READ))
             .line_height(px(22.))
-            .disabled(brief && !self.loaded)
+            .disabled(!self.loaded || (brief && self.submitting.contains(&self.index)))
             .accessibility_id(if brief { "brief" } else { "reply" })
             .aria_label(match (brief, self.is_chat()) {
                 (true, false) => "Review brief",
@@ -526,14 +724,8 @@ impl Desk {
         };
         let queued = panel
             .and_then(|p| p.pending.as_ref())
-            .map(|message| self.queued(message, cx));
-        let aside = self
-            .agents
-            .thread
-            .agent
-            .as_ref()
-            .is_some_and(|name| !name.is_empty())
-            && !brief;
+            .map(|message| self.queued(message, limits, cx));
+        let aside = self.viewing_child() && !brief;
         column()
             .id("composer")
             .test_support()
@@ -546,7 +738,7 @@ impl Desk {
             .children(queued)
             .children(self.extension_link(cx))
             .when(aside, |el| {
-                el.child(self.child_destination(panel, empty, cx))
+                el.child(self.child_destination(panel, target, empty, cx))
             })
             .when(panel.is_some_and(|p| p.uncertain), |el| {
                 el.child(
@@ -583,7 +775,10 @@ impl Desk {
         if self.project.profile.is_none() {
             return bar;
         }
-        let blocked = empty || !self.loaded || (!self.is_chat() && self.busy());
+        let blocked = empty
+            || !self.loaded
+            || self.submitting.contains(&self.index)
+            || (!self.is_chat() && self.busy());
         let id = if self.is_chat() {
             "send-chat"
         } else {
@@ -608,23 +803,35 @@ impl Desk {
 
     /// Enter has one destination. Direct child input is a separate, explicit
     /// action whose address includes the original provider turn and attempt.
-    fn child_destination(&self, panel: Option<&Panel>, empty: bool, cx: &Context<Self>) -> Div {
+    fn child_destination(
+        &self,
+        panel: Option<&Panel>,
+        target: Option<Followup>,
+        empty: bool,
+        cx: &Context<Self>,
+    ) -> Div {
         let selection = self.agents.thread.agent.as_deref().unwrap_or_default();
         let child = panel.and_then(|p| p.participants.iter().find(|c| c.id == selection));
-        let mut bar = row().gap_1().px_3().pt_2().child(
-            caption("Enter sends to the orchestrator")
-                .truncate()
-                .flex_1()
-                .min_w_0(),
-        );
+        let destination = match target {
+            Some(Followup::Queue) => "Enter queues for the orchestrator",
+            Some(Followup::Start(_)) => "Enter starts a new session",
+            Some(_) => "Enter sends to the orchestrator",
+            None if panel.is_some_and(|p| p.approval.is_some()) => "Waiting for your decision",
+            None => "Orchestrator unavailable",
+        };
+        let mut bar = row()
+            .gap_1()
+            .px_3()
+            .pt_2()
+            .child(caption(destination).truncate().flex_1().min_w_0());
         if let Some(target) = child.and_then(|c| c.target.as_ref()).cloned() {
             if target.direct {
                 let address = target.clone();
                 bar = bar.child(
-                    action("message-child", "Send to agent")
+                    action("message-child", "Send to child")
                         .ghost()
                         .tooltip("Send only to the selected agent")
-                        .disabled(empty)
+                        .disabled(empty || !self.loaded)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             let text = this.agents.reply.read(cx).value().to_string();
                             if !text.trim().is_empty() && this.selected_target() == Some(&address) {
@@ -638,7 +845,7 @@ impl Desk {
                 );
             }
             bar = bar.child(
-                action("stop-child", "Stop agent")
+                action("stop-child", "Stop child")
                     .ghost()
                     .tooltip("Stop only the selected agent")
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -673,7 +880,7 @@ impl Desk {
         let p = &self.agents.panels[&self.index];
         let provider = self.agents.provider(self.index);
         if self.is_chat()
-            && p.phase == Phase::Failed
+            && (p.phase == Phase::Failed || p.unknown_owner.is_some())
             && p.pending.is_none()
             && target == Some(Followup::Resume)
             && let Some(current) = p.provider
@@ -681,16 +888,16 @@ impl Desk {
             bar = bar.child(
                 action(
                     "recover-chat",
-                    format!("New {} session", agent::provider_name(current)),
+                    "New session",
                 )
                 .ghost()
-                .tooltip("Send this message with the original objective in the same local checkout, without resuming the failed session")
-                .disabled(empty)
+                .tooltip("Send this message with the original objective in the same local checkout, without loading the saved session")
+                .disabled(empty || !self.loaded)
                 .on_click(cx.listener(move |this, _, window, cx| {
                     let msg = this.agents.reply.read(cx).value().to_string();
                     if !msg.trim().is_empty()
                         && this.agents.panels.get(&this.index).is_some_and(|p| {
-                            p.phase == Phase::Failed
+                            (p.phase == Phase::Failed || p.unknown_owner.is_some())
                                 && p.provider == Some(current)
                                 && p.pending.is_none()
                         })
@@ -752,13 +959,23 @@ impl Desk {
                 "steer",
                 IconName::ArrowUp,
                 "Steer",
-                "Send now to the running agent  Enter",
+                if self.viewing_child() {
+                    "Send now to the orchestrator  Enter"
+                } else {
+                    "Send now to the running agent  Enter"
+                },
             )),
             Some(Followup::Queue) => Some(send(
                 "queue",
                 IconName::ArrowUp,
                 "Queue",
                 "Send after the current turn finishes  Enter",
+            )),
+            Some(Followup::Resume) if p.uncertain => Some(send(
+                "resume-agent",
+                IconName::ArrowUp,
+                "Send",
+                "Send a new instruction after checking the local files  Enter",
             )),
             Some(Followup::Resume)
                 if p.phase == Phase::Paused || (empty && !self.settled(target)) =>
@@ -786,7 +1003,7 @@ impl Desk {
         }
         if running {
             bar = bar.child(
-                tool("stop-agent", IconName::Square, "Stop agent")
+                tool("stop-agent", IconName::Square, self.stop_label(p))
                     .size(px(ROW))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.command(Action::Stop, cx);
@@ -795,7 +1012,7 @@ impl Desk {
         }
         match primary {
             Some(button) => bar.child(button.ml_1().disabled(idle).on_click(submit)),
-            None if self.busy() => bar,
+            None if self.busy() || self.agents.confirm.is_some() => bar,
             None => bar.child(
                 caption(if p.approval.is_some() {
                     "Waiting for your decision"
@@ -848,6 +1065,7 @@ impl Desk {
     pub(super) fn can_archive(&self, i: usize) -> bool {
         self.agents.panels.get(&i).is_some_and(|p| {
             (p.phase != Phase::Idle || p.goal.is_some())
+                && p.goal.as_ref().is_none_or(|g| !g.linked())
                 && !active(p.phase)
                 && p.phase != Phase::Conflict
         }) && !self.busy()

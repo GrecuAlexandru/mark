@@ -10,6 +10,11 @@ use gpui::test::TestWindowExt;
 use tokio::sync::mpsc::UnboundedReceiver;
 use workspace::Workspace;
 
+#[path = "shell_tests/local.rs"]
+mod local;
+#[path = "shell_tests/stack.rs"]
+mod stack;
+
 fn line(key: &str, agent: &str, kind: &str, title: &str, text: &str, status: &str) -> Line {
     Line {
         key: key.into(),
@@ -447,6 +452,7 @@ impl Stage {
             can_queue: true,
             workspace: Some(root.into()),
             choice: Some(Choice {
+                login: None,
                 provider: Provider::Codex,
                 model: "gpt-6.2-astra".into(),
                 effort: "high".into(),
@@ -486,11 +492,13 @@ impl Stage {
                 space.update(cx, |space, _| {
                     space.stage(
                         Folder {
+                            checkout: None,
                             root: root.into(),
                             name: "Studio".into(),
                             profile: None,
                         },
                         Folder {
+                            checkout: None,
                             root: "/fixture/atlas".into(),
                             name: "Atlas".into(),
                             profile: None,

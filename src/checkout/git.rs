@@ -2,15 +2,15 @@
 //! filters, fsmonitor hook, diff drivers or textconv programs. Compare the
 //! literal index and HEAD blobs against pinned local files.
 use super::{Cache, Checkout, Dir, FILE_LIMIT, Store, digest, snapshot};
+use crate::project::git::{Objects, read, valid_oid};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
-    io::{BufRead, BufReader, Read, Write},
+    io::Read,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
-    process::{Child, ChildStdout, Command, Stdio},
 };
 
 const MAX_LIST: usize = 8 * 1024 * 1024;
@@ -24,57 +24,6 @@ pub(crate) struct Blob {
 }
 
 pub(crate) type Index = BTreeMap<String, Blob>;
-
-fn command(root: &Path) -> Command {
-    let mut cmd = Command::new("git");
-    for (name, _) in std::env::vars_os() {
-        if name.as_encoded_bytes().starts_with(b"GIT_") {
-            cmd.env_remove(name);
-        }
-    }
-    cmd.current_dir(root)
-        .env("GIT_NO_LAZY_FETCH", "1")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .args([
-            "--no-pager",
-            "--no-optional-locks",
-            "--no-replace-objects",
-            "--literal-pathspecs",
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "protocol.allow=never",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    cmd
-}
-
-fn read(root: &Path, args: &[&str], limit: usize) -> Result<Vec<u8>> {
-    let mut child = command(root).args(args).spawn().context("Start Git")?;
-    let mut bytes = vec![];
-    let result = child
-        .stdout
-        .take()
-        .unwrap()
-        .take(limit as u64 + 1)
-        .read_to_end(&mut bytes);
-    if result.is_err() || bytes.len() > limit {
-        let _ = child.kill();
-    }
-    let status = child.wait()?;
-    result?;
-    ensure!(bytes.len() <= limit, "Git output exceeded the review limit");
-    ensure!(status.success(), "Git {} failed in this checkout", args[0]);
-    Ok(bytes)
-}
-
-fn valid_oid(oid: &str) -> bool {
-    matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit())
-}
 
 pub(super) fn eligible(name: &str) -> bool {
     snapshot::allowed(name)
@@ -348,57 +297,6 @@ fn blob(root: &Path, oid: &str) -> Result<Vec<u8>> {
     read(root, &["cat-file", "blob", oid], FILE_LIMIT)
 }
 
-// Use at most one Git subprocess for the cold scan regardless of file count.
-// A warm scan needs no blob reader until an object or file stamp changes.
-struct Objects {
-    child: Child,
-    out: BufReader<ChildStdout>,
-}
-
-impl Objects {
-    fn new(root: &Path) -> Result<Self> {
-        let mut child = command(root)
-            .args(["cat-file", "--batch-command"])
-            .stdin(Stdio::piped())
-            .spawn()?;
-        let out = BufReader::new(child.stdout.take().unwrap());
-        Ok(Self { child, out })
-    }
-
-    fn header(&mut self, command: &str, oid: &str) -> Result<usize> {
-        ensure!(valid_oid(oid), "Invalid Git object identifier");
-        writeln!(self.child.stdin.as_mut().unwrap(), "{command} {oid}")?;
-        let mut header = String::new();
-        self.out.read_line(&mut header)?;
-        let prefix = format!("{oid} blob ");
-        Ok(header
-            .trim_end()
-            .strip_prefix(&prefix)
-            .context("No local Git blob")?
-            .parse()?)
-    }
-
-    fn matches(&mut self, oid: &str, data: &[u8]) -> Result<bool> {
-        let size = self.header("info", oid)?;
-        if size != data.len() {
-            return Ok(false);
-        }
-        ensure!(self.header("contents", oid)? == size, "Git object changed");
-        let mut bytes = vec![0; size + 1];
-        self.out.read_exact(&mut bytes)?;
-        ensure!(bytes.pop() == Some(b'\n'), "Invalid Git record");
-        Ok(bytes == data)
-    }
-}
-
-impl Drop for Objects {
-    fn drop(&mut self) {
-        drop(self.child.stdin.take());
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
 #[derive(Clone, Debug)]
 pub(super) struct Cached {
     stamp: Stamp,
@@ -547,6 +445,9 @@ pub(super) fn scan(
             },
         );
         next.insert(name.into(), cached);
+    }
+    if let Some(reader) = objects {
+        reader.finish()?;
     }
     cache.files = next;
     Ok(entries)

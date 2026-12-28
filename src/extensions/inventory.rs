@@ -150,10 +150,7 @@ impl Inventory<'_> {
                         command: server.command.clone(),
                     },
                     digest,
-                    format!(
-                        "Starts offline · Each call needs approval · {}",
-                        server.command.display()
-                    ),
+                    server.command.display().to_string(),
                 );
             }
             Ok(())

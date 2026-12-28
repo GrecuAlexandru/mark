@@ -81,7 +81,18 @@ impl Desk {
                 .into_iter()
                 .flatten()
                 .any(|s| !s.trim().is_empty());
-            let draft = self.briefs.get(&i).and_then(|s| s.trim().lines().next());
+            let draft = self
+                .briefs
+                .get(&i)
+                .and_then(|s| s.trim().lines().next())
+                .or_else(|| self.goal_drafts.contains_key(&i).then_some("Draft goal"))
+                .or_else(|| {
+                    self.agents
+                        .unsent
+                        .get(&i)
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|_| "Draft reply")
+                });
             let status = self.agents.status(i);
             // An empty chat is not worth a row. "New chat" already opens it.
             if !known && draft.is_none() && status.is_none() {
@@ -107,6 +118,13 @@ impl Desk {
             && !self.has_task()
             && self.agents.status(self.index).is_none()
             && !self.names.contains_key(&self.index)
+            && !self.goal_drafts.contains_key(&self.index)
+            && !self.chat_titles.contains_key(&self.index)
+            && self
+                .agents
+                .unsent
+                .get(&self.index)
+                .is_none_or(|s| s.trim().is_empty())
             && self
                 .briefs
                 .get(&self.index)
@@ -274,7 +292,7 @@ impl Desk {
             Some((ix, agent)) => (
                 ElementId::from(format!("thread-agent-{i}-{ix}")),
                 agent.id,
-                agent.name,
+                agent.label(),
                 IconName::GitFork,
                 agent.assignment,
                 agent.status,
@@ -282,7 +300,7 @@ impl Desk {
             None => (
                 ElementId::from(("orchestrator", i)),
                 "",
-                "Orchestrator",
+                "Orchestrator".to_owned(),
                 IconName::Bot,
                 self.agents.panels.get(&i).map_or("", |p| p.agent.as_str()),
                 "",
@@ -290,7 +308,7 @@ impl Desk {
         };
         let selected = self.agents.thread.agent.as_deref() == Some(name);
         let state_name = activity_status(state).0;
-        let mut hint = label.to_owned();
+        let mut hint = label.clone();
         if let Some(seconds) = child.and_then(|(_, c)| c.elapsed) {
             hint.push_str(&format!(" · {seconds}s observed"));
         }
@@ -303,7 +321,7 @@ impl Desk {
         }
         let owner = key.clone();
         let target = name.to_owned();
-        item(id, label.to_owned(), selected)
+        item(id, label.clone(), selected)
             .aria_description(hint.clone())
             .h(px(26.))
             .pl(px(
@@ -312,7 +330,7 @@ impl Desk {
             .gap(px(6.))
             .text_size(px(META))
             .child(icon(glyph, 13., if selected { INK } else { MUTED }))
-            .child(div().min_w_0().flex_1().truncate().child(label.to_owned()))
+            .child(div().min_w_0().flex_1().truncate().child(label))
             .when(!Self::quiet(state), |r| {
                 r.children(Self::agent_signal(state))
             })

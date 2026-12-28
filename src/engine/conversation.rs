@@ -4,20 +4,108 @@ use super::*;
 use crate::{flow::Line, harness::Activity};
 use std::sync::Arc;
 
+mod search;
+pub(super) use search::HistorySearch;
+#[cfg(test)]
+use search::search_page;
+#[cfg(test)]
+mod tests;
+
 const WINDOW: usize = 600;
 const MAX_BODY: usize = 96 * 1024;
 const MAX_VIEW: usize = 2 * 1024 * 1024;
+const MAX_PARTICIPANTS: usize = 256;
+
+/// Updates to older entries stay out of the visible window. They share the
+/// checkpoint transaction with the visible rows and keep their original seq.
+#[derive(Clone, Debug, Default)]
+pub(super) struct LiveHistory {
+    older: HashMap<String, Arc<Line>>,
+    dirty_bytes: usize,
+    root_reply: Option<Uuid>,
+    review: Option<Review>,
+}
+
+#[derive(Clone, Debug)]
+struct Review {
+    scope: String,
+    provider: Provider,
+    activity: Arc<Line>,
+}
+
+fn running(status: &str) -> bool {
+    matches!(
+        status.split(" · ").next().unwrap_or_default(),
+        "running" | "pending" | "starting" | "inProgress" | "streaming"
+    )
+}
+
+fn entry_key(epoch: Uuid, key: &str) -> String {
+    if key.is_empty() {
+        format!("{epoch}/{}", new_key())
+    } else if key.len() > 320 || key.starts_with('~') {
+        // Two long provider IDs frequently have the same prefix.
+        format!("{epoch}/~{}", blake3::hash(key.as_bytes()))
+    } else {
+        format!("{epoch}/{key}")
+    }
+}
+
+fn decode(entry: &str, body: &str) -> Result<Line> {
+    // JSON can escape a byte as six bytes. A sent message is the user's
+    // record of an irreversible request and must not be clipped like output.
+    ensure!(
+        body.len() <= 6 * harness::MAX_MESSAGE_BYTES + 32 * 1024,
+        "Oversized saved conversation entry"
+    );
+    let line: Line = serde_json::from_str(body)?;
+    ensure!(
+        body.len() <= MAX_VIEW
+            || (line.kind == "user" && line.text.len() <= harness::MAX_MESSAGE_BYTES),
+        "Oversized saved conversation entry"
+    );
+    ensure!(line.key == entry, "Saved conversation entry ID changed");
+    Ok(line)
+}
+
+fn update_text(body: &mut String, text: &str, append: bool) {
+    if !append {
+        body.clear();
+    }
+    let len = body.len() + text.len();
+    if len <= MAX_BODY {
+        body.push_str(text);
+        return;
+    }
+    // Clip before copying. A single very large provider frame must not leave
+    // its original allocation attached to a small visible excerpt.
+    let cut = len - MAX_BODY + 64;
+    let marker = "[Earlier output clipped]\n";
+    if cut >= body.len() {
+        let start = text.ceil_char_boundary(cut - body.len());
+        body.clear();
+        body.push_str(marker);
+        body.push_str(&text[start..]);
+    } else {
+        body.replace_range(..body.ceil_char_boundary(cut), marker);
+        body.push_str(text);
+    }
+}
 
 impl Task {
+    fn actor_scope(&self) -> (&str, Option<Provider>) {
+        if let Some(review) = &self.history.review {
+            return (&review.scope, Some(review.provider));
+        }
+        (self.storage.as_deref().unwrap_or(&self.key), self.provider)
+    }
+
     pub(super) fn actor_key(&self, actor: &str) -> String {
         if actor.is_empty() {
             return String::new();
         }
-        Self::participant_key(
-            self.storage.as_deref().unwrap_or(&self.key),
-            self.provider,
-            actor,
-        )
+        let (storage, provider) = self.actor_scope();
+        Self::participant_key(storage, provider, actor)
     }
     pub(super) fn participant_key(
         storage: &str,
@@ -35,6 +123,7 @@ impl Task {
         }
     }
     pub(super) fn end_participants(&mut self, interrupted: bool) {
+        self.history.review = None;
         for child in &mut self.participants {
             child.target = None;
             if child.ended.is_none() {
@@ -62,50 +151,78 @@ impl Task {
             line.actor = actor;
         }
     }
-    fn observe_participant(&mut self, epoch: Uuid, a: &Activity) -> (String, String) {
-        let id = self.actor_key(&a.actor);
+    fn observe_participant(
+        &mut self,
+        epoch: Uuid,
+        a: &Activity,
+        id: &str,
+        parent: String,
+        lifecycle: bool,
+    ) -> String {
         if id.is_empty() {
-            return (id, String::new());
+            return String::new();
         }
-        let parent = self.actor_key(&a.parent);
         let now = crate::subscriptions::now();
-        let pos = self
-            .participants
-            .iter()
-            .position(|v| v.id == id)
-            .unwrap_or_else(|| {
-                if self.participants.len() >= 256
-                    && let Some(i) = self.participants.iter().position(|c| c.ended.is_some())
-                {
-                    self.participants.remove(i);
-                }
-                self.participants.push(crate::flow::Participant {
-                    id: id.clone(),
-                    parent: parent.clone(),
-                    name: limit(&a.agent, 200),
-                    started: now,
-                    status: "running".into(),
-                    ..Default::default()
+        let known = self.participants.iter().position(|v| v.id == id);
+        let pos = if let Some(i) = known {
+            i
+        } else {
+            if self.participants.len() >= MAX_PARTICIPANTS {
+                let retired = self.participants.iter().position(|child| {
+                    child.ended.is_some()
+                        && child.id != parent
+                        && !self.tickets.iter().any(|(actor, _)| actor == &child.id)
+                        && !self.participants.iter().any(|p| p.parent == child.id)
                 });
-                self.participants.len() - 1
+                let Some(i) = retired else {
+                    // Preserve live controls and the ancestry of other agents.
+                    // Additional actors still have fully attributed rows.
+                    return parent;
+                };
+                self.participants.remove(i);
+            }
+            self.participants.push(crate::flow::Participant {
+                id: id.into(),
+                started: now,
+                status: "running".into(),
+                ..Default::default()
             });
-        let child = &mut self.participants[pos];
-        if !parent.is_empty() && parent != id {
-            child.parent.clone_from(&parent);
+            self.participants.len() - 1
+        };
+        // A nested tool can speak before the delegation arrives. Fill missing
+        // ancestry once, without reparenting a known child or creating cycles.
+        if self.participants[pos].parent.is_empty()
+            && !parent.is_empty()
+            && self.accepts_parent(id, &parent)
+        {
+            if known.is_some() {
+                for line in self
+                    .timeline
+                    .iter_mut()
+                    .chain(self.history.older.values_mut())
+                {
+                    if line.actor == id && line.parent.is_empty() {
+                        Arc::make_mut(line).parent.clone_from(&parent);
+                        if self.changed.insert(line.key.clone()) {
+                            self.history.dirty_bytes += line.text.len() + line.title.len();
+                        }
+                    }
+                }
+            }
+            self.participants[pos].parent = parent;
         }
-        if !a.agent.is_empty() && (child.name.is_empty() || a.kind == "subagent") {
+        let provider = self.actor_scope().1;
+        let child = &mut self.participants[pos];
+        if !a.agent.is_empty() && (child.name.is_empty() || lifecycle) {
             child.name = limit(&a.agent, 200);
         }
-        if a.kind == "subagent" {
+        if lifecycle {
             if !a.title.is_empty() {
                 child.assignment = limit(&a.title, 1200);
             }
             if !a.status.is_empty() {
                 child.status = limit(&a.status, 64);
-                if matches!(
-                    child.status.as_str(),
-                    "running" | "pending" | "starting" | "inProgress" | "streaming"
-                ) {
+                if running(&child.status) {
                     if child.ended.take().is_some() {
                         child.started = now;
                     }
@@ -113,40 +230,79 @@ impl Task {
                     child.ended.get_or_insert(now);
                 }
             }
-            child.target = (child.ended.is_none()
-                && !a.live_turn.is_empty()
-                && self.provider == Some(Provider::Codex))
-            .then(|| crate::flow::ChildTarget {
-                epoch,
-                thread: a.actor.clone(),
-                turn: a.live_turn.clone(),
-                direct: a.direct_input,
-            });
+            if child.ended.is_some() {
+                child.target = None;
+            } else if provider == Some(Provider::Codex)
+                && harness::identifier(&a.actor)
+                && harness::identifier(&a.live_turn)
+            {
+                child.target = Some(crate::flow::ChildTarget {
+                    epoch,
+                    thread: a.actor.clone(),
+                    turn: a.live_turn.clone(),
+                    direct: a.direct_input,
+                });
+            }
         }
-        (id, child.parent.clone())
+        child.parent.clone()
+    }
+
+    fn accepts_parent(&self, id: &str, parent: &str) -> bool {
+        let mut ancestor = parent;
+        for _ in 0..=self.participants.len() {
+            if ancestor == id {
+                return false;
+            }
+            let Some(next) = self.participants.iter().find(|p| p.id == ancestor) else {
+                return true;
+            };
+            ancestor = &next.parent;
+        }
+        false
+    }
+
+    fn known_parents(&self) -> HashMap<String, String> {
+        self.participants
+            .iter()
+            .filter(|child| !child.parent.is_empty())
+            .map(|child| (child.id.clone(), child.parent.clone()))
+            .collect()
     }
     pub(super) fn restore_messages(&mut self, db: &Connection) -> Result<()> {
-        let mut stmt =
-            db.prepare("SELECT body FROM transcript WHERE task=? ORDER BY seq DESC LIMIT ?")?;
+        // Never replace edits still waiting for a checkpoint. Install the
+        // new window only once all its rows have decoded successfully.
+        if !self.changed.is_empty() {
+            return Ok(());
+        }
+        let mut stmt = db.prepare_cached(
+            "SELECT entry,body FROM transcript WHERE task=? ORDER BY seq DESC LIMIT ?",
+        )?;
         let mut rows = stmt.query(params![self.key, WINDOW as i64])?;
+        let mut timeline = crate::flow::Timeline::default();
+        let mut changed = std::collections::HashSet::new();
+        let parents = self.known_parents();
         let mut bytes = 0;
         while let Some(row) = rows.next()? {
-            let body: String = row.get(0)?;
-            let mut line: Line = serde_json::from_str(&body)?;
-            if matches!(
-                line.status.split(" · ").next().unwrap_or_default(),
-                "running" | "pending" | "starting" | "inProgress" | "streaming"
-            ) {
+            let mut line = decode(row.get_ref(0)?.as_str()?, row.get_ref(1)?.as_str()?)?;
+            if line.parent.is_empty()
+                && let Some(parent) = parents.get(&line.actor)
+            {
+                line.parent.clone_from(parent);
+            }
+            if running(&line.status) {
                 line.status = "interrupted".into();
-                self.changed.insert(line.key.clone());
+                changed.insert(line.key.clone());
             }
             bytes += line.text.len() + line.title.len();
-            self.timeline.push(line.into());
+            timeline.push(line.into());
             if bytes >= MAX_VIEW {
                 break;
             }
         }
-        self.timeline.reverse();
+        timeline.reverse();
+        self.timeline = timeline;
+        self.changed = changed;
+        self.history = LiveHistory::default();
         Ok(())
     }
 
@@ -158,15 +314,22 @@ impl Task {
             "INSERT INTO transcript(task,entry,body) VALUES (?,?,?)
             ON CONFLICT(task,entry) DO UPDATE SET body=excluded.body",
         )?;
-        for l in self.timeline.iter() {
+        for l in self.timeline.iter().chain(self.history.older.values()) {
             if self.changed.contains(&l.key) {
                 stmt.execute(params![self.key, l.key, serde_json::to_string(&**l)?])?;
             }
         }
         Ok(())
     }
+    pub(super) fn history_needs_checkpoint(&self) -> bool {
+        // A timer alone cannot bound the number or size of events received in
+        // a single provider burst. Count each dirty row once, even for deltas.
+        self.changed.len() >= 128 || self.history.dirty_bytes >= MAX_VIEW / 4
+    }
     pub(super) fn trim_after_save(&mut self) {
         self.changed.clear();
+        self.history.older.clear();
+        self.history.dirty_bytes = 0;
         let mut total = 0;
         let mut keep = 0;
         for l in self.timeline.iter().rev() {
@@ -197,31 +360,87 @@ impl Task {
             self.note("user", "You", body, "");
         }
     }
+    /// Local annotations have fresh keys. A provider can update any entry in
+    /// the current attempt, including ones no longer in the live window.
     pub(super) fn record(&mut self, epoch: Uuid, a: Activity) {
-        let key = format!(
-            "{epoch}/{}",
-            if a.key.is_empty() {
-                new_key()
-            } else {
-                limit(&a.key, 320)
+        let key = entry_key(epoch, &a.key);
+        let index = self.timeline.iter().rposition(|v| v.key == key);
+        self.merge_record(epoch, key, index, a);
+    }
+    pub(super) fn record_in(&mut self, db: &Connection, epoch: Uuid, a: Activity) -> Result<()> {
+        let key = entry_key(epoch, &a.key);
+        let index = self.timeline.iter().rposition(|v| v.key == key);
+        if index.is_none() && !a.key.is_empty() && !self.history.older.contains_key(&key) {
+            let mut stmt =
+                db.prepare_cached("SELECT body FROM transcript WHERE task=? AND entry=?")?;
+            let mut rows = stmt.query(params![self.key, key])?;
+            if let Some(row) = rows.next()? {
+                let line = decode(&key, row.get_ref(0)?.as_str()?)?;
+                self.history.older.insert(key.clone(), line.into());
             }
-        );
-        let (actor, parent) = self.observe_participant(epoch, &a);
-        self.changed.insert(key.clone());
-        let index = if let Some(ix) = self.timeline.iter().rposition(|v| v.key == key) {
-            ix
+        }
+        self.merge_record(epoch, key, index, a);
+        Ok(())
+    }
+    fn merge_record(&mut self, epoch: Uuid, key: String, index: Option<usize>, mut a: Activity) {
+        let prior = index
+            .map(|i| &self.timeline[i])
+            .or_else(|| self.history.older.get(&key));
+        let mut actor = self.actor_key(&a.actor);
+        let mut parent = self.actor_key(&a.parent);
+        let mut lifecycle = a.kind == "subagent";
+        if let Some(line) = prior {
+            if !line.actor.is_empty() {
+                if !actor.is_empty() && actor != line.actor {
+                    // A conflicting notification cannot move an existing
+                    // command, its output or its controls to another agent.
+                    if !self.changed.contains(&key) {
+                        self.history.older.remove(&key);
+                    }
+                    return;
+                }
+                actor.clone_from(&line.actor);
+            }
+            if !line.parent.is_empty() {
+                parent.clone_from(&line.parent);
+            }
+            if a.kind.is_empty() {
+                lifecycle = line.kind == "subagent";
+            }
+            if !line.status.is_empty()
+                && !running(&line.status)
+                && running(&a.status)
+                && a.live_turn.is_empty()
+            {
+                a.status.clear();
+            }
+        } else if a.kind.is_empty() && a.title.is_empty() && a.text.is_empty() {
+            // A standalone completion has no content or identity to display.
+            return;
+        }
+        let parent = self.observe_participant(epoch, &a, &actor, parent, lifecycle);
+        let line = if let Some(i) = index {
+            &mut self.timeline[i]
+        } else if let Some(saved) = self.history.older.get_mut(&key) {
+            saved
         } else {
             self.timeline.push(
                 Line {
-                    key,
+                    key: key.clone(),
                     at: crate::subscriptions::now(),
                     ..Default::default()
                 }
                 .into(),
             );
-            self.timeline.len() - 1
+            self.timeline.last_mut().unwrap()
         };
-        let row = Arc::make_mut(&mut self.timeline[index]);
+        let row = Arc::make_mut(line);
+        if !self.changed.insert(key) {
+            self.history.dirty_bytes = self
+                .history
+                .dirty_bytes
+                .saturating_sub(row.text.len() + row.title.len());
+        }
         if !a.kind.is_empty() {
             row.kind = limit(&a.kind, 32);
         }
@@ -245,18 +464,28 @@ impl Task {
         if !a.cwd.is_empty() {
             row.cwd = limit(&a.cwd, 1024);
         }
-        if !a.text.is_empty() {
-            if !a.append {
-                row.text.clear();
-            }
-            row.text.push_str(&a.text);
-            if row.text.len() > MAX_BODY {
-                let cut = row.text.ceil_char_boundary(row.text.len() - MAX_BODY + 64);
-                row.text.replace_range(..cut, "[Earlier output clipped]\n");
-            }
+        if row.kind == "user"
+            && !a.append
+            && !a.text.is_empty()
+            && a.text.len() <= harness::MAX_MESSAGE_BYTES
+        {
+            row.text = a.text;
+        } else if !a.text.is_empty() {
+            update_text(&mut row.text, &a.text, a.append);
         }
+        if row.kind == "assistant" && row.actor.is_empty() {
+            self.history.root_reply = Some(epoch);
+        }
+        self.history.dirty_bytes += row.text.len() + row.title.len();
     }
     pub(super) fn review_activity(&mut self, epoch: Uuid, c: &Choice, status: &str) {
+        if let Some(review) = &self.history.review
+            && !self.timeline.iter().any(|l| l.key == review.activity.key)
+        {
+            self.history
+                .older
+                .insert(review.activity.key.clone(), review.activity.clone());
+        }
         self.record(
             epoch,
             Activity {
@@ -269,6 +498,15 @@ impl Task {
                 ..Default::default()
             },
         );
+        if status == "running" {
+            // The review runs in a new provider session and never resumes.
+            // Its isolated scope must not replace the primary chat session.
+            self.history.review = Some(Review {
+                scope: format!("review-{epoch}"),
+                provider: c.provider,
+                activity: self.timeline.last().unwrap().clone(),
+            });
+        }
     }
     /// What a finished turn took and changed, kept with it so that earlier
     /// turns can still say so. Only measured or reported values are stated.
@@ -316,18 +554,22 @@ impl Task {
         reviewer: Option<String>,
     ) {
         let prefix = format!("{epoch}/");
-        let mut message = false;
-        for line in self.timeline.iter_mut() {
+        let mut message = self.history.root_reply == Some(epoch);
+        for line in self
+            .timeline
+            .iter_mut()
+            .chain(self.history.older.values_mut())
+        {
             if !line.key.starts_with(&prefix) {
                 continue;
             }
-            if line.kind == "assistant" && line.agent == reviewer.as_deref().unwrap_or_default() {
+            if line.kind == "assistant"
+                && line.actor.is_empty()
+                && line.agent == reviewer.as_deref().unwrap_or_default()
+            {
                 message = true;
             }
-            if matches!(
-                line.status.split(" · ").next().unwrap_or_default(),
-                "running" | "pending" | "starting" | "inProgress" | "streaming"
-            ) {
+            if running(&line.status) {
                 Arc::make_mut(line).status = if interrupted {
                     "interrupted"
                 } else if line.kind == "assistant" {
@@ -360,24 +602,63 @@ impl Task {
 }
 
 impl Engine {
+    /// A task may contain only an unstarted local goal. In that case the
+    /// first-message field, not the follow-up field, is visible.
+    pub fn has_transcript(&self, index: usize) -> bool {
+        self.tasks.get(&index).is_some_and(|t| {
+            t.damaged
+                || !t.local
+                || t.base.is_some()
+                || !t.objective.is_empty()
+                || t.session.is_some()
+                || t.queued.is_some()
+                || t.dispatched.is_some()
+        })
+    }
+
     // Restore only the public conversation IDs before constructing the UI and
     // worker catalogs. The body of each task is read under the workspace lock.
     pub fn restore_chats(project: &mut Project) -> Result<()> {
+        ensure!(project.profile.is_some(), "Select a project");
         let state = history::private_dir("XDG_STATE_HOME", ".local/state")?;
-        let file = state.join(project.id()).join("tasks.sqlite3");
-        if file.is_file() {
-            let db = Connection::open_with_flags(file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-            let mut statement =
-                db.prepare("SELECT slug FROM tasks WHERE slug LIKE '@chat-%' ORDER BY rowid")?;
-            for slug in statement.query_map([], |r| r.get::<_, String>(0))? {
-                project.push_chat(slug?)?;
+        project.bind_checkout(&state)?;
+        let id = project.id();
+        let file = state.join(&id).join("tasks.sqlite3");
+        // Keep task order and append draft-only conversations once, without
+        // rescanning the catalog for every restored chat.
+        let mut known: std::collections::HashSet<_> = project
+            .items
+            .iter()
+            .filter(|item| item.is_chat())
+            .map(|item| item.slug.clone())
+            .collect();
+        let mut restore = |slug: String| {
+            if known.insert(slug.clone())
+                && let Ok(item) = crate::project::Item::chat(slug)
+            {
+                project.items.push(item);
+            }
+        };
+        if file.try_exists()? {
+            let db = Connection::open_with_flags(
+                file,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )?;
+            if history::has_task_schema(&db)? {
+                let mut statement =
+                    db.prepare("SELECT slug FROM tasks WHERE slug LIKE '@chat-%' ORDER BY rowid")?;
+                let mut rows = statement.query([])?;
+                while let Some(row) = rows.next()? {
+                    if let Ok(slug) = row.get::<_, String>(0) {
+                        restore(slug);
+                    }
+                }
             }
         }
-        let journal = Journal::open(project.id(), false)?;
+        let journal = Journal::open(id, false)?;
         for slug in journal.unsent_chats()? {
-            if project.items.iter().all(|i| i.slug != slug) {
-                project.push_chat(slug)?;
-            }
+            restore(slug);
         }
         Ok(())
     }
@@ -389,72 +670,6 @@ impl Engine {
         self.project.push_chat(slug)?;
         Ok(())
     }
-}
-
-use crate::flow::Page;
-
-impl Engine {
-    pub fn search(&self, index: usize, token: Uuid, query: String, before: i64) -> Result<()> {
-        let task = self.tasks.get(&index).context("No conversation here")?;
-        // Include deltas not yet due for the periodic checkpoint. The next
-        // checkpoint can safely upsert the same records.
-        if !task.changed.is_empty() {
-            let tx = self.db.unchecked_transaction()?;
-            task.store_messages(&tx)?;
-            tx.commit()?;
-        }
-        let file = self.state.join("tasks.sqlite3");
-        let key = task.key.clone();
-        let events = self.events.clone();
-        tokio::task::spawn_blocking(move || {
-            let page =
-                Connection::open_with_flags(file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-                    .map_err(anyhow::Error::from)
-                    .and_then(|db| search_page(&db, &key, &query, before))
-                    .map_err(|e| format!("{e:#}"));
-            let _ = events.try_send(Event::Results(token, page));
-        });
-        Ok(())
-    }
-}
-
-fn search_page(db: &Connection, task: &str, query: &str, before: i64) -> Result<Page> {
-    let query = query.trim().to_lowercase();
-    let mut statement =
-        db.prepare("SELECT seq,body FROM transcript WHERE task=? AND seq<? ORDER BY seq DESC")?;
-    let mut rows = statement.query(params![task, before])?;
-    let mut page = Page::default();
-    let mut last = before;
-    let mut bytes = 0;
-    while let Some(row) = rows.next()? {
-        let line: Line = serde_json::from_str(&row.get::<_, String>(1)?)?;
-        // A turn's own summary is not something anyone said or ran.
-        if line.kind == "turn" {
-            continue;
-        }
-        if !query.is_empty()
-            && ![
-                &line.title,
-                &line.text,
-                &line.agent,
-                &line.actor,
-                &line.kind,
-                &line.status,
-            ]
-            .iter()
-            .any(|s| s.to_lowercase().contains(&query))
-        {
-            continue;
-        }
-        if page.entries.len() >= 24 || bytes >= 512 * 1024 {
-            page.older = Some(last);
-            break;
-        }
-        last = row.get(0)?;
-        bytes += line.text.len() + line.title.len();
-        page.entries.push(line.into());
-    }
-    Ok(page)
 }
 
 #[cfg(test)]

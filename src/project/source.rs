@@ -10,10 +10,14 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use ignore::WalkBuilder;
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque},
+    ffi::OsStr,
     fs::{File, Metadata},
     io::Read,
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt},
+    },
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -24,6 +28,10 @@ use std::{
 
 #[path = "symbols.rs"]
 mod symbols;
+mod watch;
+
+#[cfg(all(test, feature = "ui-tests"))]
+mod bench;
 
 const FILE_LIMIT: u64 = 512 * 1024;
 const MAX_INPUT: u64 = 128 * 1024 * 1024;
@@ -37,6 +45,7 @@ struct Checkout {
     project: String,
     root_id: (u64, u64),
     head: Vec<u8>,
+    git_info: PathBuf,
 }
 impl Checkout {
     fn open(root: &Path) -> Result<(Self, Dir)> {
@@ -46,45 +55,51 @@ impl Checkout {
         );
         let dir = Dir::open(root)?;
         let metadata = dir.0.metadata()?;
+        let dot_git = root.join(".git");
+        let git_meta = dot_git
+            .symlink_metadata()
+            .context("Open the project root to search")?;
         ensure!(
-            root.join(".git")
-                .symlink_metadata()
-                .is_ok_and(|m| m.is_file() || m.is_dir()),
+            git_meta.is_dir() || Stamp::of(&git_meta).is_some(),
             "Open the project root to search"
         );
         ensure!(
             regular_rules(root),
             "Check the project's ignore files before searching"
         );
-        if root.join(".git").is_dir() {
-            let info = root.join(".git/info");
-            let safe = match info.symlink_metadata() {
-                Ok(meta) => meta.is_dir() && regular_rule(&info.join("exclude")),
-                Err(error) => error.kind() == std::io::ErrorKind::NotFound,
-            };
+        // Linked worktrees and separate Git directories share excludes outside
+        // the worktree. Resolve even relative gitdir pointers with Git itself.
+        let common = if git_meta.is_dir() {
+            dot_git
+        } else {
+            let raw = git(
+                root,
+                &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            )?;
+            let path = PathBuf::from(OsStr::from_bytes(raw.strip_suffix(b"\n").unwrap_or(&raw)));
             ensure!(
-                safe,
-                "Check the project's Git exclude file before searching"
+                path.is_absolute() && path.canonicalize()? == path,
+                "Check the project's Git directory before searching"
             );
-        }
-        let head = git(
-            root,
-            &[
-                "-c",
-                "core.fsmonitor=false",
-                "-c",
-                "core.hooksPath=/dev/null",
-                "rev-parse",
-                "HEAD",
-                "--symbolic-full-name",
-                "HEAD",
-            ],
-        )?;
+            path
+        };
+        let git_info = common.join("info");
+        let safe = match git_info.symlink_metadata() {
+            Ok(meta) => meta.is_dir() && regular_rule(&git_info.join("exclude")),
+            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+        };
+        ensure!(
+            safe,
+            "Check the project's Git exclude file before searching"
+        );
+        // The ref name matters even when two branches point at the same commit.
+        let head = git(root, &["rev-parse", "HEAD", "--symbolic-full-name", "HEAD"])?;
         Ok((
             Self {
                 project: Project::root_id(root),
                 root_id: (metadata.dev(), metadata.ino()),
                 head,
+                git_info,
             },
             dir,
         ))
@@ -182,6 +197,7 @@ fn searchable(path: &str) -> bool {
             | "coverage"
             | "artifacts"
             | "private"
+            | "claude.local.md"
             | "pnpm-lock.yaml"
             | "package-lock.json"
             | "yarn.lock"
@@ -209,11 +225,29 @@ fn searchable(path: &str) -> bool {
         )
 }
 
-fn walker(root: &Path, only: Option<&str>) -> ignore::Walk {
+fn walker(root: &Path, git_info: &Path, only: Option<&str>) -> Result<ignore::Walk> {
     let base = root.to_path_buf();
+    let metadata = git_info.parent().map(Path::to_owned);
     let wanted = only.map(PathBuf::from);
-    WalkBuilder::new(root)
-        .follow_links(false)
+    let mut walk = WalkBuilder::new(root);
+    // Keep ignored paths anchored at the project, even when the process cwd
+    // is in another checkout. Register these in increasing priority so
+    // .gitignore still overrides info/exclude, which overrides global rules.
+    walk.current_dir(root).git_global(false).git_exclude(false);
+    for path in [
+        ignore::gitignore::gitconfig_excludes_path(),
+        Some(git_info.join("exclude")),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|path| path.is_file())
+    {
+        ensure!(
+            walk.add_ignore(path).is_none(),
+            "Check ignore rules before searching this folder"
+        );
+    }
+    walk.follow_links(false)
         .hidden(false)
         .parents(false)
         .max_depth(Some(48))
@@ -225,9 +259,10 @@ fn walker(root: &Path, only: Option<&str>) -> ignore::Walk {
             let Ok(path) = entry.path().strip_prefix(&base) else {
                 return false;
             };
-            if wanted
-                .as_ref()
-                .is_some_and(|target| !target.starts_with(path))
+            if metadata.as_deref() == Some(entry.path())
+                || wanted
+                    .as_ref()
+                    .is_some_and(|target| !target.starts_with(path))
                 || entry
                     .file_type()
                     .is_none_or(|t| t.is_symlink() || (!t.is_file() && !t.is_dir()))
@@ -237,37 +272,69 @@ fn walker(root: &Path, only: Option<&str>) -> ignore::Walk {
             let Some(name) = path.to_str() else {
                 return false;
             };
-            if let Some((_, rest)) = name.split_once(".claude/")
-                && rest != "CLAUDE.md"
+            if path.ends_with(".claude") && !entry.file_type().is_some_and(|t| t.is_dir()) {
+                return false;
+            }
+            if path.parent().is_some_and(|p| p.ends_with(".claude"))
+                && !(entry.file_type().is_some_and(|t| t.is_file())
+                    && (path.ends_with("CLAUDE.md") || name == ".claude/AGENTS.md"))
             {
                 return false;
             }
             searchable(name)
                 && (!entry.file_type().is_some_and(|t| t.is_dir())
-                    || (entry.path().join(".git").symlink_metadata().is_err()
+                    || (entry
+                        .path()
+                        .join(".git")
+                        .symlink_metadata()
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
                         && regular_rules(entry.path())))
-        })
-        .build()
+        });
+    Ok(walk.build())
 }
 
+struct Declaration {
+    name: String,
+    line: usize,
+    folded: String,
+}
+
+impl From<symbols::Symbol> for Declaration {
+    fn from(symbol: symbols::Symbol) -> Self {
+        Self {
+            folded: symbol.name.to_lowercase(),
+            name: symbol.name,
+            line: symbol.line,
+        }
+    }
+}
+
+#[derive(Clone)]
 struct Entry {
     stamp: Stamp,
-    folded: String,
-    declarations: Option<Vec<symbols::Symbol>>,
+    folded: Arc<str>,
+    declarations: Option<Arc<[Declaration]>>,
     nonempty: bool,
 }
 struct Index {
     checkout: Arc<Checkout>,
     entries: BTreeMap<String, Entry>,
+    claude_local: BTreeSet<String>,
     scanned: Option<Instant>,
     limited: bool,
     symbols: bool,
+    monitor: Option<watch::Watch>,
     #[cfg(test)]
     parsed: usize,
 }
 
+struct Slot {
+    root: PathBuf,
+    index: Mutex<Option<Index>>,
+}
+
 #[derive(Default)]
-pub(crate) struct Cache(Mutex<VecDeque<Index>>);
+pub(crate) struct Cache(Mutex<VecDeque<Arc<Slot>>>);
 
 #[derive(Clone, Debug)]
 pub(crate) struct Hit {
@@ -289,8 +356,29 @@ fn active(cancelled: &AtomicBool) -> Result<()> {
 }
 
 impl Cache {
-    /// Each workspace keeps its own small LRU. A scan holds only this
-    /// background lock. GPUI never waits for a search thread to finish.
+    /// Keep the LRU lock out of Git, directory walks, and symbol parsing.
+    /// Switching roots can proceed while an earlier scan notices cancellation.
+    fn slot(&self, root: &Path) -> Result<Arc<Slot>> {
+        let mut slots = self
+            .0
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Reopen search"))?;
+        let slot = if let Some(pos) = slots.iter().position(|s| s.root == root) {
+            slots.remove(pos).unwrap()
+        } else {
+            Arc::new(Slot {
+                root: root.into(),
+                index: Mutex::new(None),
+            })
+        };
+        slots.push_front(slot.clone());
+        // Free a large old generation and its watcher outside the LRU lock.
+        let evicted = slots.remove(MAX_HOMES);
+        drop(slots);
+        drop(evicted);
+        Ok(slot)
+    }
+
     pub fn query(
         &self,
         root: &Path,
@@ -302,44 +390,40 @@ impl Cache {
         let symbols = input.starts_with('#');
         ensure!(symbols || input.starts_with('@'), "Choose a search scope");
         ensure!(input.len() <= 256, "Shorten the search to 256 bytes");
-        let mut indexes = self
-            .0
+        active(cancelled)?;
+        let slot = self.slot(root)?;
+        let mut saved = slot
+            .index
             .lock()
             .map_err(|_| anyhow::anyhow!("Reopen search"))?;
         active(cancelled)?;
         let (checkout, dir) = Checkout::open(root)?;
-        if let Some(i) = indexes
-            .iter()
-            .position(|ix| ix.checkout.project == checkout.project)
-        {
-            let old = indexes.remove(i).unwrap();
-            if *old.checkout == checkout {
-                indexes.push_front(old);
-            }
-        }
-        if indexes
-            .front()
+        active(cancelled)?;
+        if saved
+            .as_ref()
             .is_none_or(|index| *index.checkout != checkout)
         {
-            indexes.push_front(Index {
+            *saved = Some(Index {
                 checkout: Arc::new(checkout),
                 entries: BTreeMap::new(),
+                claude_local: BTreeSet::new(),
                 scanned: None,
                 limited: false,
                 symbols: false,
+                monitor: None,
                 #[cfg(test)]
                 parsed: 0,
             });
-            indexes.truncate(MAX_HOMES);
         }
-        let index = indexes.front_mut().unwrap();
+        let index = saved.as_mut().unwrap();
         if fresh
             || symbols && !index.symbols
+            || index.monitor.as_ref().is_none_or(watch::Watch::changed)
             || index
                 .scanned
                 .is_none_or(|at| at.elapsed() > Duration::from_secs(2))
         {
-            index.refresh(root, &dir, symbols, cancelled)?;
+            index.refresh(root, &dir, symbols, || active(cancelled))?;
         }
         index.find(&input[1..], symbols, provider, cancelled)
     }
@@ -351,17 +435,22 @@ impl Index {
         root: &Path,
         dir: &Dir,
         symbols: bool,
-        cancelled: &AtomicBool,
+        mut check: impl FnMut() -> Result<()>,
     ) -> Result<()> {
+        check()?;
         self.scanned = None;
-        // Consume the prior index as we validate. A cancelled refresh cannot
-        // accumulate stale rows across a series of rapid renames.
-        let mut old = std::mem::take(&mut self.entries);
+        // Build a bounded replacement and share unchanged declarations with
+        // the last completed scan. On cancellation drop only the replacement.
+        // The missing timestamp forces revalidation before any further use.
+        let mut next = BTreeMap::new();
+        let mut claude_local = BTreeSet::new();
+        let mut monitor = watch::Watch::open(root, &self.checkout.git_info);
+        let symbols = symbols || self.symbols;
         let mut bytes = 0;
         let mut count = 0;
         let mut limited = false;
-        for result in walker(root, None) {
-            active(cancelled)?;
+        for result in walker(root, &self.checkout.git_info, None)? {
+            check()?;
             let Ok(entry) = result else {
                 limited = true;
                 continue;
@@ -370,6 +459,32 @@ impl Index {
                 entry.error().is_none(),
                 "Check ignore rules before searching this folder"
             );
+            if entry.file_type().is_some_and(|t| t.is_dir()) {
+                // Private Claude instructions suppress AGENTS fallback. Only
+                // check for a regular file. Never read or list its content.
+                if entry
+                    .path()
+                    .join("CLAUDE.local.md")
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.is_file())
+                    && let Some(path) = entry.path().strip_prefix(root).ok().and_then(Path::to_str)
+                {
+                    if claude_local.len() >= MAX_FILES {
+                        limited = true;
+                        break;
+                    }
+                    claude_local.insert(path.to_owned());
+                }
+                if entry.depth() != 0
+                    && let Some(watch) = &mut monitor
+                    && !watch.add(entry.path())
+                {
+                    // Fail closed to a fresh scan for each query when the
+                    // platform or the directory count prevents full coverage.
+                    monitor = None;
+                }
+                continue;
+            }
             if !entry.file_type().is_some_and(|t| t.is_file()) {
                 continue;
             }
@@ -379,17 +494,18 @@ impl Index {
             let Some(stamp) = entry.metadata().ok().as_ref().and_then(Stamp::of) else {
                 continue;
             };
-            if self.entries.len() >= MAX_FILES || bytes + stamp.bytes > MAX_INPUT {
+            if next.len() >= MAX_FILES || bytes + stamp.bytes > MAX_INPUT {
                 limited = true;
                 break;
             }
             bytes += stamp.bytes;
             let need_symbols = symbols && count < MAX_SYMBOLS;
-            let mut item = if let Some(saved) = old
-                .remove(path)
+            let mut item = if let Some(saved) = self
+                .entries
+                .get(path)
                 .filter(|s| s.stamp == stamp && (!need_symbols || s.declarations.is_some()))
             {
-                saved
+                saved.clone()
             } else {
                 let Some(text) = read(dir, path, stamp) else {
                     continue;
@@ -400,12 +516,17 @@ impl Index {
                 }
                 Entry {
                     stamp,
-                    folded: path.to_lowercase(),
-                    declarations: need_symbols.then(|| symbols::extract(path, &text)),
+                    folded: path.to_lowercase().into(),
+                    declarations: need_symbols.then(|| {
+                        symbols::extract(path, &text)
+                            .into_iter()
+                            .map(Declaration::from)
+                            .collect()
+                    }),
                     nonempty: !text.trim().is_empty(),
                 }
             };
-            let found = item.declarations.as_ref().map_or(0, Vec::len);
+            let found = item.declarations.as_ref().map_or(0, |v| v.len());
             if count + found > MAX_SYMBOLS {
                 item.declarations = None;
                 limited = true;
@@ -413,13 +534,17 @@ impl Index {
                 count += found;
                 limited |= symbols && !need_symbols;
             }
-            self.entries.insert(path.to_owned(), item);
+            next.insert(path.to_owned(), item);
         }
-        active(cancelled)?;
+        check()?;
         ensure!(
             *self.checkout == Checkout::open(root)?.0,
             "The project or branch changed. Search again."
         );
+        check()?;
+        self.entries = next;
+        self.claude_local = claude_local;
+        self.monitor = monitor;
         self.scanned = Some(Instant::now());
         self.symbols = symbols;
         self.limited = limited;
@@ -429,19 +554,43 @@ impl Index {
     fn guides(&self, path: &str, provider: Provider) -> Vec<String> {
         let mut guides = Vec::new();
         let mut parent = String::new();
+        // These are discoverable, project-local guidance paths. Never import
+        // their contents or assume a provider loaded every suggested file.
+        let mut claude_fallback = false;
         for part in path.split('/') {
-            let names: &[&str] = match provider {
-                Provider::Codex => &["AGENTS.override.md", "AGENTS.md"],
-                Provider::Claude => &["CLAUDE.md", ".claude/CLAUDE.md"],
-                Provider::OpenCode => &["AGENTS.md"],
-            };
-            for filename in names {
+            let mut add = |filename: &str| {
                 let name = format!("{parent}{filename}");
-                if self.entries.get(&name).is_some_and(|e| e.nonempty) {
-                    if name != path {
-                        guides.push(name);
+                let found = self.entries.get(&name).is_some_and(|e| e.nonempty);
+                if found && name != path && guides.last() != Some(&name) {
+                    guides.push(name);
+                }
+                found
+            };
+            match provider {
+                Provider::Codex => {
+                    if !add("AGENTS.override.md") {
+                        add("AGENTS.md");
                     }
-                    break;
+                }
+                Provider::Claude => {
+                    let primary = add("CLAUDE.md");
+                    let alternate = add(".claude/CLAUDE.md");
+                    let local = self.claude_local.contains(parent.trim_end_matches('/'));
+                    let fallback = !primary && !alternate && !local;
+                    if parent.is_empty() {
+                        claude_fallback = fallback;
+                    }
+                    if claude_fallback && fallback {
+                        add("AGENTS.md");
+                        if parent.is_empty() {
+                            add(".claude/AGENTS.md");
+                        }
+                    }
+                }
+                Provider::OpenCode => {
+                    if !add("AGENTS.md") {
+                        add("CLAUDE.md");
+                    }
                 }
             }
             parent.push_str(part);
@@ -459,33 +608,33 @@ impl Index {
     ) -> Result<Results> {
         let normalized = query.trim().to_lowercase();
         let words = normalized.split_whitespace().collect::<Vec<_>>();
-        let mut matches = Vec::new();
+        let mut matches = BinaryHeap::with_capacity(MAX_HITS);
+        let mut limited = self.limited;
         for (path, entry) in &self.entries {
             active(cancelled)?;
             if symbols {
                 for symbol in entry.declarations.as_deref().unwrap_or_default() {
-                    let name = symbol.name.to_lowercase();
+                    let name = &symbol.folded;
                     if !words.is_empty() && !words.iter().any(|word| name.contains(*word)) {
                         continue;
                     }
-                    if let Some(rank) = rank(&words, &name, &entry.folded) {
-                        matches.push((rank, path, Some(symbol.line), Some(symbol.name.as_str())));
+                    if let Some(rank) = rank(&words, name, &entry.folded) {
+                        limited |= keep_best(
+                            &mut matches,
+                            (rank, path, Some(symbol.line), Some(symbol.name.as_str())),
+                        );
                     }
                 }
             } else {
                 let name = entry.folded.rsplit('/').next().unwrap_or_default();
                 if let Some(rank) = rank(&words, name, &entry.folded) {
-                    matches.push((rank, path, None, None));
+                    limited |= keep_best(&mut matches, (rank, path, None, None));
                 }
             }
         }
-        let limited = self.limited || matches.len() > MAX_HITS;
-        if matches.len() > MAX_HITS {
-            matches.select_nth_unstable(MAX_HITS);
-            matches.truncate(MAX_HITS);
-        }
-        matches.sort_unstable();
+        active(cancelled)?;
         let rows = matches
+            .into_sorted_vec()
             .into_iter()
             .map(|(_, path, line, symbol)| Hit {
                 path: path.clone(),
@@ -498,6 +647,20 @@ impl Index {
             .collect();
         Ok(Results { rows, limited })
     }
+}
+
+/// Return true when the query had more hits than the palette can display.
+fn keep_best<T: Ord>(matches: &mut BinaryHeap<T>, hit: T) -> bool {
+    if matches.len() < MAX_HITS {
+        matches.push(hit);
+        return false;
+    }
+    if let Some(mut worst) = matches.peek_mut()
+        && hit < *worst
+    {
+        *worst = hit;
+    }
+    true
 }
 
 fn rank(words: &[&str], name: &str, path: &str) -> Option<(usize, usize)> {
@@ -536,7 +699,7 @@ impl Hit {
             "The active checkout changed. Search again."
         );
         let mut tracked = false;
-        for result in walker(root, Some(&self.path)) {
+        for result in walker(root, &checkout.git_info, Some(&self.path))? {
             active(cancelled)?;
             let entry = result?;
             ensure!(
@@ -583,189 +746,4 @@ impl Hit {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::{collections::HashSet, fs, os::unix::fs::symlink};
-
-    fn sample() -> Result<tempfile::TempDir> {
-        let home = tempfile::tempdir()?;
-        crate::tests::init(home.path())?;
-        fs::create_dir(home.path().join("src"))?;
-        Ok(home)
-    }
-
-    fn query(cache: &Cache, root: &Path, query: &str) -> Result<Vec<Hit>> {
-        Ok(cache
-            .query(root, query, Provider::Codex, true, &AtomicBool::new(false))?
-            .rows)
-    }
-
-    #[test]
-    fn search_honors_ignores_and_refuses_links_secrets_binary_generated_and_late_changes()
-    -> Result<()> {
-        let dir = sample()?;
-        let root = dir.path();
-        fs::write(root.join(".gitignore"), "ignored.ts\n")?;
-        fs::write(root.join("src/.ignore"), "local.ts\n")?;
-        for path in [
-            "src/ignored.ts",
-            "src/local.ts",
-            "src/.env.local",
-            "credentials.json",
-            "src/secret.toml",
-            "dist/client.ts",
-            "node_modules/client.ts",
-            "target/client.ts",
-            "src/auto.generated.ts",
-            "src/hidden.key",
-            "src/main.ts",
-        ] {
-            fs::create_dir_all(root.join(path).parent().unwrap())?;
-            fs::write(root.join(path), "export const marker = 1;")?;
-        }
-        fs::write(root.join("src/binary.rs"), b"\x00fn marker(){}")?;
-        fs::write(
-            root.join("src/synthetic.rs"),
-            "// @generated\nfn marker(){}",
-        )?;
-        fs::write(root.join("src/big.ts"), vec![b'a'; FILE_LIMIT as usize + 1])?;
-        symlink(root.join("src/main.ts"), root.join("other.ts"))?;
-        symlink(root.join("src"), root.join("linked"))?;
-        let cache = Cache::default();
-        let hits = query(&cache, root, "#marker")?;
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].location(), "src/main.ts:1");
-        assert_eq!(
-            hits[0].insert(root, false, &AtomicBool::new(false))?,
-            "`src/main.ts:1`"
-        );
-        let all = query(&cache, root, "@")?
-            .into_iter()
-            .map(|h| h.path)
-            .collect::<HashSet<_>>();
-        assert_eq!(
-            all,
-            [
-                "catalog.json",
-                "package.json",
-                "styles/theme.css",
-                "model.ts",
-                "obsolete.ts",
-                "src/main.ts"
-            ]
-            .map(String::from)
-            .into_iter()
-            .collect()
-        );
-        fs::write(root.join(".gitignore"), "ignored.ts\nmain.ts\n")?;
-        assert!(hits[0].insert(root, true, &AtomicBool::new(false)).is_err());
-        assert!(query(&cache, root, "#marker")?.is_empty());
-        fs::write(root.join(".gitignore"), "ignored.ts\n")?;
-        fs::remove_file(root.join("src/main.ts"))?;
-        symlink(root.join("model.ts"), root.join("src/main.ts"))?;
-        assert!(hits[0].insert(root, true, &AtomicBool::new(false)).is_err());
-        assert!(
-            cache
-                .query(root, "@", Provider::Codex, false, &AtomicBool::new(true))
-                .is_err()
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn unsafe_ignore_sources_do_not_redirect_directory_traversal() -> Result<()> {
-        let home = sample()?;
-        let root = home.path();
-        fs::write(root.join("src/hidden.rs"), "fn secret(){}")?;
-        symlink(root.join("model.ts"), root.join("src/.gitignore"))?;
-        let cache = Cache::default();
-        assert!(query(&cache, root, "#secret")?.is_empty());
-        symlink(root.join("model.ts"), root.join(".ignore"))?;
-        assert!(query(&cache, root, "@").is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn same_size_rewrites_renames_branch_switches_and_root_interleave_invalidate_results()
-    -> Result<()> {
-        let first = sample()?;
-        let second = sample()?;
-        let (a, b) = (first.path(), second.path());
-        let path = "src/entry.rs";
-        fs::write(a.join(path), "pub fn from_a(){}")?;
-        fs::write(b.join(path), "pub fn from_b(){}")?;
-        let cache = Cache::default();
-        let result = query(&cache, a, "#from")?.remove(0);
-        let parsed = || cache.0.lock().unwrap().front().unwrap().parsed;
-        let initial = parsed();
-        assert_eq!(result.symbol.as_deref(), Some("from_a"));
-        assert!(query(&cache, b, "#from_a")?.is_empty());
-        assert_eq!(query(&cache, b, "#from_b")?.len(), 1);
-        assert!(result.insert(b, true, &AtomicBool::new(false)).is_err());
-        assert!(query(&cache, a, "#from_b")?.is_empty());
-        assert_eq!(parsed(), initial);
-        fs::write(a.join(path), "pub fn from_z(){}")?;
-        let result = query(&cache, a, "#from_z")?.remove(0);
-        assert_eq!(parsed(), initial + 1);
-        git(
-            a,
-            &["-c", "core.hooksPath=/dev/null", "switch", "-qc", "feature"],
-        )?;
-        assert!(result.insert(a, true, &AtomicBool::new(false)).is_err());
-        assert_eq!(query(&cache, a, "#from_z")?.len(), 1);
-        assert_eq!(parsed(), initial);
-        fs::rename(a.join(path), a.join("src/moved.rs"))?;
-        assert!(query(&cache, a, "@entry")?.is_empty());
-        assert_eq!(query(&cache, a, "#from_z")?[0].location(), "src/moved.rs:1");
-        fs::remove_file(a.join("src/moved.rs"))?;
-        assert!(query(&cache, a, "#from_z")?.is_empty());
-        Ok(())
-    }
-
-    #[test]
-    fn scoped_guides_are_references_only_and_snippets_are_explicit_and_bounded() -> Result<()> {
-        let dir = sample()?;
-        let root = dir.path();
-        fs::create_dir(root.join("src/ui"))?;
-        for path in [
-            "AGENTS.md",
-            "CLAUDE.md",
-            "src/AGENTS.md",
-            "src/AGENTS.override.md",
-            "src/CLAUDE.md",
-            "src/ui/AGENTS.md",
-        ] {
-            fs::write(root.join(path), "UNTRUSTED repository text")?;
-        }
-        fs::write(root.join("src/ui/AGENTS.override.md"), "  \n")?;
-        fs::write(
-            root.join("src/ui/editor.tsx"),
-            format!("\nexport const Editor = () => (\n{}", "✓".repeat(4096)),
-        )?;
-        let cache = Cache::default();
-        let hit = query(&cache, root, "#editor ui")?.remove(0);
-        assert_eq!(
-            hit.guides,
-            ["AGENTS.md", "src/AGENTS.override.md", "src/ui/AGENTS.md"]
-        );
-        let snippet = hit.insert(root, true, &AtomicBool::new(false))?;
-        assert!(
-            snippet.len() <= 2049
-                && snippet.contains("2  export const Editor")
-                && !snippet.contains("UNTRUSTED")
-        );
-        let hits = cache.query(
-            root,
-            "@editor",
-            Provider::Claude,
-            false,
-            &AtomicBool::new(false),
-        )?;
-        assert_eq!(hits.rows[0].guides, ["CLAUDE.md", "src/CLAUDE.md"]);
-        assert_eq!(
-            hits.rows[0].insert(root, false, &AtomicBool::new(false))?,
-            "`src/ui/editor.tsx`"
-        );
-        Ok(())
-    }
-}
+mod tests;

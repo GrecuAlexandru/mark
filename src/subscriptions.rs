@@ -22,6 +22,23 @@ pub fn now() -> i64 {
         .as_secs() as i64
 }
 
+/// Report only an explicit client restriction. A visible percentage or a
+/// reset timestamp cannot prove whether the account can run a new request.
+pub fn restriction(limit: &Limit) -> Option<&'static str> {
+    match limit.status.as_str() {
+        "included_usage_unavailable" => Some("Included usage unavailable"),
+        "spend_control_reached" => Some("Spend limit reached"),
+        "workspace_owner_credits_depleted" | "workspace_member_credits_depleted" => {
+            Some("Workspace credits depleted")
+        }
+        "workspace_owner_usage_limit_reached" | "workspace_member_usage_limit_reached" => {
+            Some("Workspace usage limit reached")
+        }
+        "rate_limit_reached" | "rejected" => Some("Usage limit reached"),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Reading {
     pub value: Limit,
@@ -35,10 +52,16 @@ impl Reading {
             && Self::usable(&self.value, time)
     }
     pub fn usable(value: &Limit, time: i64) -> bool {
+        // Codex RateLimitWindow::used_percent explicitly allows overages.
+        // Its app-server wire field is an i32. Other clients use 0–100.
+        let maximum = match value.provider {
+            Provider::Codex => f64::from(i32::MAX),
+            Provider::Claude | Provider::OpenCode => 100.,
+        };
         value.resets_at.is_none_or(|t| t > time)
             && value
                 .used_percent
-                .is_none_or(|p| p.is_finite() && (0.0..=100.).contains(&p))
+                .is_none_or(|p| (0.0..=maximum).contains(&p))
             && (value.used_percent.is_some() || !value.status.trim().is_empty())
             && value
                 .account
@@ -55,6 +78,8 @@ impl Reading {
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
 pub struct Book(pub Vec<Reading>);
 impl Book {
+    pub(crate) const MAX_WINDOWS: usize = 64;
+
     pub fn merge(&mut self, values: Vec<Reading>, time: i64) {
         self.0.retain(|v| v.valid(time));
         for v in values.into_iter().filter(|v| v.valid(time)) {
@@ -68,7 +93,7 @@ impl Book {
                     *old = v;
                 }
             } else {
-                if self.0.len() >= 64
+                if self.0.len() >= Self::MAX_WINDOWS
                     && let Some((oldest, row)) = self.0.iter().enumerate().min_by_key(|(_, r)| r.at)
                 {
                     if row.at > v.at {
@@ -227,10 +252,12 @@ pub fn report() -> Result<()> {
         }
         for row in rows {
             let item = &row.value;
-            let pct = item
-                .used_percent
-                .map(|n| format!("{n:.1}% used"))
-                .unwrap_or_else(|| item.status.clone());
+            let pct = match (item.used_percent, restriction(item)) {
+                (Some(n), Some(reason)) => format!("{n:.1}% used · {reason}"),
+                (Some(n), None) => format!("{n:.1}% used"),
+                (None, Some(reason)) => reason.into(),
+                (None, None) => item.status.clone(),
+            };
             let age = now().saturating_sub(row.at);
             println!(
                 "{} · {} · {} · {}s ago · {}",
@@ -268,6 +295,38 @@ pub fn reset(limit: &Limit, time: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn codex_overage_replaces_the_old_report_and_survives_reload() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let time = now();
+        let mut book = Book::default();
+        let mut report = Limit {
+            provider: Provider::Codex,
+            account: Some("example".into()),
+            label: "Codex".into(),
+            window_minutes: Some(300),
+            used_percent: Some(95.),
+            resets_at: Some(time + 600),
+            status: String::new(),
+        };
+        book.ingest(vec![report.clone()], time - 60);
+        report.used_percent = Some(103.);
+        book.ingest(vec![report.clone()], time);
+        book.write(dir.path())?;
+        let saved = Book::read(dir.path())?;
+        assert_eq!(saved.0.len(), 1);
+        assert_eq!(saved.0[0].value, report);
+        assert!(!Reading::usable(&report, time + 600));
+        report.provider = Provider::Claude;
+        assert!(!Reading::usable(&report, time));
+        report.provider = Provider::Codex;
+        for invalid in [-1., f64::NAN, f64::INFINITY, f64::from(i32::MAX) + 1.] {
+            report.used_percent = Some(invalid);
+            assert!(!Reading::usable(&report, time));
+        }
+        Ok(())
+    }
+
     #[test]
     fn only_status_line_quotas_survive_and_expired_windows_disappear() -> Result<()> {
         let dir = tempfile::tempdir()?;

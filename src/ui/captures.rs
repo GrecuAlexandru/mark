@@ -34,7 +34,19 @@ impl Desk {
         {
             self.capture_request = None;
             match response {
-                Ok(report) => {
+                Ok(mut report) => {
+                    // Verification runs off the UI thread. A checkout edit or
+                    // a newer measurement can arrive before this response.
+                    let latest = self
+                        .agents
+                        .panels
+                        .get(&self.index)
+                        .and_then(|p| p.visual.as_ref());
+                    if latest
+                        .is_none_or(|current| current.historical() || current.key() != report.key())
+                    {
+                        report.mark_stale();
+                    }
                     self.evidence = Some(report);
                     self.capture = Some(ix);
                 }
@@ -79,7 +91,10 @@ impl Desk {
             && p.pending.is_none()
             && !self.busy()
             && matches!(p.phase, Phase::Ready | Phase::Failed);
-        actions.child(div().flex_1()).when(ready,|el|
+        let supported = self.supports_views(provider, cx);
+        actions.child(div().flex_1()).when(ready && !supported,|el| el.child(
+            caption("Choose an image model").mr_1()
+        )).when(ready && supported,|el|
             el.child(action("send-visual", format!("Send 2 views to {provider:?}")).ghost()
                 .tooltip("Send both screenshots and the report to the selected model for a separate read-only review")
                 .on_click(cx.listener(move|this,_,_,cx|{ this.command(Action::AnalyzeVisual(id.clone(),provider),cx); }))))

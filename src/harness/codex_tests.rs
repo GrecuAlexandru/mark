@@ -3,6 +3,56 @@
 use super::*;
 use std::sync::Mutex;
 
+#[test]
+fn workspace_name_alone_cannot_identify_a_codex_owner() {
+    let mut account = json!({"account":{"type":"chatgpt","workspaceName":"Example"}});
+    assert!(owner(&account).is_none());
+    account["account"]["email"] = json!(" ");
+    account["userId"] = json!("\t");
+    assert!(owner(&account).is_none());
+    account["userId"] = json!("user-fixture");
+    let first = owner(&account).unwrap();
+    assert!(!first.contains("user-fixture"));
+    account["userId"] = Value::Null;
+    account["account"]["email"] = json!("person@example.invalid");
+    let second = owner(&account).unwrap();
+    assert_ne!(first, second);
+    assert!(!second.contains("person"));
+    account["account"]["workspaceName"] = json!("Other");
+    assert_ne!(owner(&account).unwrap(), second);
+}
+
+#[test]
+fn stable_workspace_routing_separates_same_name_subscriptions() {
+    let mut account = json!({
+        "account":{"type":"chatgpt","workspaceName":"Labs"},
+        "workspaceRouting":{"chatgptAccountId":"workspace-one"}
+    });
+    assert!(owner(&account).is_none());
+    account["account"]["email"] = json!("person@example.invalid");
+    let email = owner(&account).unwrap();
+    account["account"]["email"] = json!("PERSON@EXAMPLE.INVALID");
+    assert_eq!(owner(&account).unwrap(), email);
+    account["userId"] = json!("user");
+    let first = owner(&account).unwrap();
+    account["userId"] = json!("User");
+    assert_ne!(owner(&account).unwrap(), first);
+    account["userId"] = json!("user");
+    account["workspaceRouting"]["chatgptAccountId"] = json!("Workspace-one");
+    assert_ne!(owner(&account).unwrap(), first);
+    account["workspaceRouting"]["chatgptAccountId"] = json!("workspace-one");
+    assert_ne!(email, first);
+    account["account"]["email"] = Value::Null;
+    account["account"]["workspaceName"] = json!("Renamed");
+    assert_eq!(owner(&account).unwrap(), first);
+    account["workspaceRouting"]["chatgptAccountId"] = json!("workspace-two");
+    assert_ne!(owner(&account).unwrap(), first);
+    account["workspaceRouting"]["chatgptAccountId"] = json!(" ");
+    assert!(owner(&account).is_none());
+    account["workspaceRouting"] = Value::Null;
+    assert_ne!(owner(&account).unwrap(), first);
+}
+
 const HELLO: &str = r#"
 import json, os
 def read(): return json.loads(input())
@@ -34,10 +84,41 @@ reply("thread/start",thread=dict(id="main"), sandbox=dict(type="workspaceWrite",
 reply("turn/start",turn=dict(id="first"))
 "#;
 
+// Production intentionally suppresses provider stderr. Keep a traceback for
+// the synthetic Python peer in its disposable fixture only, so a syntax error
+// or failed protocol assertion names the offending line in the test log.
+fn peer(cwd: &Path, script: &str) -> (Command, PathBuf, PathBuf) {
+    let receipt = cwd.join(Uuid::new_v4().to_string());
+    let diagnostics = receipt.with_extension("log");
+    let mut cmd = Command::new("/usr/bin/python3");
+    cmd.env_clear()
+        .args([
+            "-I",
+            "-c",
+            r#"
+import sys, traceback
+try:
+    exec(compile(sys.argv[2], "offline Codex peer", "exec"))
+except Exception:
+    with open(sys.argv[3], "w") as log:
+        traceback.print_exc(file=log)
+    raise
+"#,
+        ])
+        .arg(&receipt)
+        .arg(script)
+        .arg(&diagnostics)
+        .current_dir(cwd);
+    (cmd, receipt, diagnostics)
+}
+
 async fn play(script: &str) -> Vec<Signal> {
     let dir = tempfile::tempdir().unwrap();
     let turn = Turn {
-        options: Default::default(),
+        options: TurnOptions {
+            interactive: true,
+            ..Default::default()
+        },
         provider: Provider::Codex,
         cwd: dir.path().canonicalize().unwrap(),
         prompt: "Test".into(),
@@ -46,10 +127,7 @@ async fn play(script: &str) -> Vec<Signal> {
         effort: "high".into(),
         images: vec![],
     };
-    let mut cmd = Command::new("/usr/bin/python3");
-    cmd.env_clear()
-        .args(["-I", "-c", &format!("{HELLO}\n{script}\nfinish()")])
-        .current_dir(&turn.cwd);
+    let (cmd, _, diagnostics) = peer(&turn.cwd, &format!("{HELLO}\n{script}\nfinish()"));
     let events = Mutex::new(Vec::new());
     let (tx, mut rx) = mpsc::unbounded_channel();
     let emit = |signal: Signal| {
@@ -66,7 +144,12 @@ async fn play(script: &str) -> Vec<Signal> {
     )
     .await
     .expect("offline app-server stalled")
-    .unwrap();
+    .unwrap_or_else(|e| {
+        panic!(
+            "{e:#}\n{}",
+            fs::read_to_string(diagnostics).unwrap_or_default()
+        )
+    });
     events.into_inner().unwrap()
 }
 
@@ -231,8 +314,10 @@ item("completed","create","subAgentActivity",agentPath="/worker",agentThreadId="
 approve(9,"worker","x")
 assert read()["error"]["code"]==-32601
 begin("worker","x")
+reply("thread/read",thread=dict(id="worker",parentThreadId="main",agentNickname="Worker",cwd=os.getcwd(),canAcceptDirectInput=False))
 item("completed","childmsg","agentMessage","worker","x",text="Here")
 item("completed","end","subAgentActivity",agentPath="/worker",agentThreadId="worker",kind="completed")
+finish("worker","x")
 approve(10,"worker","x")
 assert read()["error"]["code"]==-32601
 "#).await;
@@ -343,6 +428,51 @@ assert sys.stdin.read() == ""
 }
 
 #[tokio::test]
+async fn quota_read_rejects_a_switched_workspace_without_echoing_ids() {
+    let script = r#"
+import json,sys
+def respond(method, **params):
+    req=json.loads(input())
+    assert req["method"]==method
+    print(json.dumps(dict(id=req["id"],result=params)),flush=True)
+respond("initialize")
+assert json.loads(input())["method"]=="initialized"
+respond("account/read", account=dict(type="chatgpt"), userId="fixture-person",
+        workspaceRouting=dict(chatgptAccountId="fixture-workspace"))
+respond("account/rateLimits/read",accountId=json.loads(sys.argv[1]),
+        rateLimits=dict(primary=dict(usedPercent=12,windowDurationMins=300)))
+assert sys.stdin.read()==""
+"#;
+    for (account, matched) in [
+        (Value::Null, true),
+        (json!("fixture-workspace"), true),
+        (json!("fixture-other"), false),
+        (json!(123), false),
+    ] {
+        let mut cmd = Command::new("/usr/bin/python3");
+        cmd.env_clear()
+            .args(["-I", "-c", script, &account.to_string()]);
+        let mut pipe = Pipe::spawn(&mut cmd).unwrap();
+        let reply = timeout(Duration::from_secs(5), limits(&mut pipe))
+            .await
+            .unwrap();
+        pipe.close().await;
+        assert!(pipe.child.try_wait().unwrap().unwrap().success());
+        assert!(!pipe.account.as_deref().unwrap().contains("fixture"));
+        if matched {
+            assert_eq!(reply.unwrap()[0].used_percent, Some(12.0));
+        } else {
+            let error = reply.unwrap_err();
+            assert!(matches!(
+                error.downcast_ref::<Problem>(),
+                Some(Problem::SignedOut(_))
+            ));
+            assert!(!error.to_string().contains("fixture"));
+        }
+    }
+}
+
+#[tokio::test]
 async fn cumulative_usage_is_scoped_to_the_active_root_turn() {
     let events = play(r#"
 send(method="account/rateLimits/updated",params=dict(rateLimits=dict(primary=dict(usedPercent=27,windowDurationMins=300))))
@@ -380,7 +510,8 @@ item("completed","compact","contextCompaction")
             context_used: Some(350),
             context_limit: Some(1000),
             compactions: Some(0),
-            cumulative: true
+            cumulative: true,
+            ..Usage::default()
         }
     );
     assert_eq!(updates[1].compactions, Some(1));
@@ -457,10 +588,20 @@ def resume():
         model="example",modelProvider="openai",reasoningEffort="high",cwd=os.getcwd(),approvalPolicy="on-request",approvalsReviewer="user"))
 def goal(status="active",tokens=0,seconds=0,objective="Run the checks"):
     return dict(threadId="main",objective=objective,status=status,tokenBudget=2500,tokensUsed=tokens,timeUsedSeconds=seconds)
-def activate():
+def activate(previous=None, fresh=True):
+    reply("thread/goal/get",goal=previous)
+    if fresh and previous is not None:
+        reply("thread/goal/get",goal=previous)
+        clear=expect("thread/goal/clear")
+        assert clear["params"]==dict(threadId="main",origin="automatic")
+        send(id=clear["id"],result=dict(cleared=True))
+        event("thread/goal/cleared",turn=None)
+        reply("thread/goal/get",goal=None)
     r=expect("thread/goal/set")
-    assert r["params"]==dict(threadId="main",objective="Run the checks",status="active",origin="user",tokenBudget=2500)
-    send(id=r["id"],result=dict(goal=goal()))
+    expected=dict(threadId="main",status="active",origin="user")
+    if fresh: expected.update(objective="Run the checks",tokenBudget=2500)
+    assert r["params"]==expected,r
+    send(id=r["id"],result=dict(goal=goal() if fresh else dict(previous,status="active")))
 def child(id, turn, parent="main", direct=False, name="Ada"):
     spawn=dict(parent_thread_id=parent,agent_nickname=name,depth=1 if parent=="main" else 2)
     send(method="thread/started",params=dict(thread=dict(id=id,source=dict(subagent=dict(thread_spawn=spawn)),
@@ -471,6 +612,8 @@ def child(id, turn, parent="main", direct=False, name="Ada"):
 fn fixture_turn(dir: &tempfile::TempDir, operation: NativeOperation) -> Turn {
     Turn {
         options: TurnOptions {
+            interactive: true,
+            fresh_goal: matches!(operation, NativeOperation::Goal { .. }),
             operation,
             dispatch_id: Some(Uuid::new_v4()),
             ..Default::default()
@@ -491,38 +634,52 @@ async fn wire(
     persist: bool,
     control: impl Fn(&Signal, &mpsc::UnboundedSender<Control>) + Send + Sync,
 ) -> (Result<String>, Vec<Signal>) {
-    let prelude = HELLO.split_once("reply(\"thread/start\"").unwrap().0;
+    let end = if matches!(
+        turn.options.operation,
+        NativeOperation::ClearGoal | NativeOperation::CompleteGoal
+    ) {
+        "reply(\"model/list\""
+    } else {
+        "reply(\"thread/start\""
+    };
+    let prelude = HELLO.split_once(end).unwrap().0;
+    exchange(turn, prelude, body, persist, control).await
+}
+
+async fn exchange(
+    turn: &Turn,
+    prelude: &str,
+    body: &str,
+    persist: bool,
+    control: impl Fn(&Signal, &mpsc::UnboundedSender<Control>) + Send + Sync,
+) -> (Result<String>, Vec<Signal>) {
     let script = format!(
         "{prelude}\n{OPERATIONS}\n{body}\nassert sys.stdin.read() == ''\nPath(sys.argv[1]).touch()"
     );
-    let receipt = turn.cwd.join(Uuid::new_v4().to_string());
-    let mut cmd = Command::new("/usr/bin/python3");
-    cmd.env_clear()
-        .args(["-I", "-c", &script])
-        .arg(&receipt)
-        .current_dir(&turn.cwd);
+    let (cmd, receipt, diagnostics) = peer(&turn.cwd, &script);
     let events = Mutex::new(Vec::new());
     let (tx, mut rx) = mpsc::unbounded_channel();
     let emit = |signal: Signal| {
-        if let Signal::BeforeSend(ack) = signal {
+        control(&signal, &tx);
+        if let Signal::BeforeSend(ack) | Signal::GoalSlot(ack) = signal {
             if persist {
                 let _ = ack.send(());
             }
         } else {
-            control(&signal, &tx);
             events.lock().unwrap().push(signal);
         }
     };
+    let images = read_images(turn).unwrap();
     let result = timeout(
         Duration::from_secs(5),
-        drive(cmd, Provider::Codex, Some(turn), &[], &emit, &mut rx),
+        drive(cmd, Provider::Codex, Some(turn), &images, &emit, &mut rx),
     )
     .await
     .expect("offline Codex session stalled");
     assert!(
         receipt.is_file(),
-        "fixture assertions failed: {result:?}, {:?}",
-        events.lock().unwrap()
+        "Offline fixture failed {result:?}\n{}",
+        fs::read_to_string(diagnostics).unwrap_or_default()
     );
     (result, events.into_inner().unwrap())
 }
@@ -629,6 +786,72 @@ finish()
 }
 
 #[tokio::test]
+async fn delayed_parent_snapshots_never_close_a_later_child_turn_or_take_its_ticket() {
+    let dir = tempfile::tempdir().unwrap();
+    let turn = fixture_turn(&dir, NativeOperation::Message);
+    let ticket = Mutex::new(None);
+    let (result,events)=wire(&turn,r#"
+resume()
+reply("turn/start",turn=dict(id="first"))
+child("child","t1",direct=True)
+finish("child","t1")
+begin("child","t2")
+approve(72,"child","t2")
+def snapshot(tool,status,message):
+    item("completed","snapshot-"+tool,"collabAgentToolCall",senderThreadId="main",
+         receiverThreadIds=["child"],tool=tool,status="completed",
+         agentsStates={"child":{"status":status,"message":message}})
+def activity(kind):
+    item("completed","report-"+kind,"subAgentActivity",agentPath="/worker",agentThreadId="child",kind=kind)
+snapshot("wait","completed","First result")
+snapshot("listAgents","interrupted","Old report")
+activity("completed")
+item("completed","exec","commandExecution","child","t2",command="pwd",status="completed",exitCode=0,aggregatedOutput="Still active")
+item("completed","trigger","agentMessage",text="Allow now")
+assert read()==dict(id=72,result=dict(decision="accept"))
+send(method="turn/completed",params=dict(threadId="child",turn=dict(id="t2",status="completed",durationMs=1200)))
+snapshot("closeAgent","errored","HIDDEN")
+activity("interrupted")
+finish()
+"#,true,|s,tx|match s {
+        Signal::Approval(key,_) => *ticket.lock().unwrap()=Some(key.clone()),
+        Signal::Text(text) if text=="Allow now" => {
+            tx.send(Control::Decide(ticket.lock().unwrap().take().unwrap(),true)).unwrap();
+        }
+        _=>{}
+    }).await;
+    result.unwrap();
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, Signal::Denied | Signal::Withdrawn))
+    );
+    let list = rows(&events);
+    for text in ["First result", "Old report"] {
+        assert!(
+            list.iter()
+                .any(|r| r.actor.is_empty() && r.text.contains(text))
+        );
+        assert!(
+            !list
+                .iter()
+                .any(|r| r.actor == "child" && r.text.contains(text))
+        );
+    }
+    assert!(
+        list.iter()
+            .any(|r| r.actor == "child" && r.kind == "command" && r.text.contains("Still active"))
+    );
+    let last = list
+        .iter()
+        .rev()
+        .find(|r| r.actor == "child" && r.kind == "subagent")
+        .unwrap();
+    assert_eq!(last.status, "done · 1.2s");
+    assert!(last.live_turn.is_empty());
+}
+
+#[tokio::test]
 async fn child_controls_require_matching_active_turn_and_direct_input_capability() {
     let repo = tempfile::tempdir().unwrap();
     let turn = fixture_turn(&repo, NativeOperation::Message);
@@ -719,10 +942,575 @@ fn bounded_goal(max_turns: u32) -> NativeOperation {
     }
 }
 
+fn linked_goal(dir: &tempfile::TempDir, operation: NativeOperation) -> Turn {
+    let mut turn = fixture_turn(dir, operation);
+    turn.options.fresh_goal = false;
+    turn.options.expected_goal = Some(("Run the checks".into(), 2500));
+    turn.options.reconcile_goal = true;
+    turn
+}
+
+#[tokio::test]
+async fn unloaded_maintenance_survives_a_retired_model_but_never_an_account_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let login = |id: &str| {
+        let account = json!({
+            "userId":"person", "account":{"type":"chatgpt","workspaceName":"Labs"},
+            "workspaceRouting":{"chatgptAccountId":id}
+        });
+        let prelude = HELLO.split_once("reply(\"account/read\"").unwrap().0;
+        (
+            owner(&account),
+            format!("{prelude}reply('account/read',**{account})"),
+        )
+    };
+    let (owner, same) = login("workspace-A");
+    let (_, other) = login("workspace-B");
+    for (operation, mutation) in [
+        (
+            NativeOperation::ClearGoal,
+            "reply('thread/goal/clear',cleared=True)",
+        ),
+        (
+            NativeOperation::CompleteGoal,
+            "reply('thread/goal/set',goal=goal('complete'))",
+        ),
+    ] {
+        let mut turn = linked_goal(&dir, operation);
+        turn.model = "retired".into();
+        turn.options.account = owner.clone();
+        // A model lookup, resume or turn would fail the peer's exact sequence.
+        let body = format!("reply('thread/goal/get',goal=goal('paused'))\n{mutation}");
+        let (result, events) = exchange(&turn, &same, &body, true, |_, _| {}).await;
+        result.unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e,Signal::Account(id) if Some(id)==owner.as_ref()))
+        );
+        let (result, events) = exchange(&turn, &other, "", true, |_, _| {}).await;
+        assert!(result.unwrap_err().to_string().contains("account changed"));
+        assert!(events.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn start_and_resume_require_the_current_local_checkout_for_all_runtime_roots() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut turn = fixture_turn(&dir, NativeOperation::Message);
+    for new in [false, true] {
+        if new {
+            turn.session = None;
+        }
+        let handshake = if new { "thread/start" } else { "thread/resume" };
+        for invalid in [
+            "",
+            "thread['environments']=[]",
+            "thread['environments']=[dict(local,environmentId='other')]",
+            "thread['environments']=[dict(local,cwd='/elsewhere')]",
+            "thread['environments']=[dict(local,runtimeWorkspaceRoots=[cwd,'/elsewhere'])]",
+            "thread['environments']=[local,dict(local,environmentId='other')]",
+            "roots.append('/elsewhere')",
+        ] {
+            let finish = if invalid.is_empty() {
+                r#"
+start=expect("turn/start")
+assert start["params"]["environments"]==[local]
+send(id=start["id"],result=dict(turn=dict(id="first")))
+finish()
+"#
+            } else {
+                ""
+            };
+            let body = format!(
+                r#"
+r=expect("{handshake}")
+cwd=os.getcwd()
+local=dict(environmentId="local",cwd=cwd,runtimeWorkspaceRoots=[cwd])
+assert r["params"]["runtimeWorkspaceRoots"]==[cwd]
+if r["method"]=="thread/start": assert r["params"]["environments"]==[local]
+else: assert "environments" not in r["params"]
+roots=[cwd]
+thread=dict(id="main",cwd=cwd,environments=[local])
+{invalid}
+send(id=r["id"],result=dict(thread=thread,runtimeWorkspaceRoots=roots,
+    sandbox=dict(type="workspaceWrite",writableRoots=[],networkAccess=False,excludeSlashTmp=True,excludeTmpdirEnvVar=True),
+    model="example",modelProvider="openai",reasoningEffort="high",cwd=cwd,approvalPolicy="on-request",approvalsReviewer="user"))
+{finish}
+"#
+            );
+            let (result, events) = wire(&turn, &body, true, |_, _| {}).await;
+            if invalid.is_empty() {
+                result.unwrap();
+            } else {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("local environment")
+                );
+                assert!(!events.iter().any(|e| matches!(e, Signal::Session(_))));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn visual_review_requires_disabled_environments_and_refuses_approval() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut turn = fixture_turn(&dir, NativeOperation::Message);
+    turn.options.read_only = true;
+    turn.session = None;
+    let image = dir.path().join("view.png");
+    fs::write(&image, b"\x89PNG\r\n\x1a\n").unwrap();
+    turn.images.push(image);
+    let prelude = HELLO
+        .split_once("reply(\"thread/start\"")
+        .unwrap()
+        .0
+        .replace(
+            "dict(model=\"example\",",
+            "dict(model=\"example\",inputModalities=['image'],",
+        );
+    let setup = r#"
+r = expect("thread/start")
+p = r["params"]
+assert p["sandbox"]=="read-only" and p["approvalPolicy"]=="never" and p["ephemeral"]
+assert p["environments"]==[] and p["cwd"]==os.getcwd() and p["runtimeWorkspaceRoots"]==[os.getcwd()]
+assert p["config"]["features"]["multi_agent"] is False
+assert p["config"]["web_search"]=="disabled" and p["config"]["project_doc_max_bytes"]==0
+sandbox=dict(type="readOnly",networkAccess=False)
+thread=dict(id="main",environments=[],cwd=os.getcwd())
+policy="never"
+"#;
+    let response = r#"
+send(id=r["id"],result=dict(thread=thread,sandbox=sandbox,model="example",
+    modelProvider="openai",reasoningEffort="high",cwd=os.getcwd(),approvalPolicy=policy,approvalsReviewer="user"))
+"#;
+    for mismatch in [
+        "policy='on-request'",
+        "sandbox['networkAccess']=True",
+        "sandbox['type']='workspaceWrite'",
+        "del thread['environments']",
+        "thread['environments']=[dict(environmentId='local',cwd=os.getcwd(),runtimeWorkspaceRoots=[os.getcwd()])]",
+    ] {
+        let body = format!("{setup}\n{mismatch}\n{response}");
+        let (result, _) = exchange(&turn, &prelude, &body, true, |signal, _| {
+            assert!(!matches!(signal, Signal::BeforeSend(..)));
+        })
+        .await;
+        assert!(result.is_err(), "{mismatch}");
+    }
+    let session = r#"
+r = expect("turn/start")
+p = r["params"]
+assert p["sandboxPolicy"]==sandbox and p["approvalPolicy"]=="never" and p["environments"]==[]
+assert p["input"][1]==dict(type="image",url="data:image/png;base64,iVBORw0KGgo=")
+send(id=r["id"],result=dict(turn=dict(id="first")))
+send(method="thread/started",params=dict(thread=thread))
+approve("tool","main","first")
+assert read()==dict(id="tool",result=dict(decision="decline"))
+send(id="more",method="item/permissions/requestApproval",params=dict(threadId="main",turnId="first"))
+assert read()==dict(id="more",result=dict(permissions={},scope="turn"))
+item("completed","answer","agentMessage",text="Screen inspected")
+finish()
+"#;
+    let body = format!("{setup}\n{response}\n{session}");
+    let (result, events) = exchange(&turn, &prelude, &body, true, |_, _| {}).await;
+    result.unwrap();
+    assert!(events.iter().any(|e| matches!(e, Signal::Denied)));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Signal::Text(s) if s=="Screen inspected"))
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, Signal::Approval(..) | Signal::Steerable))
+    );
+}
+
+#[tokio::test]
+async fn contradictory_child_metadata_revokes_nested_permissions_and_late_activity() {
+    let dir = tempfile::tempdir().unwrap();
+    let turn = fixture_turn(&dir, NativeOperation::Message);
+    let (result, events) = wire(
+        &turn,
+        r#"
+resume()
+reply("turn/start",turn=dict(id="first"))
+cwd=os.getcwd()
+local=dict(environmentId="local",cwd=cwd,runtimeWorkspaceRoots=[cwd])
+def childmeta(id,parent,scope):
+    send(method="thread/started",params=dict(thread=dict(id=id,cwd=cwd,parentThreadId=parent,
+        environments=[scope],modelProvider="openai",canAcceptDirectInput=True)))
+for id,parent in [("child","main"), ("nested","child")]:
+    childmeta(id,parent,local)
+    begin(id,"step")
+approve(40,"child","step",environmentId="remote")
+assert read()==dict(id=40,result=dict(decision="decline"))
+approve(41,"nested","step",runtimeWorkspaceRoots=["/other"])
+assert read()==dict(id=41,result=dict(decision="decline"))
+approve(44,"main","first",environmentId="local")
+assert read()==dict(id=44,result=dict(decision="accept"))
+approve(42,"nested","step",command="withdraw")
+childmeta("child","main",dict(local,environmentId="remote"))
+childmeta("child","main",local)
+for id in ["child","nested"]:
+    item("completed","cmd","commandExecution",id,"step",command="HIDDEN")
+for id,turn in [("main","first"),("child","step"),("nested","step")]:
+    assert expect("turn/interrupt")["params"]==dict(threadId=id,turnId=turn)
+"#,
+        true,
+        |s, tx| {
+            if let Signal::Approval(key, message) = s
+                && !message.contains("withdraw")
+            {
+                tx.send(Control::Decide(key.clone(), true)).unwrap();
+            }
+        },
+    )
+    .await;
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("conflicting subagent")
+    );
+    assert!(!format!("{events:?}").contains("HIDDEN"));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, Signal::Approval(..)))
+            .count(),
+        2
+    );
+    assert!(events.iter().any(|e| matches!(e, Signal::Withdrawn)));
+}
+
+#[tokio::test]
+async fn delayed_contradictory_thread_read_pauses_native_goal_and_interrupts_admitted_branch() {
+    let dir = tempfile::tempdir().unwrap();
+    let turn = fixture_turn(&dir, bounded_goal(3));
+    for ticket in [false, true] {
+        let ask = if ticket {
+            r#"approve(72,"child","step")"#
+        } else {
+            ""
+        };
+        let script = format!(
+            r#"
+reply("thread/goal/get",goal=None)
+resume()
+activate()
+begin("main","first")
+# An unrelated, never-admitted thread is ignored.
+send(method="turn/started",params=dict(threadId="foreign",turn=dict(id="unknown",rootTurnId="first")))
+reply("thread/read",thread=dict(id="foreign",parentThreadId="main",cwd="/other"))
+# Child starts before its parent's spawn result. The metadata read is
+# still outstanding when the completed spawn admits a live child.
+send(method="turn/started",params=dict(threadId="child",turn=dict(id="step",rootTurnId="first")))
+r=expect("thread/read")
+assert r["params"]==dict(threadId="child",includeTurns=False)
+item("completed","spawn","collabAgentToolCall",senderThreadId="main",receiverThreadIds=["child"],
+    tool="spawnAgent",prompt="Review tests",status="completed")
+child("nested","task","child")
+{ask}
+send(id=r["id"],result=dict(thread=dict(id="child",parentThreadId="main",cwd="/other")))
+assert expect("thread/goal/set")["params"]==dict(threadId="main",origin="automatic",status="paused")
+for id,step in [("main","first"),("child","step"),("nested","task")]:
+    assert expect("turn/interrupt")["params"]==dict(threadId=id,turnId=step)
+"#
+        );
+        let (result, events) = wire(&turn, &script, true, |_, _| {}).await;
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("conflicting subagent")
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, Signal::GoalTurn))
+                .count(),
+            1
+        );
+        assert_eq!(
+            events.iter().any(|e| matches!(e, Signal::Approval(..))),
+            ticket
+        );
+        assert_eq!(
+            events.iter().any(|e| matches!(e, Signal::Withdrawn)),
+            ticket
+        );
+        let list = rows(&events);
+        assert!(!list.iter().any(|row| row.actor == "foreign"));
+        for id in ["child", "nested"] {
+            assert!(list.iter().any(|row| row.actor == id
+                && row.status == "interrupted"
+                && row.live_turn.is_empty()));
+        }
+    }
+}
+
+#[tokio::test]
+async fn every_native_operation_verifies_the_binding_before_touching_an_unloaded_goal() {
+    let dir = tempfile::tempdir().unwrap();
+    for operation in [
+        bounded_goal(2),
+        NativeOperation::ClearGoal,
+        NativeOperation::CompleteGoal,
+        NativeOperation::Message,
+        NativeOperation::Compact,
+    ] {
+        let mut turn = linked_goal(&dir, operation);
+        for saved in [
+            "goal(objective='FOREIGN')",
+            "dict(goal(),tokenBudget=3500)",
+            "dict(goal(),threadId='other')",
+        ] {
+            // wire() requires EOF with no more requests after this read.
+            let (result, events) = wire(
+                &turn,
+                &format!("reply('thread/goal/get',goal={saved})"),
+                true,
+                |_, _| {},
+            )
+            .await;
+            let error = result.unwrap_err();
+            assert!(error.to_string().contains("goal"));
+            assert!(!format!("{error:#}{events:?}").contains("FOREIGN"));
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| matches!(e, Signal::Goal { .. } | Signal::Session(_)))
+            );
+        }
+        turn.options.expected_goal = None;
+        let (result, _) = wire(
+            &turn,
+            "reply('thread/goal/get',goal=goal())",
+            true,
+            |_, _| {},
+        )
+        .await;
+        assert!(result.is_err());
+    }
+
+    // Even a completed goal may only be replaced if we can identify it.
+    let mut fresh = fixture_turn(&dir, bounded_goal(2));
+    let script = "reply('thread/goal/get',goal=goal('complete'))";
+    assert!(wire(&fresh, script, true, |_, _| {}).await.0.is_err());
+    fresh.options.expected_goal = Some(("Run the checks".into(), 5000));
+    assert!(wire(&fresh, script, true, |_, _| {}).await.0.is_err());
+    fresh.options.expected_goal = Some(("Run the checks".into(), 2500));
+    assert!(
+        wire(
+            &fresh,
+            "reply('thread/goal/get',goal=goal())",
+            true,
+            |_, _| {}
+        )
+        .await
+        .0
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn interrupted_goal_changes_reconcile_without_replaying_or_replacing_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut turn = linked_goal(&dir, NativeOperation::ClearGoal);
+    let no_goal = "reply('thread/goal/get',goal=None)";
+    // No dispatch receipt is necessary for an already-applied mutation.
+    let (result, events) = wire(&turn, no_goal, false, |_, _| {}).await;
+    result.unwrap();
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, Signal::Session(_) | Signal::PreviousGoal))
+    );
+    turn.options.previous_goal = Some(("Earlier".into(), 2500));
+    let old = "reply('thread/goal/get',goal=goal('complete',500,3,'Earlier'))";
+    let (result, events) = wire(&turn, old, false, |_, _| {}).await;
+    result.unwrap();
+    assert!(events.iter().any(|e| matches!(e, Signal::PreviousGoal)));
+    turn.options.previous_goal = Some(("Earlier".into(), 2501));
+    assert!(wire(&turn, old, false, |_, _| {}).await.0.is_err());
+    // The following tests concern the new goal after the old slot retired.
+    turn.options.previous_goal = None;
+
+    for operation in [NativeOperation::CompleteGoal, bounded_goal(2)] {
+        let turn = linked_goal(&dir, operation);
+        assert!(wire(&turn, no_goal, true, |_, _| {}).await.0.is_err());
+        let (result, events) = wire(
+            &turn,
+            "reply('thread/goal/get',goal=goal('complete',700,6))",
+            false,
+            |_, _| {},
+        )
+        .await;
+        result.unwrap();
+        assert!(events.iter().any(
+            |e| matches!(e, Signal::Goal {status,tokens:700,seconds:6} if status=="complete")
+        ));
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, Signal::Session(_) | Signal::GoalTurn))
+        );
+    }
+
+    let (result, _) = wire(
+        &turn,
+        r#"
+reply("thread/goal/get",goal=goal("paused"))
+reply("thread/goal/clear",cleared=False)
+"#,
+        true,
+        |_, _| {},
+    )
+    .await;
+    assert!(result.unwrap_err().to_string().contains("confirm clearing"));
+    turn.options.operation = NativeOperation::CompleteGoal;
+    let (result, events) = wire(
+        &turn,
+        r#"
+reply("thread/goal/get",goal=goal())
+reply("thread/goal/set",goal=goal("complete",objective="other"))
+"#,
+        true,
+        |_, _| {},
+    )
+    .await;
+    assert!(result.is_err());
+    assert!(!events.iter().any(|e| matches!(e, Signal::Goal { .. })));
+}
+
+#[tokio::test]
+async fn saved_goal_versions_prevent_mutating_a_replaced_or_regressed_goal_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    for operation in [NativeOperation::ClearGoal, NativeOperation::CompleteGoal] {
+        let mut turn = linked_goal(&dir, operation);
+        turn.options.expected_version = Some(GoalVersion {
+            created: Some(50),
+            updated: Some(70),
+            tokens: 650,
+            seconds: 10,
+        });
+        for change in [
+            "createdAt=55",
+            "createdAt=None",
+            "updatedAt=69",
+            "updatedAt=None",
+            "tokensUsed=649",
+            "timeUsedSeconds=9",
+        ] {
+            // Same objective and budget in every reply. Only the generation
+            // and monotonic usage markers distinguish this saved snapshot.
+            let script = format!(
+                r#"
+saved=dict(goal("active",650,10),createdAt=50,updatedAt=70)
+reply("thread/goal/get",goal=dict(saved,{change}))
+"#
+            );
+            // The peer demands EOF after get. Even a pause would fail.
+            let (result, events) = wire(&turn, &script, true, |_, _| {}).await;
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("saved Codex goal changed")
+            );
+            assert!(!events.iter().any(|e| matches!(
+                e,
+                Signal::Session(_) | Signal::Goal { .. } | Signal::GoalVersion(_)
+            )));
+        }
+    }
+}
+
+#[tokio::test]
+async fn ordinary_resume_pauses_only_the_saved_goal_and_dispatches_one_new_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let turn = linked_goal(&dir, NativeOperation::Message);
+    let (result, events) = wire(
+        &turn,
+        r#"
+reply("thread/goal/get",goal=goal(tokens=500))
+pause=expect("thread/goal/set")
+assert pause["params"]==dict(threadId="main",origin="automatic",status="paused")
+send(id=pause["id"],result=dict(goal=goal("paused",500,2)))
+resume()
+reply("thread/goal/get",goal=goal("paused",500,2))
+r=expect("turn/start")
+assert r["params"]["input"][0]["text"]=="New instruction"
+send(id=r["id"],result=dict(turn=dict(id="first")))
+finish()
+"#,
+        true,
+        |_, _| {},
+    )
+    .await;
+    result.unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Signal::Goal {status,tokens:500,seconds:2} if status=="paused"))
+    );
+    assert!(!events.iter().any(|e| matches!(e, Signal::GoalTurn)));
+
+    for script in [
+        "reply('thread/goal/get',goal=goal())\nreply('thread/goal/set',goal=dict(goal('paused'),tokenBudget=2600))",
+        "reply('thread/goal/get',goal=goal('paused'))\nresume()\nreply('thread/goal/get',goal=goal())",
+        "reply('thread/goal/get',goal=goal('paused'))\nresume()\nreply('thread/goal/get',goal=None)",
+    ] {
+        assert!(wire(&turn, script, true, |_, _| {}).await.0.is_err());
+    }
+}
+
+#[tokio::test]
+async fn failed_or_changed_activation_never_sends_a_blind_cleanup_pause() {
+    let dir = tempfile::tempdir().unwrap();
+    let turn = fixture_turn(&dir, bounded_goal(3));
+    for script in [
+        "reply('thread/goal/get',goal=goal('complete'))",
+        "reply('thread/goal/get',goal=None)\nr=expect('thread/goal/set')\nsend(id=r['id'],error=dict(code=-32602))",
+        "reply('thread/goal/get',goal=None)\nreply('thread/goal/set',goal=dict(goal(),tokenBudget=None))",
+        "activate()\nevent('thread/goal/updated',turn=None,goal=goal(objective='other'))",
+        "activate()\nevent('thread/goal/cleared',turn=None)",
+        "activate()\nsend(method='account/updated',params=dict(authMode=None))",
+    ] {
+        let body = format!("reply('thread/goal/get',goal=None)\nresume()\n{script}");
+        let (result, events) = wire(&turn, &body, true, |_, _| {}).await;
+        assert!(result.is_err());
+        assert!(!events.iter().any(|e| matches!(e, Signal::GoalTurn)));
+    }
+    let (result, _) = wire(
+        &turn,
+        r#"
+reply("thread/goal/get",goal=None)
+resume()
+reply("thread/goal/get",goal=None)
+"#,
+        false,
+        |_, _| {},
+    )
+    .await;
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("Stopped before sending")
+    );
+}
+
 #[tokio::test]
 async fn stale_native_goal_is_paused_before_resume_and_never_uses_turn_start() {
     let dir = tempfile::tempdir().unwrap();
-    let turn = fixture_turn(&dir, bounded_goal(2));
+    let turn = linked_goal(&dir, bounded_goal(2));
     let (result, events) = wire(
         &turn,
         r#"
@@ -731,7 +1519,7 @@ r=expect("thread/goal/set")
 assert r["params"]==dict(threadId="main",origin="automatic",status="paused")
 send(id=r["id"],result=dict(goal=goal("paused")))
 resume()
-activate()
+activate(goal("paused"),fresh=False)
 event("thread/goal/updated",turn=None,goal=goal())
 begin("main","first")
 begin("main","first")
@@ -799,17 +1587,49 @@ finish(turn="second")
 }
 
 #[tokio::test]
+async fn replacement_requires_a_receipt_and_a_confirmed_empty_slot_after_clearing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut turn = fixture_turn(&dir, bounded_goal(2));
+    turn.options.expected_goal = Some(("Older outcome".into(), 2500));
+    let setup = r#"
+prior=goal("complete",2200,19,"Older outcome")
+reply("thread/goal/get",goal=prior)
+resume()
+reply("thread/goal/get",goal=prior)
+"#;
+    let (result, _) = wire(&turn, setup, false, |_, _| {}).await;
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("Stopped before sending")
+    );
+    for after_checkpoint in [
+        "reply('thread/goal/get',goal=goal('complete',500))",
+        "reply('thread/goal/get',goal=prior)\nreply('thread/goal/clear',cleared=False)",
+        "reply('thread/goal/get',goal=prior)\nreply('thread/goal/clear',cleared=True)\nreply('thread/goal/get',goal=goal())",
+    ] {
+        let body = format!("{setup}\n{after_checkpoint}");
+        let (result, events) = wire(&turn, &body, true, |_, _| {}).await;
+        assert!(result.is_err());
+        assert!(!events.iter().any(|e| matches!(e, Signal::GoalTurn)));
+    }
+}
+
+#[tokio::test]
 async fn provider_completion_stops_native_goal_and_previous_completion_allows_a_new_objective() {
     let dir = tempfile::tempdir().unwrap();
-    let turn = fixture_turn(&dir, bounded_goal(3));
+    let mut turn = fixture_turn(&dir, bounded_goal(3));
+    turn.options.expected_goal = Some(("Older outcome".into(), 2500));
     let (result, events) = wire(
         &turn,
         r#"
 reply("thread/goal/get",goal=goal("complete",2200,19,"Older outcome"))
 resume()
-activate()
+activate(goal("complete",2200,19,"Older outcome"))
 begin("main","first")
 event("thread/goal/updated",thread="foreign",goal=goal("complete",tokens=2000))
+event("thread/goal/updated",turn="earlier",goal=goal("complete",tokens=2000))
 item("completed","msg","agentMessage",text="Checks passed")
 event("thread/goal/updated",goal=goal("complete",tokens=500,seconds=7))
 finish()
@@ -895,11 +1715,12 @@ assert expect("turn/interrupt")["params"]==dict(threadId="main",turnId="first")
     .await;
     assert!(result.unwrap_err().to_string().contains("denied"));
     turn.options.operation = NativeOperation::CompleteGoal;
+    turn.options.fresh_goal = false;
+    turn.options.expected_goal = Some(("Run the checks".into(), 2500));
     let (result, events) = wire(
         &turn,
         r#"
 reply("thread/goal/get",goal=goal("paused"))
-resume()
 r=expect("thread/goal/set")
 assert r["params"]==dict(threadId="main",status="complete",origin="user")
 send(id=r["id"],result=dict(goal=goal("complete",123,5)))
@@ -919,7 +1740,6 @@ send(id=r["id"],result=dict(goal=goal("complete",123,5)))
         &turn,
         r#"
 reply("thread/goal/get",goal=goal("complete",123,5))
-resume()
 r=expect("thread/goal/clear")
 assert r["params"]==dict(threadId="main",origin="user")
 send(id=r["id"],result=dict(cleared=True))
@@ -1030,7 +1850,7 @@ reply("thread/turns/list", data=[dict(id="old",status="inProgress",items=[])])
     .await;
     assert!(result.unwrap_err().to_string().contains("unsettled"));
     turn.options.dispatch_id = Some(previous);
-    let (result, _) = wire(&turn, "resume()", true, |_, _| {}).await;
+    let (result, _) = wire(&turn, "", true, |_, _| {}).await;
     assert!(
         result
             .unwrap_err()
@@ -1061,7 +1881,7 @@ assert path.is_file()
 send(id=r["id"],result={})
 r=expect("skills/list")
 assert r["params"]["cwds"]==[os.getcwd()]
-send(id=r["id"],result=dict(data=[dict(cwd=os.getcwd(),skills=[dict(name="inspect",path=str(path),enabled=True)])]))
+send(id=r["id"],result=dict(data=[dict(cwd=os.getcwd(),skills=[dict(name="inspect",path=str(path),enabled=True,scope="user")],errors=[])]))
 resume()
 r=expect("mcpServerStatus/list")
 assert r["params"]==dict(threadId="main", serverName="local", detail="toolsAndAuthOnly")
@@ -1104,11 +1924,38 @@ finish()
             && r.text.contains("Tool call failed"))
     );
     turn.options.mcp = None;
-    let (result,_) = wire(&turn,r#"
-reply("skills/extraRoots/set")
-reply("skills/list",data=[dict(cwd=os.getcwd(),skills=[dict(name="inspect",path="/different/SKILL.md",enabled=True)])])
-"#, true, |_,_|{}).await;
-    assert!(result.unwrap_err().to_string().contains("skill"));
+    for (response, cause) in [
+        (
+            "skills=[dict(skill,path='/different/SKILL.md')]",
+            "identity",
+        ),
+        ("skills=[dict(skill,scope='repo')]", "identity"),
+        ("skills=[dict(skill,pluginId='other')]", "identity"),
+        ("skills=[dict(skill,enabled=False)]", "disabled"),
+        ("skills=[skill,dict(skill,name='other')]", "isolate"),
+        (
+            "skills=[],errors=[dict(path=os.getcwd(),message='HIDDEN')]",
+            "configuration",
+        ),
+        (
+            "skills=[],errors=[dict(path=path,message='HIDDEN')]",
+            "SKILL.md",
+        ),
+    ] {
+        let body = format!(
+            r#"
+r=expect("skills/extraRoots/set")
+path=str(Path(r["params"]["extraRoots"][0])/"SKILL.md")
+send(id=r["id"],result={{}})
+skill=dict(name="inspect",path=path,enabled=True,scope="user")
+reply("skills/list",data=[dict(cwd=os.getcwd(),{response})])
+"#
+        );
+        let (result, events) = wire(&turn, &body, true, |_, _| {}).await;
+        let error = result.unwrap_err();
+        assert!(error.to_string().contains(cause), "{error}");
+        assert!(!format!("{error:#}{events:?}").contains("HIDDEN"));
+    }
 }
 
 #[tokio::test]
@@ -1145,6 +1992,7 @@ finish()
         if let Signal::Approval(key, _) = signal {tx.send(Control::Decide(key.clone(),false)).unwrap()}
     }).await;
     result.unwrap();
+    assert!(events.iter().any(|e| matches!(e, Signal::Denied)));
     assert_eq!(
         events
             .iter()
@@ -1152,6 +2000,117 @@ finish()
             .count(),
         1
     );
+}
+
+#[tokio::test]
+async fn stopping_mcp_preflight_or_an_open_approval_never_accepts_or_replays_a_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut turn = fixture_turn(&dir, NativeOperation::Message);
+    turn.options.mcp = Some(("local".into(), "check".into()));
+
+    // Wait until the peer has actually read the status request. It will
+    // never answer. Stop must release the pipe without a dispatch receipt.
+    let (progress, mut started) = mpsc::unbounded_channel();
+    let stalled = wire(
+        &turn,
+        r#"
+resume()
+expect("mcpServerStatus/list")
+Path("waiting").touch()
+"#,
+        true,
+        |s, tx| {
+            assert!(!matches!(s, Signal::BeforeSend(..)));
+            if matches!(s,Signal::Status(label) if label.starts_with("Checking MCP")) {
+                progress.send(tx.clone()).unwrap();
+            }
+        },
+    );
+    let stop = async {
+        let control = started.recv().await.unwrap();
+        while !dir.path().join("waiting").is_file() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        control.send(Control::Stop).unwrap();
+    };
+    let ((result, events), stopped) = tokio::join!(stalled, timeout(Duration::from_secs(5), stop));
+    stopped.expect("MCP peer never reached status discovery");
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("Stopped before sending")
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|s| matches!(s, Signal::Approval(..) | Signal::Session(_)))
+    );
+
+    let (result,events) = wire(&turn,r#"
+resume()
+reply("mcpServerStatus/list",data=[dict(name="local",runtimeStatus="connected",tools=dict(check=dict(name="check")))])
+reply("turn/start",turn=dict(id="first"))
+send(id="check",method="mcpServer/elicitation/request",params=dict(threadId="main",turnId="first",serverName="local",
+    mode="form",requestedSchema=dict(type="object",properties={}),_meta=dict(codex_approval_kind="mcp_tool_call",tool_name="check")))
+r=expect("turn/interrupt")
+assert r["params"]==dict(threadId="main",turnId="first")
+"#,true,|s,tx| {
+        if let Signal::Approval(key,_) = s {
+            tx.send(Control::Stop).unwrap();
+            tx.send(Control::Decide(key.clone(),true)).unwrap();
+        }
+    }).await;
+    assert!(result.unwrap_err().to_string().contains("stopped"));
+    assert!(events.iter().any(|s| matches!(s, Signal::Withdrawn)));
+    assert!(
+        matches!(events.iter().rev().find(|s|matches!(s,Signal::Tickets(_))),
+        Some(Signal::Tickets(items)) if items.is_empty())
+    );
+}
+
+#[tokio::test]
+async fn refusals_and_withdrawals_disarm_automatic_work_even_when_the_turn_succeeds() {
+    let events = play(
+        r#"
+approve(50,"main","first",cwd="/")
+assert read()["result"]["decision"]=="decline"
+approve(51,"main","first",command="withdraw")
+event("serverRequest/resolved",requestId=51)
+item("completed","cmd","commandExecution",status="declined")
+item("completed","cmd","commandExecution",status="declined")
+item("completed","other","commandExecution",turn="earlier",status="declined")
+item("completed","answer","agentMessage",phase="final_answer",text="MARK_EVIDENCE: unexpected")
+"#,
+    )
+    .await;
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, Signal::Denied))
+            .count(),
+        3
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let turn = fixture_turn(&dir, bounded_goal(2));
+    let (result, events) = wire(
+        &turn,
+        r#"
+reply("thread/goal/get",goal=None)
+resume()
+activate()
+begin("main","first")
+item("completed","cmd","commandExecution",status="declined")
+assert expect("thread/goal/set")["params"]["status"]=="paused"
+assert expect("turn/interrupt")["params"]["turnId"]=="first"
+"#,
+        true,
+        |_, _| {},
+    )
+    .await;
+    assert!(result.unwrap_err().to_string().contains("declined"));
+    assert!(events.iter().any(|e| matches!(e, Signal::Denied)));
 }
 
 #[tokio::test]
@@ -1191,9 +2150,9 @@ async fn changed_account_and_malformed_stream_fail_without_automatic_resend() {
     let dir = tempfile::tempdir().unwrap();
     let turn = fixture_turn(&dir, NativeOperation::Message);
     for failure in [
-        r#"send(method="account/updated",params=dict(authMode="chatgpt",reason="unknown"))"#,
-        r#"send(method="account/updated",params=dict(authMode=None))"#,
-        r#"print("malformed",flush=True)"#,
+        r#"json.dumps(dict(method="account/updated",params=dict(authMode="chatgpt",reason="unknown")))"#,
+        r#"json.dumps(dict(method="account/updated",params=dict(authMode=None)))"#,
+        r#""malformed""#,
     ] {
         let (result, events) = wire(
             &turn,
@@ -1203,8 +2162,12 @@ resume()
 reply("turn/start",turn=dict(id="first"))
 send(method="account/updated",params=dict(authMode="chatgpt",reason="workspaceRoutingReady"))
 item("completed","cmd","commandExecution",command="write once",status="completed")
-{failure}
-item("completed","answer","agentMessage",text="HIDDEN")
+# The reader closes its pipe on malformed JSON. Put both frames in one
+# atomic write so testing late output never races that close.
+late=dict(method="item/completed",params=dict(threadId="main",turnId="first",
+          item=dict(type="agentMessage",id="answer",text="HIDDEN")))
+frames=({failure}+"\n"+json.dumps(late)+"\n").encode()
+assert os.write(sys.stdout.fileno(),frames)==len(frames)
 assert expect("turn/interrupt")["params"]==dict(threadId="main",turnId="first")
 "#
             ),
@@ -1229,8 +2192,8 @@ item("completed","create","subAgentActivity",agentPath="/worker",agentThreadId="
 begin("worker","child")
 item("completed","out","agentMessage","worker","child",phase="final_answer",text="Child result")
 finish("worker","child")
-event("item/agentMessage/delta",delta="Incorrect draft",itemId="final")
-item("completed","final","agentMessage",phase="final_answer",text="Verified result")
+event("item/agentMessage/delta",delta="MARK_EVIDENCE: premature streaming answer",itemId="final")
+item("completed","final","agentMessage",phase="final_answer",text="MARK_BLOCKED: denied")
 item("completed","final","agentMessage",phase="final_answer",text="Duplicate")
 "#).await;
     let answers = events
@@ -1240,7 +2203,135 @@ item("completed","final","agentMessage",phase="final_answer",text="Duplicate")
             _ => None,
         })
         .collect::<Vec<_>>();
-    assert_eq!(answers, ["Verified result"]);
+    assert_eq!(answers, ["MARK_BLOCKED: denied"]);
+}
+
+#[tokio::test]
+async fn final_turn_reserve_deduplicates_requests_and_yields_to_native_accounting() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut turn = linked_goal(&dir, bounded_goal(1));
+    turn.options.goal_reserve = 400;
+    let (result, events) = wire(
+        &turn,
+        r#"
+previous=goal("paused",1000,2)
+reply("thread/goal/get",goal=previous)
+resume()
+activate(previous,fresh=False)
+begin("main","first")
+pause=expect("thread/goal/set")
+def usage(total, **last):
+    event("thread/tokenUsage/updated",tokenUsage=dict(total=dict(totalTokens=total),last=last))
+usage(12000,inputTokens=1000,cachedInputTokens=500,outputTokens=200)
+usage(12000,inputTokens=1000,cachedInputTokens=500,outputTokens=200)
+usage(12000,inputTokens=1000,cachedInputTokens=600,outputTokens=200)
+event("thread/goal/updated",goal=goal(tokens=1150,seconds=3))
+event("thread/goal/updated",goal=goal(tokens=1150,seconds=3))
+send(id=pause["id"],result=dict(goal=goal("paused",1250,4)))
+usage(12200,inputTokens=100,cachedInputTokens=50,outputTokens=100)
+usage(12000,inputTokens=1000,cachedInputTokens=600,outputTokens=200)
+usage(12300,inputTokens=80,outputTokens=20)
+usage(12400,inputTokens=80,cachedInputTokens=81,outputTokens=20)
+usage(12500,inputTokens=180,cachedInputTokens=80,outputTokens=20)
+event("thread/goal/updated",goal=goal("paused",1800,4))
+finish()
+"#,
+        true,
+        |_, _| {},
+    )
+    .await;
+    result.unwrap();
+    let reserve: Vec<_> = events
+        .iter()
+        .filter_map(|s| match s {
+            Signal::GoalReserve(total) => Some(*total),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reserve, [1100, 1000, 850, 750, 900, 400]);
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Signal::Goal {status,tokens:1800, ..} if status=="paused"))
+    );
+}
+
+#[tokio::test]
+async fn native_budget_includes_saved_reserve_before_activation_and_during_each_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut turn = linked_goal(&dir, bounded_goal(2));
+    turn.options.goal_reserve = 400;
+    let (result, _) = wire(
+        &turn,
+        "reply('thread/goal/get',goal=goal('paused',2100))",
+        true,
+        |_, _| {},
+    )
+    .await;
+    assert!(result.unwrap_err().to_string().contains("token budget"));
+    let (result, _) = wire(
+        &turn,
+        r#"
+previous=goal("paused",500)
+reply("thread/goal/get",goal=previous)
+resume()
+activate(previous,fresh=False)
+begin("main","first")
+event("thread/goal/updated",goal=goal(tokens=2100))
+assert expect("thread/goal/set")["params"]["status"]=="paused"
+assert expect("turn/interrupt")["params"]["turnId"]=="first"
+"#,
+        true,
+        |_, _| {},
+    )
+    .await;
+    assert!(result.unwrap_err().to_string().contains("token budget"));
+
+    turn.options.operation = bounded_goal(1);
+    let (result, events) = wire(&turn, r#"
+previous=goal("paused",1000,2)
+reply("thread/goal/get",goal=previous)
+resume()
+activate(previous,fresh=False)
+begin("main","first")
+reply("thread/goal/set",goal=goal("paused",1100,3))
+event("thread/tokenUsage/updated",tokenUsage=dict(total=dict(totalTokens=4000),last=dict(inputTokens=2000,cachedInputTokens=1000,outputTokens=100)))
+assert expect("turn/interrupt")["params"]["turnId"]=="first"
+"#,true,|_,_|{}).await;
+    assert!(result.unwrap_err().to_string().contains("token budget"));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Signal::GoalReserve(1400)))
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Signal::Goal {status,tokens:1100, ..} if status=="paused"))
+    );
+}
+
+#[tokio::test]
+async fn a_resumed_native_goal_must_keep_its_creation_time_and_charged_usage() {
+    let dir = tempfile::tempdir().unwrap();
+    let turn = linked_goal(&dir, bounded_goal(1));
+    for changed in [
+        "dict(previous,status='active',createdAt=9)",
+        "dict(previous,status='active',tokensUsed=0)",
+    ] {
+        let body = format!(
+            r#"
+previous=dict(goal("paused",500),createdAt=5)
+reply("thread/goal/get",goal=previous)
+resume()
+reply("thread/goal/get",goal=previous)
+reply("thread/goal/set",goal={changed})
+"#
+        );
+        let (result, events) = wire(&turn, &body, true, |_, _| {}).await;
+        assert!(result.unwrap_err().to_string().contains("reset its usage"));
+        assert!(!events.iter().any(|e| matches!(e, Signal::GoalTurn)));
+    }
 }
 
 #[tokio::test]

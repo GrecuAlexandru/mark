@@ -106,6 +106,7 @@ initial="toggle"
 heading="h1"
 ready="button"
 [agents]
+ask_for_permissions=true
 codex_model="fixture"
 [checks]
 focused=[["grep","-q","After","{{slug}}.html"]]
@@ -145,6 +146,8 @@ full=[["grep","-q","After","toggle.html"]]
                 probe: Some(self.dir.path().join("probe.mjs")),
                 pending: HashMap::new(),
                 replies: HashMap::new(),
+                unseen: HashMap::new(),
+                goal_drafts: HashMap::new(),
                 flush_at: None,
             },
             tx,
@@ -309,11 +312,21 @@ async fn local_review_resume_checks_restart_and_archive() -> Result<()> {
         assert_eq!(metrics.total.total, Some(2160));
         assert_eq!(metrics.total.cached_input, Some(1000));
         assert_eq!(metrics.turns, 2);
+        tx.send(Request::Brief(0, "Original component brief".into()))
+            .unwrap();
+        tx.send(Request::Pin(0, true)).unwrap();
+        tx.send(Request::Reply(0, "Reply from previous review".into()))
+            .unwrap();
+        tx.send(Request::GoalDraft(0, "Old outline".into()))
+            .unwrap();
         tx.send(Request::Flow(0, Action::New)).unwrap();
-        phase(&rx, Phase::Idle).await;
         tx.send(Request::Quit).unwrap();
     };
     tokio::join!(worker.run(), run);
+    let restored = worker.journal.workspace(["toggle"].into_iter())?;
+    assert_eq!(restored.briefs[&0], "Original component brief");
+    assert!(restored.pinned.contains(&0));
+    assert!(restored.replies.is_empty() && restored.goals.is_empty());
     assert_ne!(fs::read(&original)?, before);
     assert_eq!(fs::read(index)?, staged);
     Ok(())
@@ -487,7 +500,7 @@ def send(**msg):print(json.dumps(msg),flush=True)
 msg=read()
 assert msg["request"]["subtype"]=="initialize"
 hello=dict(claude_code_version="2.1.358",current_permission_mode="manual",
-    account=dict(subscriptionType="Claude Pro",apiProvider="firstParty"),
+    account=dict(subscriptionType="Claude Pro",apiProvider="firstParty",email="project-test@example.invalid"),
     models=[dict(resolvedModel="fixture",supportedEffortLevels=["high"])])
 send(type="control_response",response=dict(request_id=msg["request_id"],subtype="success",response=hello))
 content=read()["message"]["content"]
@@ -782,6 +795,7 @@ async fn catalog_and_new_chat_keep_journal_and_engine_slots_in_sync() -> Result<
     worker.journal.pin("audio", true)?;
     worker.journal.save_brief("audio", "A draft from earlier")?;
     worker.journal.save_brief("@reply/audio", "A follow-up")?;
+    worker.journal.save_brief("@goal/audio", "Keyboard goal")?;
     tx.send(Request::Catalog(vec![audio.clone()])).unwrap();
     tx.send(Request::AddChat(2, chat.clone())).unwrap();
     tx.send(Request::Brief(2, "A project message".into()))
@@ -792,9 +806,14 @@ async fn catalog_and_new_chat_keep_journal_and_engine_slots_in_sync() -> Result<
     tx.send(Request::Quit).unwrap();
     worker.run().await;
     let mut restored = false;
+    let mut recovered_goal = false;
     while let Ok(event) = rx.try_recv() {
         match event {
             Event::SaveFailed(e) | Event::Failed(e) => panic!("{e}"),
+            Event::GoalDrafts(goals) => {
+                assert_eq!(goals[&1], "Keyboard goal");
+                recovered_goal = true;
+            }
             Event::Restored(1, Some(brief), Some(reply), true) => {
                 assert_eq!(brief, "A draft from earlier");
                 assert_eq!(reply, "A follow-up");
@@ -803,7 +822,7 @@ async fn catalog_and_new_chat_keep_journal_and_engine_slots_in_sync() -> Result<
             _ => {}
         }
     }
-    assert!(restored);
+    assert!(restored && recovered_goal);
     assert_eq!(worker.project.components().collect::<Vec<_>>(), [1, 0]);
     assert_eq!(worker.project.items[0].title, "Toggle choice");
     assert_eq!(worker.project.items[2].slug, chat);
@@ -886,10 +905,10 @@ def read(method):
     return message
 def send(**message): print(json.dumps(message), flush=True)
 def reply(request, **result): send(id=request["id"], result=result)
-def turn(model, effort, resume=False):
+def turn(model, effort, resume=False, review=False):
     reply(read("initialize"), userAgent="fixture")
     read("initialized")
-    reply(read("account/read"), account=dict(type="chatgpt"))
+    reply(read("account/read"), account=dict(type="chatgpt",email="project-test@example.invalid"))
     reply(read("model/list"), data=[dict(model=model,
         supportedReasoningEfforts=[dict(reasoningEffort=effort)], inputModalities=["image"])])
     request = read("thread/resume" if resume else "thread/start")
@@ -898,14 +917,22 @@ def turn(model, effort, resume=False):
     assert cfg["model"] == model and cfg["config"]["model_reasoning_effort"] == effort
     sandbox = dict(type="workspaceWrite", writableRoots=[], networkAccess=False,
         excludeSlashTmp=True, excludeTmpdirEnvVar=True)
-    reply(request, thread=dict(id="fixture-thread"), sandbox=sandbox, model=model,
+    if review:
+        assert not resume and cfg["sandbox"] == "read-only" and cfg["approvalPolicy"] == "never"
+        assert cfg["environments"] == []
+        sandbox = dict(type="readOnly", networkAccess=False)
+    else:
+        assert cfg["approvalPolicy"] == "on-request" and cfg["sandbox"] == "workspace-write"
+    reply(request, thread=dict(id="fixture-thread", environments=[] if review else None), sandbox=sandbox, model=model,
         modelProvider="openai", reasoningEffort=effort, cwd=os.getcwd(),
-        approvalPolicy="on-request", approvalsReviewer="user")
+        approvalPolicy=cfg["approvalPolicy"], approvalsReviewer="user")
     start = read("turn/start")
     params = start["params"]
     assert params["threadId"] == "fixture-thread"
     assert params["model"] == model and params["effort"] == effort
     assert params["sandboxPolicy"] == sandbox
+    if review:
+        assert params["approvalPolicy"] == "never" and params["environments"] == []
     reply(start, turn=dict(id="turn"))
     return params["input"]
 def finish(text):
@@ -924,11 +951,13 @@ async fn model_choice_routes_start_and_resume_on_the_same_saved_thread() -> Resu
     use crate::flow::Choice;
     let f = Fixture::new()?;
     let first = Choice {
+        login: None,
         provider: Provider::Codex,
         model: "fixture-fast".into(),
         effort: "low".into(),
     };
     let second = Choice {
+        login: None,
         provider: Provider::Codex,
         model: "fixture-deep".into(),
         effort: "xhigh".into(),
@@ -1056,7 +1085,7 @@ async fn visual_inspection_and_optional_analysis_preserve_proof_without_owner_re
                 &f,
                 &format!(
                     r#"
-items = turn("fixture", "high")
+items = turn("fixture", "high", review=True)
 assert len(items) == 3 and items[0]["type"] == "text"
 prompt = items[0]["text"]
 assert "read-only visual review of Toggle for Studio" in prompt
@@ -1131,7 +1160,7 @@ finish("Parent working")
         expect_codex_turn(
             &f,
             r#"
-assert len(turn("fixture","high"))==3
+assert len(turn("fixture","high",review=True))==3
 finish("A separate opinion")
 "#,
         )
@@ -1249,3 +1278,43 @@ async fn old_private_session_cannot_resume_or_write_into_local_project() -> Resu
 }
 
 mod local;
+mod shutdown;
+
+#[tokio::test]
+async fn rejected_input_survives_new_typing_and_quit_until_the_editor_has_merged_it() -> Result<()>
+{
+    for ack in [false, true] {
+        let f = Fixture::new()?;
+        let (mut worker, tx, rx) = f.start()?;
+        let earlier = "Keep my first answer\nverbatim  ";
+        let later = "And the note I typed next";
+        let merged = format!("{earlier}\n\n{later}");
+        tokio::join!(worker.run(), async {
+            tx.send(Request::Reply(0, earlier.into())).unwrap();
+            tx.send(Request::Flow(0, Action::Steer(earlier.into())))
+                .unwrap();
+            tx.send(Request::Reply(0, later.into())).unwrap();
+            if ack {
+                loop {
+                    if let Event::Unsent(0, receipt, body) = next(&rx).await {
+                        assert_eq!(body, earlier);
+                        tx.send(Request::RestoredReply(0, receipt, merged.clone()))
+                            .unwrap();
+                        tx.send(Request::Reply(0, format!("{merged}!"))).unwrap();
+                        tx.send(Request::RestoredReply(0, receipt, "stale".into()))
+                            .unwrap();
+                        break;
+                    }
+                }
+            }
+            tx.send(Request::Quit).unwrap();
+        });
+        let saved = worker.journal.workspace(["toggle"].into_iter())?;
+        assert_eq!(
+            saved.replies[&0],
+            if ack { format!("{merged}!") } else { merged }
+        );
+        assert!(!worker.engine.as_ref().unwrap().working());
+    }
+    Ok(())
+}

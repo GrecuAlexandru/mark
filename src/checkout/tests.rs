@@ -197,6 +197,55 @@ fn overlapping_turns_reject_shared_paths_and_allow_independent_files() -> Result
 }
 
 #[test]
+fn an_editor_holding_a_writable_inode_prevents_undo_before_any_exchange() -> Result<()> {
+    use std::io::Write;
+    let f = Fixture::new()?;
+    let path = f.at("obsolete.ts");
+    let cp = f.point()?;
+    fs::write(&path, "edited")?;
+    f.seal(&cp, vec![update("obsolete.ts", "alpha", "old", "edited")])?;
+    let token = f.preview(&cp, "obsolete.ts")?.undo.unwrap();
+    let mut editor = fs::OpenOptions::new().append(true).open(&path)?;
+    let result = confirm(&f.store, &cp, &token);
+    assert!(format!("{:#}", result.unwrap_err()).contains("open for writing"));
+    assert!(f.store.recover()?.is_empty());
+    editor.write_all(b" by owner")?;
+    drop(editor);
+    assert_eq!(fs::read(&path)?, b"edited by owner");
+    assert!(confirm(&f.store, &cp, &token).is_err());
+    Ok(())
+}
+
+#[test]
+fn a_turn_without_a_checkpoint_still_disarms_overlapping_undo() -> Result<()> {
+    let f = Fixture::new()?;
+    let epoch = Uuid::new_v4();
+    let observation = watch(&f.store, epoch);
+    // Simulate transient Git activity at the first provider's dispatch.
+    fs::write(f.at(".git/index.lock"), "")?;
+    assert!(begin(&f.store, epoch).is_err());
+    fs::remove_file(f.at(".git/index.lock"))?;
+    let cp = f.point()?;
+    fs::write(f.at("obsolete.ts"), "latest")?;
+    f.seal(&cp, vec![update("obsolete.ts", "alpha", "old", "latest")])?;
+    drop(observation);
+    let shown = f.preview(&cp, "obsolete.ts")?;
+    assert!(shown.undo.is_none());
+    assert!(shown.reason.unwrap().contains("incomplete"));
+    // The failed observation is no longer active for later work.
+    let next = f.point()?;
+    fs::write(f.at("obsolete.ts"), "next")?;
+    f.seal(
+        &next,
+        vec![update("obsolete.ts", "alpha", "latest", "next")],
+    )?;
+    let undo = f.preview(&next, "obsolete.ts")?.undo.unwrap();
+    confirm(&f.store, &next, &undo)?;
+    assert_eq!(fs::read_to_string(f.at("obsolete.ts"))?, "latest");
+    Ok(())
+}
+
+#[test]
 fn additions_deletions_and_moves_preview_both_endpoints_and_restore_exact_modes() -> Result<()> {
     let f = Fixture::new()?;
     let index = fs::read(f.at(".git/index"))?;

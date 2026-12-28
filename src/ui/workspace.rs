@@ -220,9 +220,12 @@ impl Workspace {
         let loaded = self
             .slots
             .iter()
-            .any(|slot| slot.entry.root == entry.root && slot.desk.is_some());
+            .find(|slot| slot.entry.root == entry.root)
+            .and_then(|slot| slot.desk.clone());
         self.open(Source::Known(entry), None, window, cx);
-        if loaded {
+        if loaded.as_ref() == Some(&self.current)
+            && self.current.read(cx).project.verify_checkout().is_ok()
+        {
             self.current.update(cx, |desk, cx| {
                 desk.finder = None;
                 desk.new_chat(window, cx);
@@ -398,8 +401,14 @@ impl Workspace {
         let Some(next) = slot.desk.clone() else {
             return;
         };
+        // Keep access to Stop and Deny on the original controller. Never
+        // remember the old profile or create work against a replacement.
+        let current_checkout = next.read(cx).project.verify_checkout().is_ok();
+        if !current_checkout {
+            self.error = Some("Showing the previous checkout. Stop active work and restart Mark to load this folder.".into());
+        }
         slot.open = true;
-        if self.persist {
+        if self.persist && current_checkout {
             Self::remember(slot.entry.clone(), window, cx);
         }
         self.current.update(cx, |desk, _| {
@@ -431,7 +440,7 @@ impl Workspace {
             } else {
                 desk.focus.focus(window, cx);
             }
-            if self.persist {
+            if self.persist && current_checkout {
                 desk.refresh_catalog(false, window, cx);
             }
             cx.notify();
@@ -522,7 +531,7 @@ impl Desk {
             rail = rail.child(
                 sidebar::command("find-project", IconName::Search, "Search", "Ctrl P")
                     .on_click(cx.listener(|this, _, window, cx| {
-                        this.extensions = Default::default();
+                        this.extensions.close_menu();
                         this.with_space(window, cx, |host, window, cx| {
                             host.open_palette(window, cx)
                         });

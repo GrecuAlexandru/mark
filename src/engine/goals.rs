@@ -48,6 +48,10 @@ pub struct Goal {
     pub token_budget: u64,
     pub max_turns: u32,
     pub tokens: Option<u64>,
+    /// Measured root requests after the native goal stopped charging.
+    /// Keep these separate from the provider's own saved goal counter.
+    #[serde(default)]
+    pub extra_tokens: u64,
     pub seconds: Option<u64>,
     pub turns: u32,
     pub failures: u8,
@@ -73,7 +77,7 @@ pub struct Goal {
     cancel_after_stop: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Edit {
     Create {
         outline: String,
@@ -138,6 +142,7 @@ impl Goal {
             token_budget,
             max_turns,
             tokens: None,
+            extra_tokens: 0,
             seconds: None,
             turns: 0,
             failures: 0,
@@ -152,6 +157,12 @@ impl Goal {
             charged: 0,
             cancel_after_stop: false,
         })
+    }
+
+    pub fn spent(&self) -> u64 {
+        self.tokens
+            .unwrap_or_default()
+            .saturating_add(self.extra_tokens)
     }
 
     pub fn next_step(&self) -> Option<usize> {
@@ -197,7 +208,7 @@ impl Goal {
         ))
     }
 
-    pub(super) fn linked(&self) -> bool {
+    pub(crate) fn linked(&self) -> bool {
         self.native && !self.state.finished() && (self.linked || self.reconcile || self.turns > 0)
     }
 
@@ -235,7 +246,7 @@ impl Goal {
             "Two attempts failed. Add a checkpoint describing the fix before resuming."
         );
         ensure!(
-            self.tokens.unwrap_or_default() < self.token_budget,
+            self.spent() < self.token_budget,
             "Goal token budget reached. Review the evidence before creating another goal."
         );
         let job = if self.native {
@@ -311,10 +322,14 @@ impl Goal {
         }
         self.tokens = Some(tokens);
         self.seconds = Some(seconds);
+        if self.state.finished() {
+            return;
+        }
         self.reconcile = status == "active";
         match status {
             "active" => self.checkpoint = "Codex is working on the goal".into(),
             "complete" => {
+                self.blocker = None;
                 self.state = State::Complete;
                 self.checkpoint = "Codex reported the goal complete. Review the evidence.".into();
             }
@@ -339,6 +354,19 @@ impl Goal {
             );
             self.charged = total;
         }
+    }
+
+    /// Only a checklist is metered here. Codex owns enforcement and
+    /// notifications for a native goal, including its final request.
+    pub(super) fn charge_step(&mut self, tokens: Option<u64>) -> bool {
+        self.charge(tokens);
+        if self.spent() < self.token_budget || self.state.finished() {
+            return false;
+        }
+        self.block("Goal token budget reached. Review the results before starting another goal.");
+        self.checkpoint =
+            "Stopped at the reported budget. Inspect the last turn and local edits.".into();
+        true
     }
 
     fn reported(&mut self, step: usize, output: &str, tokens: Option<u64>) -> Option<Job> {
@@ -379,7 +407,7 @@ impl Goal {
             self.pause("Review the reported steps before marking the goal complete.");
         } else if tokens.is_none() {
             self.block("No token reading was supplied. Automatic continuation stopped.");
-        } else if self.tokens.is_some_and(|n| n >= self.token_budget) {
+        } else if self.spent() >= self.token_budget {
             self.block("Goal token budget reached.");
         } else if self.allowance == 0 {
             self.pause("Run paused. Review the result before the next step.");
@@ -392,9 +420,11 @@ impl Goal {
 
 impl Task {
     pub(super) fn stop_goal(&mut self) {
-        if let Some(goal) = &mut self.goal
-            && goal.state == State::Running
-        {
+        if let Some(goal) = &mut self.goal {
+            goal.switch_after_clear = false;
+            if goal.state != State::Running {
+                return;
+            }
             if matches!(self.queued, Some(Job::Step(..) | Job::Native(_))) {
                 self.queued = None;
             }
@@ -421,7 +451,14 @@ impl Task {
             return None;
         }
         let cancel = std::mem::take(&mut goal.cancel_after_stop);
+        if goal.state.finished() && (active.stopping || closing || result.is_err()) {
+            // A confirmed provider completion survives a later transport or
+            // capture failure. The enclosing turn still reports the error.
+            goal.switch_after_clear = false;
+            return None;
+        }
         if active.stopping || closing {
+            goal.switch_after_clear = false;
             goal.pause("Interrupted. Inspect the last turn before resuming.");
             if cancel && !closing {
                 if goal.linked() {
@@ -450,6 +487,11 @@ impl Task {
                 );
             }
             Job::Native(NativeOperation::ClearGoal) => {
+                let prior = self.prior_binding.take();
+                self.provider_goal = if active.previous_goal { prior } else { None };
+                if !active.previous_goal {
+                    self.goal_version = None;
+                }
                 goal.reconcile = false;
                 goal.linked = false;
                 if std::mem::take(&mut goal.switch_after_clear) {
@@ -460,12 +502,14 @@ impl Task {
                 goal.checkpoint = "Cancelled by you".into();
             }
             Job::Native(NativeOperation::CompleteGoal) => {
+                self.prior_binding = None;
                 goal.state = State::Complete;
                 goal.reconcile = false;
                 goal.linked = false;
                 goal.checkpoint = "Marked complete by you".into();
             }
             Job::Native(NativeOperation::Goal { .. }) => {
+                self.prior_binding = None;
                 if let Some(output) = active.answer.as_ref().filter(|v| !v.trim().is_empty()) {
                     let end = output.ceil_char_boundary(output.len().saturating_sub(1100));
                     goal.record(format!("Codex report · {}", &output[end..]));
@@ -480,8 +524,45 @@ impl Task {
     }
 }
 
+#[derive(Default, Debug)]
+pub struct Archive {
+    pub items: Vec<Goal>,
+    pub older: Option<i64>,
+}
+
 impl Engine {
-    pub(super) fn goal_action(&mut self, i: usize, id: Option<String>, edit: Edit) -> Result<()> {
+    /// Read one small page only when the goal view is opened. Do not fetch
+    /// evidence for other threads or projects, or rehydrate execution state.
+    pub fn goal_history(&self, i: usize, before: i64) -> Result<Archive> {
+        let task = self.tasks.get(&i).context("No active conversation")?;
+        let project = self.project.id();
+        let mut stmt=self.db.prepare_cached(
+            "SELECT rowid,body FROM goal_history WHERE task=? AND rowid<? ORDER BY rowid DESC LIMIT 9"
+        )?;
+        let mut rows = stmt.query(params![task.key, before])?;
+        let mut archive = Archive::default();
+        while let Some(row) = rows.next()? {
+            if archive.items.len() == 8 {
+                archive.older = Some(row.get::<_, i64>(0)?.saturating_add(1));
+                break;
+            }
+            let item: Goal = serde_json::from_str(row.get_ref(1)?.as_str()?)?;
+            ensure!(
+                item.task == task.key && item.project == project && item.state.finished(),
+                "Could not verify an earlier goal in this conversation"
+            );
+            archive.items.push(item);
+        }
+        Ok(archive)
+    }
+
+    pub(super) fn goal_action(
+        &mut self,
+        i: usize,
+        id: Option<String>,
+        edit: Edit,
+        choice: Option<Choice>,
+    ) -> Result<()> {
         let project = self.project.id();
         let active = self.active.contains_key(&i) || self.queue.contains(&i);
         let task = self.tasks.entry(i).or_insert_with(|| Task {
@@ -575,11 +656,26 @@ impl Engine {
                     "Resolve pending or uncertain work before resuming the goal"
                 );
                 let session = task.session.clone().context("Start a conversation first")?;
-                job = Some(goal.run(task.provider.context("Choose a provider")?, session)?);
+                let mut next = goal.run(task.provider.context("Choose a provider")?, session)?;
+                if task.account.is_none() {
+                    // A legacy session or an unidentified login gets one
+                    // explicit turn, never automatic permission for more.
+                    goal.allowance = 1;
+                    if let Job::Native(NativeOperation::Goal { max_turns, .. }) = &mut next {
+                        *max_turns = 1;
+                    }
+                }
+                if choice.is_some() {
+                    task.set_choice(choice);
+                }
+                job = Some(next);
             }
             Edit::Pause | Edit::Cancel | Edit::Complete => {
                 ensure!(!goal.state.finished(), "Goal already closed");
                 let cancel = matches!(edit, Edit::Cancel);
+                if !active {
+                    goal.switch_after_clear = false;
+                }
                 if active {
                     ensure!(
                         !matches!(edit, Edit::Complete)

@@ -3,7 +3,12 @@
 use crate::harness::{NativeOperation, Provider, Turn};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
-use std::path::{Path, PathBuf};
+use std::{
+    fs::File,
+    io,
+    os::fd::AsRawFd,
+    path::{Path, PathBuf},
+};
 use tokio::process::Command;
 
 mod inventory;
@@ -56,6 +61,21 @@ enum Target {
     },
 }
 
+impl Entry {
+    pub fn description(&self, interactive: bool) -> String {
+        if let Some(Target::Mcp { .. }) = self.selection.as_ref().map(|s| &s.target) {
+            let policy = if interactive {
+                "One offline call with your approval"
+            } else {
+                "Sending allows one offline call"
+            };
+            format!("{policy} · {}", self.detail)
+        } else {
+            self.detail.clone()
+        }
+    }
+}
+
 impl Selection {
     pub fn title(&self) -> String {
         let title = match &self.target {
@@ -97,7 +117,8 @@ pub fn discover(root: &Path, provider: Provider, config: &Config) -> Result<Vec<
 
 pub fn prepare(turn: &mut Turn, selection: &Selection, config: &Config) -> Result<()> {
     ensure!(
-        matches!(turn.options.operation, NativeOperation::Message)
+        !turn.options.read_only
+            && matches!(turn.options.operation, NativeOperation::Message)
             && turn.provider == selection.provider
             && turn.cwd == selection.root
             && turn.options.skill.is_none()
@@ -117,8 +138,13 @@ pub fn prepare(turn: &mut Turn, selection: &Selection, config: &Config) -> Resul
         }
         Target::Mcp { server, tool, .. } => {
             turn.options.mcp = Some((server.clone(), tool.clone()));
+            let approval = if turn.options.full_access() {
+                "One call is authorized."
+            } else {
+                "One call is available with explicit approval."
+            };
             turn.prompt.push_str(&format!(
-                "\n\nFor this message, use the local MCP tool `{tool}` from server `{server}`. Its call requires approval."
+                "\n\nFor this message, use the local MCP tool `{tool}` from server `{server}`. {approval}"
             ));
         }
     }
@@ -160,6 +186,10 @@ pub fn configure(cmd: &mut Command, turn: &Turn) -> Result<()> {
                     && payload::skill(&path, None)? == selection.fingerprint,
                 "Skill changed during startup"
             );
+            // Codex 0.172.0 also uses this flag to build the host catalog
+            // for explicit skill input. Verify the isolated catalog before
+            // opening any thread. Keep it off for all other messages.
+            cmd.args(["-c", "skills.include_instructions=true"]);
         }
         Target::Mcp { server, tool, .. } => {
             let path = snapshot.path().join("server");
@@ -220,6 +250,54 @@ pub fn configure(cmd: &mut Command, turn: &Turn) -> Result<()> {
     Ok(())
 }
 
+/// Codex recursively merges TOML tables. An empty command-line table
+/// cannot erase a system-level server or its arguments. Decline that
+/// combination instead of hiding a machine's managed policy.
+fn check_system_servers(path: &Path) -> Result<()> {
+    use std::{io::Read, os::unix::fs::OpenOptionsExt};
+    let file = match File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => anyhow::bail!("Cannot verify system Codex settings at {}", path.display()),
+    };
+    const LIMIT: u64 = 2 * 1024 * 1024;
+    let message = || format!("Cannot verify system Codex settings at {}", path.display());
+    let mut raw = String::new();
+    ensure!(file.metadata()?.is_file(), "{}", message());
+    let read = file
+        .take(LIMIT + 1)
+        .read_to_string(&mut raw)
+        .map_err(|_| anyhow::anyhow!(message()))?;
+    ensure!((read as u64) <= LIMIT, "{}", message());
+    // TOML diagnostics can include private lines. Return only the file path.
+    let config: toml::Table = toml::from_str(&raw).map_err(|_| anyhow::anyhow!(message()))?;
+    let has_servers = |entry: &toml::Table| {
+        entry
+            .get("mcp_servers")
+            .is_some_and(|spec| spec.as_table().is_none_or(|servers| !servers.is_empty()))
+    };
+    let inherited = has_servers(&config)
+        || config
+            .get("profiles")
+            .and_then(toml::Value::as_table)
+            .is_some_and(|profiles| {
+                profiles
+                    .values()
+                    .filter_map(toml::Value::as_table)
+                    .any(has_servers)
+            });
+    ensure!(
+        !inherited,
+        "System MCP servers in {} cannot be isolated for this project. Check the managed configuration with your administrator.",
+        path.display()
+    );
+    Ok(())
+}
+
 /// Invoked while Bubblewrap options are still being built. Host discovery
 /// consults .agents even for otherwise untrusted repositories.
 pub fn isolate(
@@ -229,6 +307,9 @@ pub fn isolate(
     state: &Path,
     extension: Option<&Selection>,
 ) -> Result<()> {
+    for system in ["/etc/codex/config.toml", "/etc/codex/managed_config.toml"] {
+        check_system_servers(Path::new(system))?;
+    }
     for base in [
         home.join(".agents"),
         cwd.join(".agents"),
@@ -252,7 +333,24 @@ pub fn isolate(
                 path.canonicalize()? == path && path.is_file(),
                 "Codex configuration cannot be a symbolic link"
             );
-            cmd.args(["--ro-bind", "/dev/null"]).arg(path);
+            // A direct /dev/null bind is unreadable on a nodev mount. Let
+            // Bubblewrap materialize an empty regular file instead. No
+            // placeholder is written into the checkout or provider state.
+            let empty = File::open("/dev/null")?;
+            let fd = empty.as_raw_fd();
+            ensure!(fd > 2, "Missing standard streams for Codex isolation");
+            cmd.arg("--ro-bind-data").arg(fd.to_string()).arg(path);
+            // SAFETY: the command owns this descriptor until spawn. Clear
+            // close-on-exec only in its child using async-signal-safe fcntl.
+            // Bubblewrap consumes a separate read-only descriptor per file.
+            unsafe {
+                cmd.pre_exec(move || {
+                    if libc::fcntl(empty.as_raw_fd(), libc::F_SETFD, 0) == -1 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
         }
     }
     if let Some(selected) = extension {

@@ -10,7 +10,7 @@ pub(super) fn count_label(n: usize, noun: &str) -> String {
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) enum Confirm {
-    Compact,
+    Session(uuid::Uuid, Box<Action>),
     Inspect(String),
     Check(String),
     Undo,
@@ -46,8 +46,11 @@ pub(super) struct Shape<'a> {
     scheduled: bool,
     uncertain: bool,
     can_compact: bool,
+    problem: bool,
+    unknown_owner: Option<uuid::Uuid>,
     goal: Option<&'a crate::engine::goals::Goal>,
     goal_running: bool,
+    replaces_goal: bool,
     workspace: Option<&'a String>,
     revisions: Vec<(&'a str, bool)>,
     choice: Option<&'a crate::flow::Choice>,
@@ -77,8 +80,11 @@ impl<'a> Shape<'a> {
             scheduled: p.scheduled,
             uncertain: p.uncertain,
             can_compact: p.can_compact,
+            problem: p.problem,
+            unknown_owner: p.unknown_owner,
             goal: p.goal.as_deref(),
             goal_running: p.goal_running,
+            replaces_goal: p.replaces_goal,
             workspace: p.workspace.as_ref(),
             revisions: p
                 .revisions
@@ -107,6 +113,10 @@ pub(super) struct AgentUi {
     pub(super) reply: Entity<TextareaState>,
     pub(super) unsent: HashMap<usize, String>,
     pub(super) confirm: Option<Confirm>,
+    pub(super) dialog_focus: FocusHandle,
+    pub(super) cancel_focus: FocusHandle,
+    pub(super) confirm_focus: FocusHandle,
+    pub(super) focus_cancel: bool,
     pub(super) edit_brief: bool,
     pub(super) local: bool,
     pub(super) copied: bool,
@@ -170,7 +180,7 @@ impl AgentUi {
                     }
                 }
                 InputEvent::PressEnter { shift: false, .. }
-                    if !field.read(cx).value().trim().is_empty() =>
+                    if this.loaded && !field.read(cx).value().trim().is_empty() =>
                 {
                     this.submit_followup(window, cx)
                 }
@@ -187,6 +197,10 @@ impl AgentUi {
             reply,
             unsent: HashMap::new(),
             confirm: None,
+            dialog_focus: cx.focus_handle(),
+            cancel_focus: cx.focus_handle().tab_stop(true),
+            confirm_focus: cx.focus_handle().tab_stop(true),
+            focus_cancel: false,
             edit_brief: false,
             local: false,
             copied: false,
@@ -224,6 +238,17 @@ impl AgentUi {
         self.edit_brief = false;
         self.local = false;
         self.copied = false;
+    }
+
+    pub(super) fn evict(&mut self, i: usize) {
+        if let Some(panel) = self.panels.get_mut(&i) {
+            panel.timeline = Default::default();
+        }
+        // The worker pins active and queued tasks, so it can evict a thread
+        // that is still in the desktop's smaller recently viewed list.
+        if let Some((_, thread)) = self.parked.iter_mut().find(|(ix, _)| *ix == i) {
+            thread.evict();
+        }
     }
 
     pub(super) fn receive_diff(&mut self, token: uuid::Uuid, value: Result<String, String>) {
@@ -309,7 +334,7 @@ impl Desk {
             }) {
                 self.agents.thread.show(None);
             }
-            self.agents.thread.changed();
+            self.update_conversation(&panel);
             // An owner confirmation always describes the exact panel they just saw.
             self.agents.confirm = None;
             if panel.phase == Phase::Idle && self.has_task() {
@@ -359,7 +384,60 @@ impl Desk {
     }
 
     pub(super) fn command(&mut self, action: Action, cx: &mut Context<Self>) -> bool {
-        let request = self.request_with_extension(action);
+        if let Some(panel) = self.agents.panels.get(&self.index)
+            && let Some(nonce) = panel.unknown_owner
+            && action.reuses_session(panel.goal.as_deref())
+        {
+            self.agents.confirm = Some(Confirm::Session(nonce, Box::new(action)));
+            self.agents.focus_cancel = true;
+            cx.notify();
+            return false;
+        }
+        self.dispatch_command(action, None, cx)
+    }
+
+    pub(super) fn confirm_session(
+        &mut self,
+        nonce: uuid::Uuid,
+        action: &Action,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let reply = matches!(action, Action::Resume(text) if !text.is_empty());
+        if let Action::Resume(text) = action
+            && reply
+            && self.agents.reply.read(cx).value().as_ref() != text
+        {
+            self.agents.error = Some("The message changed. Review it and send it again.".into());
+            self.restore_focus(window, cx);
+            cx.notify();
+            return;
+        }
+        if self.dispatch_command(action.clone(), Some(nonce), cx) && reply {
+            self.agents
+                .reply
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            self.agents.thread.show(None);
+            self.agents.thread.latest();
+        }
+        self.restore_focus(window, cx);
+    }
+
+    fn dispatch_command(
+        &mut self,
+        action: Action,
+        confirmed: Option<uuid::Uuid>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mut request = self.request_with_extension(action, cx);
+        if let Some(nonce) = confirmed {
+            let wrap = |action| Action::ConfirmSession(nonce, Box::new(action));
+            request = match request {
+                Request::Flow(i, a) => Request::Flow(i, wrap(a)),
+                Request::ModelFlow(i, choice, a) => Request::ModelFlow(i, choice, wrap(a)),
+                _ => unreachable!("Only conversation actions can resume a session"),
+            };
+        }
         let sent = self.tx.send(request).is_ok();
         if !sent {
             self.agents.error = Some("The worker closed. Restart Mark to reconnect.".into());
@@ -414,6 +492,9 @@ impl Desk {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.loaded {
+            return;
+        }
         let to_child = matches!(action, Action::Child(..));
         if self.command(action, cx) {
             // The worker clears the durable draft only after accepting the
@@ -425,11 +506,13 @@ impl Desk {
                 self.agents.thread.show(None);
             }
             self.agents.thread.latest();
+        } else if self.agents.confirm.is_some() {
+            self.focus.focus(window, cx);
         }
     }
 
     pub(super) fn followup_target(&self, p: &Panel) -> Option<Followup> {
-        if self.agents.confirm.is_some() || self.agents.edit_brief {
+        if !self.loaded || self.agents.confirm.is_some() || self.agents.edit_brief {
             return None;
         }
         if p.can_steer && p.approval.is_none() {

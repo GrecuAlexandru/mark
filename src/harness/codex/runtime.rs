@@ -6,7 +6,7 @@ use tokio::time::Instant;
 enum Pending {
     Steer { thread: String, turn: String },
     Interrupt { thread: String, turn: String },
-    Metadata(String),
+    Metadata { thread: String, required: bool },
     Pause,
 }
 
@@ -14,25 +14,34 @@ pub(super) struct Runtime<'a> {
     feed: Feed<'a>,
     request: &'a Turn,
     turn: String,
+    last_turn: Option<String>,
     ended: HashSet<String>,
     acknowledged: bool,
     next_id: u64,
     outstanding: HashMap<u64, Pending>,
     goal: Option<goals::Goal<'a>>,
+    saved: Option<goals::Snapshot>,
     deadline: Instant,
 }
 
 impl<'a> Runtime<'a> {
-    pub(super) fn new(thread: &'a str, t: &'a Turn, emit: Sink<'a>) -> Self {
+    pub(super) fn new(
+        thread: &'a str,
+        t: &'a Turn,
+        emit: Sink<'a>,
+        saved: Option<goals::Snapshot>,
+    ) -> Self {
         Self {
             feed: Feed::new(thread, emit, t),
             request: t,
             turn: String::new(),
+            last_turn: None,
             ended: HashSet::new(),
             acknowledged: false,
             next_id: 32,
             outstanding: HashMap::new(),
             goal: goals::Goal::new(t),
+            saved,
             deadline: Instant::now() + Duration::from_secs(45),
         }
     }
@@ -101,6 +110,9 @@ impl<'a> Runtime<'a> {
         match control {
             Some(Control::Decide(key, allow)) => {
                 if let Some(ticket) = self.feed.pending.resolve(&key, self.feed.emit) {
+                    if !allow {
+                        (self.feed.emit)(Signal::Denied);
+                    }
                     pipe.send(ticket.response(allow)).await?;
                     ensure!(
                         allow || self.goal.is_none(),
@@ -111,7 +123,8 @@ impl<'a> Runtime<'a> {
                 }
             }
             Some(Control::Steer(text))
-                if matches!(self.request.options.operation, NativeOperation::Message) =>
+                if !self.request.options.read_only
+                    && matches!(self.request.options.operation, NativeOperation::Message) =>
             {
                 self.steer(pipe, self.feed.root.into(), self.turn.clone(), text)
                     .await?;
@@ -157,6 +170,10 @@ impl<'a> Runtime<'a> {
             ),
             "Codex unexpectedly started a turn during a goal update"
         );
+        ensure!(
+            self.goal.is_none() || self.acknowledged,
+            "Codex started a goal turn before confirming its identity."
+        );
         self.turn = id.into();
         if let Some(goal) = &mut self.goal {
             if goal.begin(&self.feed)? {
@@ -170,7 +187,9 @@ impl<'a> Runtime<'a> {
                 .await?;
                 self.status("Last authorized Codex turn · pausing continuation");
             }
-        } else if matches!(self.request.options.operation, NativeOperation::Message) {
+        } else if !self.request.options.read_only
+            && matches!(self.request.options.operation, NativeOperation::Message)
+        {
             (self.feed.emit)(Signal::Steerable);
             self.status(format!(
                 "Codex · {} · {}",
@@ -203,6 +222,7 @@ impl<'a> Runtime<'a> {
                 "Codex did not confirm context compaction."
             );
         }
+        self.last_turn = Some(self.turn.clone());
         self.ended.insert(std::mem::take(&mut self.turn));
         self.deadline = Instant::now() + Duration::from_secs(45);
         if let Some(goal) = &mut self.goal {
@@ -220,6 +240,19 @@ impl<'a> Runtime<'a> {
         if id == 31 && !self.acknowledged {
             rpc_ok(msg)?;
             self.acknowledged = true;
+            if matches!(
+                self.request.options.operation,
+                NativeOperation::Goal { .. } | NativeOperation::CompleteGoal
+            ) && !self.request.options.fresh_goal
+            {
+                let next = goals::Snapshot::read(&result["goal"], feed.root)?;
+                ensure!(
+                    self.saved
+                        .as_ref()
+                        .is_some_and(|s| s.verifies_update(&next)),
+                    "Codex changed the saved goal or reset its usage. Check the original session."
+                );
+            }
             match &self.request.options.operation {
                 NativeOperation::Message => self.started(pipe, &result["turn"]).await?,
                 NativeOperation::Compact => self.status("Compacting Codex context"),
@@ -229,13 +262,14 @@ impl<'a> Runtime<'a> {
                 }
                 NativeOperation::ClearGoal => {
                     ensure!(
-                        result["cleared"].is_boolean(),
+                        result["cleared"] == true,
                         "Codex did not confirm clearing the goal"
                     );
                     self.status("Codex goal cleared");
                 }
                 NativeOperation::CompleteGoal => {
                     let goal = goals::Snapshot::read(&result["goal"], feed.root)?;
+                    goal.verify(self.request)?;
                     ensure!(
                         goal.status == "complete",
                         "Codex did not confirm goal completion"
@@ -268,9 +302,14 @@ impl<'a> Runtime<'a> {
                         self.status("Codex could not confirm the subagent interruption.");
                     }
                 }
-                Pending::Metadata(thread) => {
+                Pending::Metadata { thread, required } => {
                     if result["thread"]["id"] == thread && msg.get("error").is_none() {
-                        feed.metadata(&result["thread"], &self.request.cwd);
+                        feed.metadata(&result["thread"], &self.request.cwd)?;
+                    } else if required || msg.get("error").is_none() {
+                        ensure!(
+                            !feed.children.contains_key(&thread),
+                            "Codex could not confirm the admitted subagent. Check the local checkout before resuming."
+                        );
                     }
                 }
                 Pending::Pause => {
@@ -295,6 +334,9 @@ impl<'a> Runtime<'a> {
                 .feed
                 .request(pipe, method, p, id, &self.request.cwd, &self.turn)
                 .await?;
+            if !handled {
+                (self.feed.emit)(Signal::Denied);
+            }
             ensure!(
                 handled || self.goal.is_none(),
                 "A permission request blocked the Codex goal."
@@ -303,13 +345,35 @@ impl<'a> Runtime<'a> {
         }
         let root = self.feed.root;
         match method {
+            "item/started" | "item/completed"
+                if self.request.options.read_only
+                    && p["threadId"] == root
+                    && p["turnId"] == self.turn
+                    && matches!(
+                        string(&p["item"]["type"]),
+                        "commandExecution"
+                            | "fileChange"
+                            | "collabAgentToolCall"
+                            | "mcpToolCall"
+                            | "dynamicToolCall"
+                            | "webSearch"
+                            | "imageGeneration"
+                    ) =>
+            {
+                bail!("Codex unexpectedly reported tool use during read-only visual review.")
+            }
             "account/rateLimits/updated" => {
                 let limits = usage::codex_limits(p);
                 if !limits.is_empty() {
                     (self.feed.emit)(Signal::Limits(limits));
                 }
             }
-            "account/updated" => check_account_event(p)?,
+            "account/updated" => {
+                if let Err(error) = check_account_event(p) {
+                    self.goal = None;
+                    return Err(error);
+                }
+            }
             "turn/started" if p["threadId"] == root => self.started(pipe, &p["turn"]).await?,
             "turn/completed" if p["threadId"] == root => self.completed(&p["turn"])?,
             "thread/closed" if p["threadId"] == root => {
@@ -317,7 +381,17 @@ impl<'a> Runtime<'a> {
             }
             "thread/goal/updated" if self.acknowledged && p["threadId"] == root => {
                 if let Some(goal) = &mut self.goal {
-                    goal.update(&p["goal"], &self.feed)?;
+                    // Out-of-order completion from an earlier activation must
+                    // never mark the new objective complete. Null is reserved
+                    // for thread-level updates, including our own pause.
+                    let current = if self.turn.is_empty() {
+                        self.last_turn.as_deref()
+                    } else {
+                        Some(self.turn.as_str())
+                    };
+                    if p["turnId"].is_null() || current.is_some_and(|id| p["turnId"] == id) {
+                        goal.update(&p["goal"], &self.feed)?;
+                    }
                 } else if p["goal"]["status"] == "active" {
                     bail!("Unexpected Codex goal activation. Check the goal before continuing.");
                 }
@@ -325,6 +399,7 @@ impl<'a> Runtime<'a> {
             "thread/goal/cleared"
                 if self.acknowledged && p["threadId"] == root && self.goal.is_some() =>
             {
+                self.goal = None;
                 bail!("The Codex goal was cleared while running.")
             }
             "mcpServer/startupStatus/updated"
@@ -341,22 +416,43 @@ impl<'a> Runtime<'a> {
                     "The selected MCP server is unavailable. Check its configuration and sign-in."
                 )
             }
-            _ if !self.turn.is_empty() => {
+            // Metadata can arrive between two provider-initiated goal turns.
+            _ if !self.turn.is_empty()
+                || (method == "thread/started"
+                    && (p["thread"]["id"] == root
+                        || self.feed.children.contains_key(string(&p["thread"]["id"])))) =>
+            {
+                let pending = self.feed.pending.pending.len();
                 if self.feed.notify(method, p, &self.turn, &self.request.cwd)? {
                     self.send(
                         pipe,
                         "thread/read",
                         json!({"threadId":p["threadId"],"includeTurns":false}),
-                        Pending::Metadata(string(&p["threadId"]).into()),
+                        Pending::Metadata {
+                            thread: string(&p["threadId"]).into(),
+                            required: !self.feed.children.contains_key(string(&p["threadId"])),
+                        },
                     )
                     .await?;
+                }
+                // A request withdrawn before a decision, or declined by the
+                // provider itself, cannot authorize a follow-up or goal turn.
+                let declined = std::mem::take(&mut self.feed.declined);
+                if declined {
+                    (self.feed.emit)(Signal::Denied);
+                }
+                if declined || self.feed.pending.pending.len() < pending {
+                    ensure!(
+                        self.goal.is_none(),
+                        "A permission was declined or withdrawn. Check the goal before resuming."
+                    );
                 }
                 if method == "thread/tokenUsage/updated"
                     && p["threadId"] == root
                     && p["turnId"] == self.turn
                     && let Some(goal) = &mut self.goal
                 {
-                    goal.usage(&p["tokenUsage"])?;
+                    goal.usage(&p["tokenUsage"], self.feed.emit)?;
                 }
             }
             _ => {}
@@ -411,6 +507,12 @@ impl<'a> Runtime<'a> {
     // Do not wait indefinitely for acknowledgments while shutting down a
     // broken stream. Pipe::close owns the final process-group boundary.
     pub(super) async fn finish(&mut self, pipe: &mut Pipe, interrupted: bool) {
+        // No ticket can still be answered after the reader exits. Dismiss
+        // them together before attempting bounded provider cleanup.
+        self.feed.pending.cancel(|_| true, self.feed.emit);
+        if let Some(goal) = &mut self.goal {
+            goal.finish_turn(self.feed.emit);
+        }
         let _ = timeout(Duration::from_secs(1), async {
             if self
                 .goal
@@ -444,6 +546,5 @@ impl<'a> Runtime<'a> {
         })
         .await;
         self.feed.finish_children(interrupted);
-        self.feed.pending.cancel(|_| true, self.feed.emit);
     }
 }
