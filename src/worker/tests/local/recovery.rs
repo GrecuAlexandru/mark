@@ -733,7 +733,7 @@ answer("MARK_EVIDENCE: successful local test",2000)
 }
 
 #[tokio::test]
-async fn two_missing_root_reports_require_a_user_checkpoint_before_another_step() -> Result<()> {
+async fn missing_root_reports_stop_work_but_do_not_lock_out_an_explicit_retry() -> Result<()> {
     let f = fixture()?;
     seed(&f).await?;
     peer(
@@ -777,23 +777,16 @@ answer("MARK_BLOCKED: need a decision",4000)
     tokio::join!(worker.run(), async {
         let id = ready(&rx).await.goal.unwrap().id;
         let edit = |op| send(&tx, Action::Goal(Some(id.clone()), op));
-        edit(Edit::Run);
-        assert!(
-            wait(&rx, |p| p.problem)
-                .await
-                .status
-                .contains("Two attempts failed")
-        );
         assert_eq!(log(&f).len(), 3);
-        edit(Edit::Evidence("Updated the test setup".into()));
-        let p = ready(&rx).await;
-        assert_eq!(p.goal.unwrap().failures, 0);
         edit(Edit::Run);
         let g = ready(&rx).await.goal.unwrap();
         assert_eq!(g.state, State::Blocked);
-        assert_eq!(g.failures, 1);
+        assert_eq!(g.failures, 3);
         assert_eq!(g.blocker.as_deref(), Some("need a decision"));
         assert_eq!(g.spent(), 3000);
+        edit(Edit::Evidence("Updated the test setup".into()));
+        let p = ready(&rx).await;
+        assert_eq!(p.goal.unwrap().failures, 0);
         tx.send(Request::Quit).unwrap();
     });
     assert_eq!(log(&f).len(), 4);
@@ -1625,5 +1618,51 @@ done(turn="summary")
             "compact"
         ]
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn continuous_checklist_advances_on_evidence_without_usage_or_manual_resume() -> Result<()> {
+    let f = fixture()?;
+    seed(&f).await?;
+    peer(
+        &f,
+        r#"
+session()
+n=len((root/"effects").read_text().splitlines())
+assert 1<=n<=34
+start("milestone "+str(n)+":")
+item("msg","agentMessage",text="MARK_EVIDENCE: verified section "+str(n),phase="final_answer")
+done()
+"#,
+    );
+    let (mut worker, tx, rx) = f.start()?;
+    tokio::join!(worker.run(), async {
+        ready(&rx).await;
+        let mut outline = "Check all pages".to_owned();
+        for n in 1..=34 {
+            outline.push_str(&format!("\nTest section {n}"));
+        }
+        send(
+            &tx,
+            Action::Goal(
+                None,
+                Edit::Create {
+                    outline,
+                    max_turns: 0,
+                    token_budget: 0,
+                    native: false,
+                },
+            ),
+        );
+        let g = wait(&rx, |p| p.goal.is_some()).await.goal.unwrap();
+        send(&tx, Action::Goal(Some(g.id), Edit::Run));
+        let g = ready(&rx).await.goal.unwrap();
+        assert_eq!(g.state, State::Complete);
+        assert_eq!(g.turns, 34);
+        assert!(g.milestones.iter().all(|m| m.reported && !m.checked));
+        tx.send(Request::Quit).unwrap();
+    });
+    assert_eq!(log(&f).len(), 35);
     Ok(())
 }

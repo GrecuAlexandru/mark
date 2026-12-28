@@ -227,7 +227,7 @@ impl Desk {
         }
         let first = |s: &String| -> Option<String> {
             let line = s.trim().lines().next()?.trim();
-            (!line.is_empty()).then(|| line.chars().take(80).collect())
+            (!line.is_empty()).then(|| uploads::title_preview(line, 80))
         };
         self.names
             .get(&i)

@@ -119,31 +119,50 @@ impl Desk {
             self.project.items[self.index].title.clone()
         };
         let crumb = |s: String, color| text(s, UI, color).min_w_0().truncate();
+        let available =
+            f32::from(content_size(window).width) - if open { layout::width(cx) } else { 80. };
+        // At laptop widths the subscription readings and window controls
+        // leave room for the agent name and a short route back.
+        let compact = agent.is_some() && available < 850.;
         let mut path = self
             .caption_drag("title-drag", cx)
             .test_support()
             .gap(px(6.))
-            .pl(px(if open { 16. } else { 8. }))
-            .child(
-                crumb(self.project.name().to_owned(), MUTED)
-                    .max_w(px(200.))
-                    .flex_shrink_0(),
-            )
-            .child(text("/", UI, FAINT));
+            .pl(px(if open && !compact { 16. } else { 8. }))
+            .when(!compact && (available >= 650. || !open), |bar| {
+                bar.child(crumb(self.project.name().to_owned(), MUTED).max_w(px(200.)))
+                    .child(text("/", UI, FAINT))
+            });
         path = match &agent {
             Some(agent) => path
-                .child(
-                    crumb(name, MUTED)
-                        .id("crumb-thread")
-                        .role(Role::Button)
-                        .aria_label("Back to the conversation")
-                        .cursor_pointer()
-                        .hover(|s| s.text_color(rgb(INK)))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(|this, _, _, cx| this.choose_agent(None, cx)))
-                        .test_support(),
+                .when_else(
+                    compact,
+                    |bar| {
+                        bar.child(
+                            tool(
+                                "crumb-thread",
+                                IconName::ChevronLeft,
+                                "Back to the conversation",
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| this.choose_agent(None, cx))),
+                        )
+                    },
+                    |bar| {
+                        bar.child(
+                            crumb(name, MUTED)
+                                .min_w(px(54.))
+                                .id("crumb-thread")
+                                .role(Role::Button)
+                                .aria_label("Back to the conversation")
+                                .cursor_pointer()
+                                .hover(|s| s.text_color(rgb(INK)))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(|this, _, _, cx| this.choose_agent(None, cx)))
+                                .test_support(),
+                        )
+                        .child(text("/", UI, FAINT))
+                    },
                 )
-                .child(text("/", UI, FAINT))
                 .child(
                     crumb(
                         if agent.is_empty() {
@@ -161,7 +180,6 @@ impl Desk {
                         },
                         INK,
                     )
-                    .flex_shrink_0()
                     .max_w(px(220.))
                     .font_weight(FontWeight::MEDIUM),
                 ),

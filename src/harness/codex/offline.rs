@@ -371,6 +371,52 @@ async fn run_scripted(
         .await?;
         assert_eq!(verified["goal"]["status"], "paused");
         assert_eq!(verified["goal"]["objective"], objective);
+
+        // A separate dispatch lifts the saved limit on this same goal.
+        // Leave continuation to the installed app-server and exercise Stop
+        // after passing the historical eight-turn ceiling.
+        call(
+            pipe,
+            97,
+            "thread/unsubscribe",
+            json!({"threadId":turn.session}),
+        )
+        .await?;
+        turn.options.expected_goal = Some((objective.clone(), 25_000));
+        turn.options.operation = NativeOperation::Goal {
+            objective,
+            token_budget: 0,
+            max_turns: 0,
+        };
+        turn.options.dispatch_id = Some(Uuid::new_v4());
+        turn.options.fresh_goal = false;
+        let (stop, mut controls) = mpsc::unbounded_channel();
+        let turns = std::sync::atomic::AtomicUsize::new(0);
+        let emit = |signal| match signal {
+            Signal::BeforeSend(receipt) => {
+                receipt.send(()).unwrap();
+            }
+            Signal::GoalTurn if turns.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 11 => {
+                stop.send(Control::Stop).unwrap();
+            }
+            _ => {}
+        };
+        let stopped = run(pipe, &turn, &[], &emit, &mut controls)
+            .await
+            .unwrap_err();
+        assert!(stopped.to_string().contains("Codex stopped"), "{stopped:#}");
+        assert_eq!(turns.into_inner(), 12);
+        let saved = call(
+            pipe,
+            98,
+            "thread/goal/get",
+            json!({"threadId":turn.session}),
+        )
+        .await?;
+        assert_eq!(saved["goal"]["status"], "paused");
+        assert_eq!(saved["goal"]["tokenBudget"], Value::Null);
+        assert_eq!(saved["goal"]["createdAt"], verified["goal"]["createdAt"]);
+        assert!(saved["goal"]["tokensUsed"].as_u64().unwrap() > 0);
     }
     let collected = events.into_inner().unwrap();
     let rows: Vec<_> = collected
@@ -523,6 +569,6 @@ async fn installed_codex_scripted_post_turn_compaction() -> Result<()> {
 }
 
 #[tokio::test]
-async fn installed_codex_scripted_goal_stops_at_one_turn() -> Result<()> {
+async fn installed_codex_scripted_goal_stops_at_one_turn_then_runs_continuously() -> Result<()> {
     scripted("goals", false).await
 }

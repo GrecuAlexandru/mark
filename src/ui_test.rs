@@ -198,7 +198,7 @@ fn jobs_approvals_and_explicit_owner_changes() {
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
         // Save baseline, then Check agent setup.
-        super::menu_pick("compose-menu", 5, window, cx);
+        super::menu_pick("compose-menu", 6, window, cx);
     })
     .unwrap();
     assert!(matches!(requests.try_recv(), Ok(Request::Workspace)));
@@ -385,6 +385,30 @@ fn jobs_approvals_and_explicit_owner_changes() {
         .unwrap()
         .save("target/visual-review.png")
         .unwrap();
+    // Both saved sizes open the picture viewer. Closing it must leave the
+    // verified capture and the underlying review controls in place.
+    for tab in ["capture-1", "capture-0"] {
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click(tab, cx);
+            window.click("capture-picture", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("picture-viewer").is_some());
+            window.click("picture-in", cx);
+            window.click("picture-fit", cx);
+            if tab == "capture-1" {
+                window.press("escape", cx);
+            } else {
+                window.click("picture-close", cx);
+            }
+            assert!(window.try_find("picture-viewer").is_none());
+            assert!(window.try_find("capture-picture").is_some());
+        })
+        .unwrap();
+    }
     cx.update_window(handle.into(),|_,window,cx|{
         window.press("escape",cx);
         assert!(window.try_find("close-capture").is_none());

@@ -105,6 +105,14 @@ pub struct Agents {
     pub instructions: String,
 }
 impl Agents {
+    /// Zero means no profile cap. Semaphore permits do not allocate per worker.
+    pub(crate) fn worker_capacity(&self) -> usize {
+        match self.max_workers {
+            0 => tokio::sync::Semaphore::MAX_PERMITS,
+            cap => cap,
+        }
+    }
+
     /// The model and effort a new session uses unless its owner picks others.
     pub fn default_for(&self, provider: crate::harness::Provider) -> (&str, &str) {
         use crate::harness::Provider;
@@ -119,7 +127,7 @@ impl Default for Agents {
     fn default() -> Self {
         Self {
             ask_for_permissions: false,
-            max_workers: 3,
+            max_workers: 0,
             codex_model: "gpt-6.2-astra".into(),
             codex_effort: "high".into(),
             claude_model: "claude-opus-5-6".into(),
@@ -259,8 +267,8 @@ impl Project {
     }
     fn open(mut p: Profile) -> Result<Self> {
         ensure!(
-            (1..=3).contains(&p.agents.max_workers),
-            "Select one to three active workers"
+            p.agents.max_workers <= tokio::sync::Semaphore::MAX_PERMITS,
+            "Worker count exceeds the supported range"
         );
         p.checks.validate()?;
         p.root = p.root.canonicalize()?;

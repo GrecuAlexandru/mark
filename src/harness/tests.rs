@@ -268,8 +268,14 @@ fn sandbox_preserves_the_owner_file() {
     let other = tmp.path().join("owner");
     fs::write(&other, "original").unwrap();
     std::os::unix::fs::symlink(&other, draft.join("alias")).unwrap();
-    let (mut cmd, _) =
-        isolated(Provider::Codex, &draft, &root.join("session"), &root, false).unwrap();
+    let (mut cmd, _) = isolated(
+        Provider::Codex,
+        &draft,
+        &root.join("session"),
+        &root,
+        &TurnOptions::default(),
+    )
+    .unwrap();
     cmd.args([
         "--",
         "/bin/sh",
@@ -287,8 +293,17 @@ fn sandbox_preserves_the_owner_file() {
     );
     assert_eq!(fs::read_to_string(other).unwrap(), "original");
     assert!(draft.join("local").is_file());
-    let (mut review, _) =
-        isolated(Provider::Codex, &draft, &root.join("session"), &root, true).unwrap();
+    let (mut review, _) = isolated(
+        Provider::Codex,
+        &draft,
+        &root.join("session"),
+        &root,
+        &TurnOptions {
+            read_only: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     review.args([
         "--",
         "/bin/sh",
@@ -377,7 +392,13 @@ fn local_agent_and_child_write_checkout_but_not_git_or_neighbors() -> Result<()>
     fs::write(&parent, "owner")?;
     std::os::unix::fs::symlink(&parent, repo.join("escape"))?;
     fs::write(repo.join("model.ts"), "unsaved")?;
-    let (mut cmd, _) = isolated(Provider::Codex, &repo, &state.join("client"), &state, false)?;
+    let (mut cmd, _) = isolated(
+        Provider::Codex,
+        &repo,
+        &state.join("client"),
+        &state,
+        &TurnOptions::default(),
+    )?;
     cmd.args([
         "--",
         "/bin/sh",
@@ -401,9 +422,50 @@ fn local_agent_and_child_write_checkout_but_not_git_or_neighbors() -> Result<()>
     assert_eq!(fs::read_to_string(repo.join("model.ts"))?, "child\n");
     assert_eq!(fs::read_to_string(parent)?, "owner");
     assert!(!repo.join(".git/unsafe").exists());
-    let (mut review, _) = isolated(Provider::Codex, &repo, &state.join("client"), &state, true)?;
+    let (mut review, _) = isolated(
+        Provider::Codex,
+        &repo,
+        &state.join("client"),
+        &state,
+        &TurnOptions {
+            read_only: true,
+            ..Default::default()
+        },
+    )?;
     review.args(["--", "/bin/sh", "-c", "test -r model.ts && ! touch changed"]);
     assert!(review.into_std().output()?.status.success());
+    // Opus sees the current working tree with the same protections as Astra.
+    let (mut opus, _) = isolated(
+        Provider::Claude,
+        &repo,
+        &state.join("review"),
+        &state,
+        &TurnOptions {
+            delegate: Some(delegation::Role::DesignReview),
+            ..Default::default()
+        },
+    )?;
+    opus.args([
+        "--",
+        "/bin/sh",
+        "-ec",
+        r#"test "$PWD" = "$1"
+        test "$(cat model.ts)" = child
+        echo opus >> model.ts
+        ! touch .git/unsafe
+        ! echo changed > escape"#,
+        "verify",
+    ])
+    .arg(&repo);
+    let result = opus.into_std().output()?;
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(fs::read_to_string(repo.join("model.ts"))?, "child\nopus\n");
+    assert_eq!(fs::read_to_string(repo.join("escape"))?, "owner");
+    assert!(!repo.join(".git/unsafe").exists());
     assert!(!repo.join("changed").exists());
     assert!(validate_checkout(&repo, &repo.join("state")).is_err());
     assert!(validate_checkout(&repo.join("styles"), &state).is_err());
@@ -640,5 +702,73 @@ fn image_review_rejects_reuse_extensions_and_provider_controls() -> Result<()> {
     turn.provider = Provider::Claude;
     turn.images.clear();
     assert!(validate_scope(&turn).is_err());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Bubblewrap and Linux user namespaces"]
+fn uploads_only_expose_sent_copies_read_only_across_clients_and_live_children() -> Result<()> {
+    use std::io::{BufRead, Write};
+    let temp = tempfile::tempdir()?;
+    let repo = temp.path().join("repo");
+    let state = temp.path().join("mark-state");
+    fs::create_dir(&repo)?;
+    fs::create_dir(&state)?;
+    crate::tests::init(&repo)?;
+    let source = temp.path().join("owner notes.txt");
+    for provider in Provider::ALL {
+        let scope =
+            crate::uploads::Scope::in_root(&state, "project", "thread", provider.program())?;
+        fs::write(&source, "selected")?;
+        let sent = scope.stage(std::slice::from_ref(&source))?;
+        let draft = scope.stage(std::slice::from_ref(&source))?;
+        let late = scope.stage(std::slice::from_ref(&source))?;
+        scope.publish(&sent)?;
+        fs::write(&source, "newer")?;
+        let (mut cmd, _) = isolated(
+            provider,
+            &repo,
+            &state.join("worker"),
+            &state,
+            &TurnOptions {
+                uploads: Some(std::sync::Arc::new(scope.clone())),
+                ..Default::default()
+            },
+        )?;
+        cmd.args([
+            "--",
+            "/bin/sh",
+            "-ec",
+            r#"
+            test "$(cat "$1")" = selected
+            test ! -e "$2"
+            test ! -e "$3"
+            ! echo overwritten > "$1"
+            ! touch /tmp/mark-uploads/unauthorized
+            ! touch .git/upload
+            echo ready
+            read trigger
+            /bin/sh -ec 'test "$(cat "$1")" = selected && test ! -e "$2"' child "$3" "$2"
+        "#,
+            "probe",
+            &sent,
+            &draft,
+            &late,
+        ]);
+        let mut child = cmd
+            .into_std()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let mut ready = String::new();
+        std::io::BufReader::new(child.stdout.take().unwrap()).read_line(&mut ready)?;
+        assert_eq!(ready, "ready\n", "{provider:?}");
+        scope.publish(&late)?;
+        writeln!(child.stdin.take().unwrap(), "continue")?;
+        assert!(child.wait()?.success(), "{provider:?}");
+        assert_eq!(fs::read_to_string(&scope.published(&sent)?[0])?, "selected");
+        assert_eq!(fs::read_to_string(&source)?, "newer");
+    }
     Ok(())
 }

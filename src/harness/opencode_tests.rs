@@ -39,7 +39,8 @@ assert sys.argv[-2:]==["opencode","acp"]
 r=expect("initialize")
 assert r["params"]["clientCapabilities"]["session"]["compaction"]=={}
 assert r["params"]["clientCapabilities"]["_meta"]["opencode/child-session-updates"] is True
-reply(r, protocolVersion=1, agentInfo=dict(name="OpenCode", version="2.6.7"))
+reply(r, protocolVersion=1, agentInfo=dict(name="OpenCode", version="2.6.7"),
+      agentCapabilities=dict(promptCapabilities=dict(image=True)))
 r=read()
 assert r["params"]["mcpServers"]==[]
 assert "sessionId" not in r["params"] or r["method"]=="session/resume"
@@ -61,6 +62,15 @@ fn python(script: &str, dir: &Path) -> Command {
 }
 
 async fn play_as(script: &str, allow: bool, edit: impl Fn(&mut Turn)) -> (Result<()>, Vec<Signal>) {
+    exchange(HELLO, script, allow, edit).await
+}
+
+async fn exchange(
+    hello: &str,
+    script: &str,
+    allow: bool,
+    edit: impl Fn(&mut Turn),
+) -> (Result<()>, Vec<Signal>) {
     let dir = tempfile::tempdir().unwrap();
     let mut turn = Turn {
         options: Default::default(),
@@ -86,7 +96,7 @@ async fn play_as(script: &str, allow: bool, edit: impl Fn(&mut Turn)) -> (Result
     let result = timeout(
         Duration::from_secs(8),
         drive(
-            python(&format!("{HELLO}\n{script}"), &turn.cwd),
+            python(&format!("{hello}\n{script}"), &turn.cwd),
             turn.provider,
             Some(&turn),
             &[],
@@ -100,6 +110,44 @@ async fn play_as(script: &str, allow: bool, edit: impl Fn(&mut Turn)) -> (Result
 }
 async fn play(script: &str, allow: bool) -> (Result<()>, Vec<Signal>) {
     play_as(script, allow, |turn| turn.options.interactive = true).await
+}
+
+#[tokio::test]
+async fn upload_keeps_its_file_reference_and_only_inlines_png_when_acp_offers_images() {
+    let text = "Review /tmp/mark-uploads/00000000000000000000000000000000/example.png";
+    for (capability, count) in [("image=True", 2), ("image=False", 1), ("", 1)] {
+        let hello = HELLO.replace("image=True", capability);
+        let script = format!(
+            r#"
+import base64, struct
+configure(); configure()
+prompt=expect("session/prompt")
+blocks=prompt["params"]["prompt"]
+assert len(blocks) == {count}
+assert blocks[0] == dict(type="text", text="{text}")
+if len(blocks) == 2:
+    image = blocks[1]
+    assert image["type"] == "image" and image["mimeType"] == "image/png"
+    png = base64.b64decode(image["data"], validate=True)
+    assert png[:8] == b"\x89PNG\r\n\x1a\n" and struct.unpack(">II", png[16:24]) == (32,16)
+say("m1", "Received")
+{END}
+"#
+        );
+        let (result, events) = exchange(&hello, &script, true, |turn| {
+            let file = turn.cwd.join("example.png");
+            let png = STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAACAAAAAQCAIAAAD4YuoOAAAAHUlEQVR4nGOQm7aFpohh1IJRC0YtGLVg1IKhYAEA2dvQH602rJwAAAAASUVORK5CYII=").unwrap();
+            fs::write(&file, png).unwrap();
+            turn.options.files = vec![file];
+            turn.prompt = text.into();
+        }).await;
+        result.unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Signal::Answer(s) if s == "Received"))
+        );
+    }
 }
 
 /// The rows a reader ends up with, the way the engine merges them.
@@ -451,12 +499,7 @@ async fn nothing_is_sent_with_another_session_model_or_version() {
             t.options.read_only = true;
         })
         .await;
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("text coding sessions")
-        );
+        assert!(result.unwrap_err().to_string().contains("visual reviews"));
         assert!(
             !events
                 .iter()

@@ -257,6 +257,7 @@ impl Desk {
         // Queues, steers, bare Resume, goals and analysis cannot inherit a
         // tool from the composer, even if they run before the next message.
         let message = matches!(&action,Action::Chat(_,s)|Action::Create(_,s)|Action::Continue(_,s)|Action::Resume(s) if !s.trim().is_empty());
+        let reviewer = self.reviewer_owner(&action, cx);
         let mut request = self.model_request(action, cx);
         if message && let Some(selection) = self.extensions.selected.take() {
             let wrap = |a| Action::WithExtension(Box::new((a, selection)));
@@ -273,6 +274,14 @@ impl Desk {
             ) | Request::ModelFlow(_, _, Action::Resume(_) | Action::Goal(..))
         ) {
             self.extensions.selected = None;
+        }
+        if let Some(owner) = reviewer {
+            let wrap = |action| Action::WithReviewer(owner, Box::new(action));
+            request = match request {
+                Request::Flow(i, a) => Request::Flow(i, wrap(a)),
+                Request::ModelFlow(i, c, a) => Request::ModelFlow(i, c, wrap(a)),
+                _ => unreachable!("Only conversation actions carry a reviewer"),
+            };
         }
         request
     }

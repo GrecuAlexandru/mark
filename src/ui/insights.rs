@@ -476,7 +476,8 @@ impl Desk {
         } else {
             80.
         };
-        let wide = f32::from(chrome::content_size(window).width) - rail >= 720.;
+        let available = f32::from(chrome::content_size(window).width) - rail;
+        let wide = available >= 720.;
         // The list scrolls before it can leave a short window.
         let tall = f32::from(chrome::content_size(window).height) - chrome::HEIGHT - 90.;
         let open = self.usage_open;
@@ -495,12 +496,17 @@ impl Desk {
             .when(open, |r| r.bg(rgb(SELECTED)))
             .hover(|r| r.bg(rgb(HOVER)));
         let mut any = false;
+        let compact = available < 550.;
         for (ix, p) in PROVIDERS.into_iter().enumerate() {
             let waiting = accounts::signing_in(p, cx);
             if !waiting && !self.linked(p, cx) {
                 continue;
             }
             any = true;
+            if compact {
+                button = button.child(text("Usage", META, BODY));
+                break;
+            }
             let reports = accounts.readings(p, time).collect::<Vec<_>>();
             let mut group = row().gap(px(6.)).child(caption(accounts::account_name(p)));
             if waiting {
@@ -716,7 +722,17 @@ impl Desk {
             .when(total.reasoning_output.is_some_and(|n| n > 0), |r| {
                 r.child(data("Reasoning", exact(total.reasoning_output)))
             })
-            .child(data("Total tokens", exact(total.total)))
+            .child(data(
+                if m.delegated.is_some() {
+                    "Lead tokens"
+                } else {
+                    "Total tokens"
+                },
+                exact(total.total),
+            ))
+            .when_some(m.delegated.as_ref(), |r, children| {
+                r.child(data("Team delegates", exact(children.total)))
+            })
             .child(separator().my_2())
             .child(data("Client runs", exact(Some(m.turns))))
             .child(data(

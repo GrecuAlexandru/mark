@@ -33,7 +33,7 @@ impl Desk {
                 .trim()
                 .lines()
                 .next()
-                .map(|line| line.chars().take(120).collect())
+                .map(|line| uploads::title_preview(line, 120))
         } else {
             None
         }
@@ -64,20 +64,16 @@ impl Desk {
         };
         if let Some(raw) = self.goal_drafts.get(&index) {
             match serde_json::from_str::<Draft>(raw) {
-                Ok(draft)
-                    if draft.target == key
-                        && (1..=8).contains(&draft.turns)
-                        && (1_000..=500_000).contains(&draft.budget) =>
-                {
+                Ok(draft) if draft.target == key && draft.budget <= i64::MAX as u64 => {
                     editor.turns = draft.turns;
                     editor.budget = draft.budget;
                     editor.native = provider == Provider::Codex && draft.native;
                     if draft.creating && finished {
                         editor.creating_for = key.clone();
                     }
-                    editor
-                        .field
-                        .update(cx, |field, cx| field.set_value(draft.text, window, cx));
+                    editor.field.update(cx, |field, cx| {
+                        field.set_value(uploads::content(draft.text), window, cx)
+                    });
                 }
                 Ok(_) => (), // A completed or archived goal cannot retarget a draft.
                 Err(_) => editor.error = Some("The local goal draft could not be read.".into()),
@@ -89,6 +85,7 @@ impl Desk {
                 && this.index == index
                 && this.goal_editor.as_ref().is_some_and(|e| e.field == field)
             {
+                uploads::refresh(&field, cx);
                 this.save_goal_draft(cx);
             }
         })
@@ -230,8 +227,9 @@ impl Desk {
         );
         for (i, goal) in history.page.items.iter().enumerate() {
             let open = history.expanded == Some(i);
+            let outcome = uploads::display(&goal.outcome);
             content = content.child(
-                item(("earlier-goal", i), goal.outcome.clone(), open)
+                item(("earlier-goal", i), outcome.clone(), open)
                     .test_support()
                     .child(icon(
                         if open {
@@ -244,7 +242,7 @@ impl Desk {
                     ))
                     .when(open, |row| row.h_auto().py_1())
                     .child(
-                        text(goal.outcome.clone(), UI, INK)
+                        text(outcome, UI, INK)
                             .min_w_0()
                             .flex_1()
                             .when(!open, |t| t.truncate())
@@ -289,7 +287,11 @@ impl Desk {
                                 14.,
                                 MUTED,
                             ))
-                            .child(text(step.title.clone(), UI, BODY).min_w_0().flex_1())
+                            .child(
+                                text(uploads::display(&step.title), UI, BODY)
+                                    .min_w_0()
+                                    .flex_1(),
+                            )
                             .when(step.reported && !step.checked, |r| {
                                 r.child(caption("Reported"))
                             }),

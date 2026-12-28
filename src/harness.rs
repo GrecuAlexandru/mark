@@ -21,8 +21,10 @@ use tokio::{
 };
 use uuid::Uuid;
 
+mod attachments;
 mod claude;
 mod codex;
+pub(crate) mod delegation;
 pub mod login;
 mod opencode;
 #[cfg(test)]
@@ -119,6 +121,13 @@ pub struct GoalVersion {
 pub struct TurnOptions {
     /// The trusted profile can request the original per-tool approval path.
     pub interactive: bool,
+    /// Granted by the owner's message, never by tool arguments or a project prompt.
+    pub(crate) delegation: Option<Box<delegation::Access>>,
+    /// Delegated clients cannot create a team of their own.
+    pub(crate) delegate: Option<delegation::Role>,
+    /// A shared, read-only view of sent files, never the draft staging area.
+    pub(crate) uploads: Option<std::sync::Arc<crate::uploads::Scope>>,
+    pub(crate) files: Vec<PathBuf>,
     #[cfg(test)]
     pub scripted_codex: bool,
     /// A separate, non-resumable image review. Never an ordinary attachment.
@@ -134,6 +143,7 @@ pub struct TurnOptions {
     pub goal_reserve: u64,
     pub previous_goal: Option<(String, u64)>,
     pub expected_goal: Option<(String, u64)>,
+    pub previous_budget: Option<u64>,
     pub expected_version: Option<GoalVersion>,
     pub image_revision: Option<String>,
     pub attachment: Option<SingleView>,
@@ -197,8 +207,17 @@ pub struct Activity {
 #[derive(Debug)]
 pub enum Signal {
     BeforeSend(tokio::sync::oneshot::Sender<()>),
+    DelegateSend {
+        dispatch: Uuid,
+        receipt: tokio::sync::oneshot::Sender<()>,
+    },
+    /// Aggregated side-session spend for this dispatch. Excludes native subagents.
+    DelegateUsage(Box<Usage>),
+    DelegateUnmetered,
+    DelegateLimits(Vec<Limit>),
+    Reviewer(String),
     GoalSlot(tokio::sync::oneshot::Sender<()>),
-    GoalVersion(GoalVersion),
+    GoalVersion(GoalVersion, u64),
     Account(String),
     Tickets(Vec<(String, String)>),
     Proof(crate::checkout::Proof),
@@ -470,11 +489,11 @@ impl Catalog {
 
 fn label(s: &str) -> String {
     s.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
+        .flat_map(|word| word.chars().chain(std::iter::once(' ')))
         .take(350)
-        .collect()
+        .collect::<String>()
+        .trim_end()
+        .to_owned()
 }
 
 pub(crate) fn identifier(s: &str) -> bool {
@@ -619,8 +638,9 @@ fn isolated(
     cwd: &Path,
     state: &Path,
     root: &Path,
-    read_only: bool,
+    options: &TurnOptions,
 ) -> Result<(Command, PathBuf)> {
+    let read_only = options.read_only;
     let home = PathBuf::from(env::var_os("HOME").context("Missing HOME")?).canonicalize()?;
     ensure!(
         cwd.is_dir()
@@ -682,6 +702,15 @@ fn isolated(
         let git = cwd.join(".git");
         cmd.arg("--ro-bind").arg(&git).arg(&git);
     }
+    if let Some(scope) = &options.uploads {
+        ensure!(
+            local && !read_only && !cwd.starts_with("/tmp/mark-uploads"),
+            "Uploads require a coding session outside the private attachment mount"
+        );
+        cmd.arg("--ro-bind")
+            .arg(scope.sent())
+            .arg("/tmp/mark-uploads");
+    }
     cmd.arg("--chdir").arg(cwd);
     Ok((cmd, home))
 }
@@ -732,19 +761,29 @@ fn sandbox(
     root: &Path,
     read_only: bool,
 ) -> Result<Command> {
-    sandbox_with_extension(provider, cwd, state, root, read_only, None, false)
+    sandbox_with_options(
+        provider,
+        cwd,
+        state,
+        root,
+        &TurnOptions {
+            read_only,
+            interactive: true,
+            ..Default::default()
+        },
+    )
 }
 
-fn sandbox_with_extension(
+fn sandbox_with_options(
     provider: Provider,
     cwd: &Path,
     state: &Path,
     root: &Path,
-    read_only: bool,
-    extension: Option<&crate::extensions::Selection>,
-    full_access: bool,
+    options: &TurnOptions,
 ) -> Result<Command> {
-    let (mut cmd, home) = isolated(provider, cwd, state, root, read_only)?;
+    let extension = options.extension.as_ref();
+    let full_access = options.full_access();
+    let (mut cmd, home) = isolated(provider, cwd, state, root, options)?;
     find(provider)?;
     match provider {
         Provider::Codex => {
@@ -909,14 +948,15 @@ pub async fn discover(
     let state = tempfile::Builder::new()
         .prefix("client-")
         .tempdir_in(&root)?;
-    let mut cmd = sandbox_with_extension(
+    let mut cmd = sandbox_with_options(
         provider,
         cwd.path(),
         state.path(),
         &root,
-        false,
-        None,
-        config.is_some_and(|agents| !agents.ask_for_permissions),
+        &TurnOptions {
+            interactive: config.is_none_or(|agents| agents.ask_for_permissions),
+            ..Default::default()
+        },
     )?;
     if let Some(agents) = config {
         let (model, effort) = agents.default_for(provider);
@@ -929,6 +969,7 @@ pub async fn discover(
         let settings = Turn {
             options: TurnOptions {
                 interactive: agents.ask_for_permissions,
+                delegation: (provider == Provider::Codex).then(delegation::Access::probe),
                 ..Default::default()
             },
             provider,
@@ -951,7 +992,7 @@ pub async fn discover(
             let confirmed = match provider {
                 Provider::Codex => {
                     codex::start_thread(&mut pipe, &settings).await?;
-                    "sandbox and approval policy confirmed"
+                    "sandbox, approval policy and team tool registration confirmed"
                 }
                 Provider::Claude => "catalog and tool policy confirmed",
                 Provider::OpenCode => "catalog confirmed",
@@ -961,8 +1002,9 @@ pub async fn discover(
             } else {
                 "interactive permissions"
             };
+            let specialist = delegation::availability(&catalog, &settings);
             Ok::<_, anyhow::Error>(format!(
-                "{} · {model} · {effort} · {permissions} · {confirmed} · no prompt sent",
+                "{} · {model} · {effort} · {permissions} · {confirmed}{specialist} · no prompt sent",
                 catalog.source
             ))
         })
@@ -982,6 +1024,20 @@ pub async fn discover(
 }
 
 fn validate_scope(turn: &Turn) -> Result<()> {
+    delegation::validate(turn)?;
+    if let Some(scope) = &turn.options.uploads {
+        ensure!(
+            !turn.options.read_only
+                && turn
+                    .options
+                    .files
+                    .iter()
+                    .all(|p| p.starts_with(scope.sent())),
+            "Invalid upload scope"
+        );
+    } else {
+        ensure!(turn.options.files.is_empty(), "Missing upload scope");
+    }
     if let Some(source) = &turn.options.extension_source {
         source.verify()?;
     }
@@ -1000,8 +1056,9 @@ fn validate_scope(turn: &Turn) -> Result<()> {
         );
     } else {
         ensure!(
-            turn.options.report.is_none(),
-            "Visual reports require read-only review"
+            turn.options.report.is_none()
+                || turn.options.delegate == Some(delegation::Role::DesignReview),
+            "Visual reports require visual analysis or an authorized Opus assignment"
         );
     }
     Ok(())
@@ -1011,10 +1068,27 @@ pub async fn run(
     turn: Turn,
     task_key: &str,
     emit: impl Fn(Signal) + Send + Sync + 'static,
+    controls: Controls,
+) -> Result<()> {
+    run_in(turn, ClientHome::Conversation(task_key), emit, controls).await
+}
+
+enum ClientHome<'a> {
+    Conversation(&'a str),
+    Specialist(&'a tempfile::TempDir),
+}
+
+async fn run_in(
+    turn: Turn,
+    home: ClientHome<'_>,
+    emit: impl Fn(Signal) + Send + Sync + 'static,
     mut controls: Controls,
 ) -> Result<()> {
     validate_scope(&turn)?;
-    ensure!(Uuid::parse_str(task_key).is_ok(), "Invalid local task");
+    ensure!(
+        matches!(home, ClientHome::Specialist(_)) == turn.options.delegate.is_some(),
+        "Invalid specialist session scope"
+    );
     ensure!(
         model_id(turn.provider, &turn.model)
             && identifier(&turn.effort)
@@ -1026,7 +1100,8 @@ pub async fn run(
             || !turn.prompt.trim().is_empty())
             // Component prompts can carry both the original objective and
             // this message, plus revision metadata and owner feedback.
-            && turn.prompt.len() <= 2 * MAX_MESSAGE_BYTES + 512 * 1024,
+            && (turn.options.delegate.is_some()
+                || turn.prompt.len() <= 2 * MAX_MESSAGE_BYTES + 512 * 1024),
         "Empty or oversized brief"
     );
     let root = storage_root()?;
@@ -1042,19 +1117,33 @@ pub async fn run(
             "Expected a private review capture outside the checkout"
         );
     }
-    let hash = blake3::hash(turn.cwd.as_os_str().as_encoded_bytes());
-    let state = root.join(format!(
-        "local-{:?}-{}-{task_key}",
-        turn.provider,
-        hash.to_hex()
-    ));
-    if !state.try_exists()? {
-        ensure!(
-            turn.session.is_none(),
-            "Provider session storage is missing. Start a fresh attempt explicitly"
-        );
-        fs::DirBuilder::new().mode(0o700).create(&state)?;
-    }
+    let state = match home {
+        ClientHome::Conversation(task_key) => {
+            ensure!(Uuid::parse_str(task_key).is_ok(), "Invalid local task");
+            let hash = blake3::hash(turn.cwd.as_os_str().as_encoded_bytes());
+            let state = root.join(format!(
+                "local-{:?}-{}-{task_key}",
+                turn.provider,
+                hash.to_hex()
+            ));
+            if !state.try_exists()? {
+                ensure!(
+                    turn.session.is_none(),
+                    "Provider session storage is missing. Start a fresh attempt explicitly"
+                );
+                fs::DirBuilder::new().mode(0o700).create(&state)?;
+            }
+            state
+        }
+        // Never recreate a missing directory for a follow-up.
+        ClientHome::Specialist(dir) => {
+            ensure!(
+                dir.path().parent() == Some(&root),
+                "Invalid specialist storage root"
+            );
+            dir.path().to_owned()
+        }
+    };
     let meta = state.symlink_metadata()?;
     ensure!(
         meta.is_dir()
@@ -1062,15 +1151,7 @@ pub async fn run(
             && meta.permissions().mode() & 0o077 == 0,
         "Expected a private provider directory"
     );
-    let mut cmd = sandbox_with_extension(
-        turn.provider,
-        &turn.cwd,
-        &state,
-        &root,
-        turn.options.read_only,
-        turn.options.extension.as_ref(),
-        turn.options.full_access(),
-    )?;
+    let mut cmd = sandbox_with_options(turn.provider, &turn.cwd, &state, &root, &turn.options)?;
     crate::extensions::configure(&mut cmd, &turn)?;
     if turn.provider == Provider::Codex
         && (turn.options.reconcile_goal
@@ -1210,14 +1291,27 @@ async fn drive(
                 t.options.account.is_none() || pipe.account == t.options.account,
                 "The signed-in account changed or cannot be verified. Switch back or start a new session."
             );
+            ensure!(t.options.delegate.is_none() || pipe.account.is_some(),
+                "Cannot verify the specialist account. Check the subscription before retrying.");
             if let Some(identity) = &pipe.account {
                 emit(Signal::Account(identity.clone()));
             }
             emit(Signal::Status(format!("Requested {} · {}", t.model, t.effort)));
+            if provider != Provider::OpenCode {
+                pipe.vision = catalog.models.iter().any(|m| m.id == t.model && m.images);
+            }
+            let attached;
+            let images = if !t.options.files.is_empty() && matches!(t.options.operation, NativeOperation::Message) {
+                let previews = attachments::previews(&t.options.files, pipe.vision, emit).await;
+                attached = images.iter().cloned().chain(previews).collect::<Vec<_>>();
+                attached.as_slice()
+            } else {
+                images
+            };
             let result = match provider {
                 Provider::Codex => codex::run(&mut pipe, t, images, emit, controls).await,
                 Provider::Claude => claude::run(&mut pipe, t, images, emit, controls).await,
-                Provider::OpenCode => opencode::run(&mut pipe, t, &session, emit, controls).await,
+                Provider::OpenCode => opencode::run(&mut pipe, t, &session, images, emit, controls).await,
             };
             // The final event can race a user action. Stop accepting controls
             // before waiting for process exit. Never replay a late instruction.
@@ -1237,6 +1331,7 @@ async fn drive(
 }
 
 struct Pipe {
+    vision: bool,
     claude_compact: bool,
     claude_literal: bool,
     account: Option<String>,
@@ -1277,6 +1372,7 @@ impl Pipe {
             }
         });
         Ok(Self {
+            vision: false,
             claude_compact: false,
             claude_literal: false,
             account: None,

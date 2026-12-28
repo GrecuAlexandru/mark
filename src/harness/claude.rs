@@ -41,18 +41,36 @@ pub(super) fn arguments(cmd: &mut Command, turn: Option<&Turn>) {
     } else if turn.is_some_and(|t| matches!(t.options.operation, NativeOperation::Compact)) {
         // The built-in summary updates history, but needs no coding tools.
         cmd.args(["", "--disallowedTools", "mcp__*"]);
-    } else if turn.is_some_and(|t| t.options.full_access()) {
-        // --restricted refuses bypassPermissions. Pre-authorize ordinary
-        // tools and validate any Bash or Agent requests sent over stdio.
-        // Claude may launch Agent without a callback. The process-level
-        // CLAUDE_CODE_DISABLE_BACKGROUND_TASKS setting keeps it foreground.
-        cmd.args([
-            "Read,Edit,Write,Glob,Grep,Bash,Agent,NotebookEdit,WebFetch,WebSearch",
-            "--allowedTools",
-            "Read,Edit,Write,Glob,Grep,NotebookEdit,WebFetch,WebSearch",
-        ]);
     } else {
-        cmd.arg("Read,Edit,Write,Glob,Grep,Bash,Agent");
+        let specialist = turn.is_some_and(|t| t.options.delegate.is_some());
+        let full = turn.is_some_and(|t| t.options.full_access());
+        let mut tools = String::from("Read,Edit,Write,Glob,Grep,Bash");
+        if !specialist {
+            tools.push_str(",Agent");
+        }
+        if full {
+            tools.push_str(",NotebookEdit,WebFetch,WebSearch");
+        }
+        cmd.arg(tools);
+        if specialist {
+            // Only the lead may delegate. A fresh specialist shares files,
+            // while its history is managed by Mark for this dispatch only.
+            cmd.args([
+                "--disallowedTools",
+                "mcp__*,Agent,Task",
+                "--no-session-persistence",
+            ]);
+        }
+        if full {
+            // --restricted refuses bypassPermissions. Pre-authorize ordinary
+            // tools and validate any Bash or Agent requests sent over stdio.
+            // Claude may launch Agent without a callback. The process-level
+            // CLAUDE_CODE_DISABLE_BACKGROUND_TASKS setting keeps it foreground.
+            cmd.args([
+                "--allowedTools",
+                "Read,Edit,Write,Glob,Grep,NotebookEdit,WebFetch,WebSearch",
+            ]);
+        }
     }
     if let Some(t) = turn {
         cmd.arg("--model")
@@ -336,7 +354,8 @@ async fn approval(
         // A foreground Agent inherits the same restricted client and local checkout.
         // Never grant a request to change its execution or permission boundary.
         "Agent" | "Task"
-            if input["isolation"].is_null()
+            if options.delegate.is_none()
+                && input["isolation"].is_null()
                 && input["team_name"].is_null()
                 && (input["mode"].is_null() || input["mode"] == "default")
                 && (input["run_in_background"].is_null()
@@ -1092,12 +1111,31 @@ pub(super) async fn run(
                     })
                     .context("Claude reported a missing or unexpected session")?;
                 ensure!(v["model"] == t.model, "Claude changed the requested model");
-                ensure!(
-                    v.get("cwd").is_none_or(|cwd| cwd
-                        .as_str()
-                        .is_some_and(|path| Path::new(path) == t.cwd)),
-                    "Claude changed working directory"
-                );
+                if t.options.delegate.is_some() {
+                    let tools = v["tools"]
+                        .as_array()
+                        .context("Missing Claude specialist tools")?;
+                    ensure!(
+                        v["cwd"]
+                            .as_str()
+                            .is_some_and(|path| Path::new(path) == t.cwd)
+                            && v["mcp_servers"].as_array().is_some_and(Vec::is_empty)
+                            && ["Read", "Write", "Edit", "Bash"]
+                                .into_iter()
+                                .all(|tool| tools.iter().any(|name| name == tool))
+                            && tools.iter().all(|name| name.as_str().is_some_and(|name| {
+                                !matches!(name, "Agent" | "Task") && !name.starts_with("mcp__")
+                            })),
+                        "Claude did not confirm the project and coding tools for the Opus specialist."
+                    );
+                } else {
+                    ensure!(
+                        v.get("cwd").is_none_or(|cwd| cwd
+                            .as_str()
+                            .is_some_and(|path| Path::new(path) == t.cwd)),
+                        "Claude changed working directory"
+                    );
+                }
                 ensure!(
                     v.get("permissionMode")
                         .is_none_or(|mode| matches!(mode.as_str(), Some("default" | "manual"))),
@@ -1118,6 +1156,7 @@ pub(super) async fn run(
                 )));
                 if !compact
                     && !t.options.read_only
+                    && t.options.delegate.is_none()
                     && v["tools"].as_array().is_some_and(|tools| {
                         !tools.iter().any(|name| name == "Task" || name == "Agent")
                     })

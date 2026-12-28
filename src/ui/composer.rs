@@ -4,6 +4,20 @@ use super::agent::{Confirm, Followup, active, editable};
 use super::*;
 use gpui::component::menu::DropdownMenu;
 
+mod team;
+
+/// Visible before sending a team message or starting a saved goal. The
+/// screenshot directive is independent of the specialist's file access.
+pub(super) fn opus_access() -> impl IntoElement + use<> {
+    let scope = "Opus can read and edit project files and run commands.";
+    caption(scope)
+        .line_height(px(18.))
+        .id("opus-access")
+        .test_support()
+        .role(Role::Status)
+        .aria_label(scope)
+}
+
 /// Share the space left by the action rows between the scrollable parts of
 /// the dock. Keeping the editor's own row limit in sync preserves caret
 /// scrolling when a permission arrives in the middle of a long draft.
@@ -394,6 +408,33 @@ impl Desk {
             .panels
             .get(&self.index)
             .is_some_and(|p| p.approval.is_some());
+        let host = desk.clone();
+        let index = self.index;
+        const ATTACH: &str = "Attach files and images…";
+        menu = menu.item(
+            gpui::component::menu::PopupMenuItem::element(|_, _| {
+                div()
+                    .id("attach-files")
+                    .test_support()
+                    .flex_1()
+                    .child(ATTACH)
+                    .tooltip(|window, cx| {
+                        Tooltip::new(uploads::HINT)
+                            .max_w(px(280.))
+                            .build(window, cx)
+                    })
+            })
+            .accessibility_label(ATTACH)
+            .icon(IconName::Paperclip)
+            .disabled(!self.loaded || self.uploading())
+            .on_click(move |_, window, cx| {
+                let _ = host.update(cx, |this, cx| {
+                    if this.index == index && this.goal_editor.is_none() {
+                        this.pick_files(window, cx);
+                    }
+                });
+            }),
+        );
         menu = menu.item(
             menu_item("Goal…", desk, |this, window, cx| {
                 this.open_goal(window, cx)
@@ -431,7 +472,7 @@ impl Desk {
                     .disabled(!empty || !self.loaded),
                 );
             }
-            return menu;
+            return self.team_actions(menu, desk, cx);
         }
         if fresh {
             return menu
@@ -497,9 +538,9 @@ impl Desk {
         } else {
             format!("{}\n\n{body}", current.trim_end())
         };
-        self.agents
-            .reply
-            .update(cx, |field, cx| field.set_value(next.clone(), window, cx));
+        self.agents.reply.update(cx, |field, cx| {
+            field.set_value(uploads::content(next.clone()), window, cx)
+        });
         // Programmatic updates do not emit a change event.
         self.save_reply(self.index, next);
         self.focus_composer(window, cx);
@@ -542,18 +583,19 @@ impl Desk {
                                 div()
                                     .id("queued-text")
                                     .test_support()
+                                    .max_h(limits.queued)
+                                    .overflow_y_scroll()
+                                    .children(self.upload_previews(message, cx))
                                     .child(
-                                        text(message.to_owned(), UI, BODY)
+                                        text(uploads::display(message), UI, BODY)
                                             .h_auto()
                                             .pr_2()
-                                            .max_h(limits.queued)
-                                            .line_height(px(20.))
-                                            .overflow_y_scrollbar(),
+                                            .line_height(px(20.)),
                                     )
                                     .into_any_element()
                             } else {
                                 text(
-                                    message.lines().next().unwrap_or_default().to_owned(),
+                                    uploads::display(message.lines().next().unwrap_or_default()),
                                     UI,
                                     BODY,
                                 )
@@ -635,10 +677,36 @@ impl Desk {
 
     fn composer(
         &mut self,
-        limits: DockLimits,
+        mut limits: DockLimits,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let brief = !self.has_task() || self.agents.edit_brief;
+        let field = if brief {
+            &self.brief
+        } else {
+            &self.agents.reply
+        };
+        let draft = field.read(cx).value();
+        let agents = self.project.profile.is_some();
+        let opus = agents
+            && self.agents.provider(self.index) == Provider::Codex
+            && crate::harness::delegation::instruction(&draft)
+                .grant
+                .reviews();
+        let attachments = self.attachment_note(&draft, cx);
+        let previews = self.upload_previews(&draft, cx);
+        if previews.is_some() {
+            // A 58 px strip and 8 px top inset take three lines in the dock.
+            limits.rows = limits.rows.saturating_sub(3).max(1);
+        }
+        if attachments.is_some() {
+            limits.rows = limits.rows.saturating_sub(1).max(1);
+        }
+        if opus {
+            // Reserve one line in the dock for the checkout scope.
+            limits.rows = limits.rows.saturating_sub(1).max(1);
+        }
         if self.composer_rows != limits.rows {
             let shrinking = self.composer_rows > limits.rows;
             self.composer_rows = limits.rows;
@@ -663,20 +731,14 @@ impl Desk {
                 });
             }
         }
-        let brief = !self.has_task() || self.agents.edit_brief;
-        let field = if brief {
-            &self.brief
-        } else {
-            &self.agents.reply
-        };
         let focused = field.read(cx).focus_handle(cx).is_focused(window);
-        let empty = field.read(cx).value().trim().is_empty();
-        let agents = self.project.profile.is_some();
+        let empty = draft.trim().is_empty();
         let panel = self.agents.panels.get(&self.index);
         let target = panel
             .filter(|_| self.has_task())
             .and_then(|p| self.followup_target(p));
         let input = Textarea::new(field)
+            .on_paste(Self::upload_paste(cx))
             .appearance(false)
             .bordered(false)
             .text_size(px(READ))
@@ -729,6 +791,8 @@ impl Desk {
         column()
             .id("composer")
             .test_support()
+            .drag_over::<ExternalPaths>(|el, _, _, _| el.border_color(rgb(INK)))
+            .on_drop(cx.listener(Self::drop_files))
             .w_full()
             .flex_shrink_0()
             .rounded(px(RADIUS_L))
@@ -737,6 +801,13 @@ impl Desk {
             .bg(rgb(RAISED))
             .children(queued)
             .children(self.extension_link(cx))
+            .when_some(previews, |el, strip| {
+                el.child(div().px_3().pt_2().child(strip))
+            })
+            .when_some(attachments, |el, note| el.child(div().px_3().child(note)))
+            .when(opus, |el| {
+                el.child(div().px_3().pt_1().child(opus_access()))
+            })
             .when(aside, |el| {
                 el.child(self.child_destination(panel, target, empty, cx))
             })
@@ -776,6 +847,7 @@ impl Desk {
             return bar;
         }
         let blocked = empty
+            || self.uploading()
             || !self.loaded
             || self.submitting.contains(&self.index)
             || (!self.is_chat() && self.busy());
@@ -817,6 +889,7 @@ impl Desk {
             Some(Followup::Start(_)) => "Enter starts a new session",
             Some(_) => "Enter sends to the orchestrator",
             None if panel.is_some_and(|p| p.approval.is_some()) => "Waiting for your decision",
+            None if panel.is_some_and(|p| p.goal_running) => "Goal running · lead input paused",
             None => "Orchestrator unavailable",
         };
         let mut bar = row()
@@ -831,7 +904,7 @@ impl Desk {
                     action("message-child", "Send to child")
                         .ghost()
                         .tooltip("Send only to the selected agent")
-                        .disabled(empty || !self.loaded)
+                        .disabled(empty || !self.loaded || self.uploading())
                         .on_click(cx.listener(move |this, _, window, cx| {
                             let text = this.agents.reply.read(cx).value().to_string();
                             if !text.trim().is_empty() && this.selected_target() == Some(&address) {
@@ -892,7 +965,7 @@ impl Desk {
                 )
                 .ghost()
                 .tooltip("Send this message with the original objective in the same local checkout, without loading the saved session")
-                .disabled(empty || !self.loaded)
+                .disabled(empty || !self.loaded || self.uploading())
                 .on_click(cx.listener(move |this, _, window, cx| {
                     let msg = this.agents.reply.read(cx).value().to_string();
                     if !msg.trim().is_empty()
@@ -1011,7 +1084,12 @@ impl Desk {
             );
         }
         match primary {
-            Some(button) => bar.child(button.ml_1().disabled(idle).on_click(submit)),
+            Some(button) => bar.child(
+                button
+                    .ml_1()
+                    .disabled(idle || self.uploading())
+                    .on_click(submit),
+            ),
             None if self.busy() || self.agents.confirm.is_some() => bar,
             None => bar.child(
                 caption(if p.approval.is_some() {

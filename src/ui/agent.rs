@@ -176,6 +176,7 @@ impl AgentUi {
             |this, field, ev: &InputEvent, window, cx| match ev {
                 InputEvent::Change => {
                     if this.loaded {
+                        uploads::refresh(field, cx);
                         this.save_reply(this.index, field.read(cx).value().to_string());
                     }
                 }
@@ -222,7 +223,8 @@ impl AgentUi {
             self.unsent.remove(&from);
         }
         let next = self.unsent.remove(&to).unwrap_or_default();
-        self.reply.update(cx, |s, cx| s.set_value(next, window, cx));
+        self.reply
+            .update(cx, |s, cx| s.set_value(uploads::content(next), window, cx));
         let next = self
             .parked
             .iter()
@@ -384,6 +386,20 @@ impl Desk {
     }
 
     pub(super) fn command(&mut self, action: Action, cx: &mut Context<Self>) -> bool {
+        if self.uploading()
+            && matches!(
+                action,
+                Action::Chat(..)
+                    | Action::Create(..)
+                    | Action::Continue(..)
+                    | Action::Resume(..)
+                    | Action::Enqueue(..)
+                    | Action::Steer(..)
+                    | Action::Child(_, Some(_))
+            )
+        {
+            return false;
+        }
         if let Some(panel) = self.agents.panels.get(&self.index)
             && let Some(nonce) = panel.unknown_owner
             && action.reuses_session(panel.goal.as_deref())

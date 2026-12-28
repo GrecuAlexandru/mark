@@ -9,7 +9,7 @@ mod tests;
 use crate::{
     checks,
     flow::{Action, Choice, Panel, Phase, Version},
-    harness::{self, Control, NativeOperation, Provider, Signal, Turn, TurnOptions},
+    harness::{self, Control, NativeOperation, Provider, Signal, Turn, TurnOptions, delegation},
     history::{self, Journal},
     project::Project,
     revision::{Base, Store},
@@ -76,6 +76,8 @@ struct Task {
     session: Option<String>,
     #[serde(default)]
     account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reviewer: Option<String>,
     #[serde(skip)]
     owner_nonce: Option<Uuid>,
     #[serde(default)]
@@ -294,6 +296,9 @@ struct Active {
     draw_at: Option<Instant>,
     checkpoint: Instant,
     clock: Option<crate::meter::Clock>,
+    delegated: std::collections::HashSet<Uuid>,
+    fresh_goal_session: Option<String>,
+    missing_usage: bool,
 }
 impl Active {
     fn new(epoch: Uuid, controls: UnboundedSender<Control>, job: Job) -> Self {
@@ -312,6 +317,9 @@ impl Active {
             draw_at: None,
             checkpoint: Instant::now(),
             clock: None,
+            delegated: Default::default(),
+            fresh_goal_session: None,
+            missing_usage: false,
         }
     }
 
@@ -393,6 +401,7 @@ pub struct Engine {
     tasks: HashMap<usize, Task>,
     absent: HashMap<String, Task>,
     active: HashMap<usize, Active>,
+    slots: std::sync::Arc<tokio::sync::Semaphore>,
     queue: VecDeque<usize>,
     loaded: VecDeque<usize>,
     focused: Option<usize>,
@@ -543,9 +552,13 @@ impl Engine {
                 }
             }
         }
+        let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(
+            project.profile.as_ref().unwrap().agents.worker_capacity(),
+        ));
         Ok(Self {
             state,
             project,
+            slots,
             tx,
             events,
             store,
@@ -755,17 +768,12 @@ impl Engine {
             metrics: (t.metrics.turns > 0).then(|| Box::new(t.metrics.clone())),
             provider: reviewer.map(|c| c.provider).or(t.provider),
             chat_title: (self.project.items[i].is_chat() && !t.objective.trim().is_empty())
-                .then(|| {
-                    t.objective
-                        .split_whitespace()
-                        .take(80)
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                        .chars()
-                        .take(80)
-                        .collect()
-                })
-                .or_else(|| t.goal.as_ref().map(|g| limit(&g.outcome, 80))),
+                .then(|| crate::uploads::chat_title(delegation::instruction(&t.objective).text))
+                .or_else(|| {
+                    t.goal
+                        .as_ref()
+                        .map(|g| crate::uploads::title_preview(&g.outcome, 80))
+                }),
             timeline: t.timeline.clone(),
             pending: t.pending.clone(),
             can_queue: t.pending.is_none()
@@ -812,6 +820,16 @@ impl Engine {
                     .active
                     .get(&i)
                     .is_some_and(|a| a.steerable && !a.stopping && !a.controls.is_closed()),
+            can_start_goal: ready
+                && self.project.is_available(i)
+                && editable
+                && t.session.is_none()
+                && t.queued.is_none()
+                && t.provider == Some(Provider::Codex)
+                && !t.objective.is_empty()
+                && t.goal
+                    .as_ref()
+                    .is_some_and(|g| g.native && !g.linked() && g.session.is_none()),
             can_resume: ready
                 && self.project.is_available(i)
                 && t.local
@@ -1010,6 +1028,18 @@ impl Engine {
         extension: Option<crate::extensions::Selection>,
         confirmed: Option<Uuid>,
     ) -> Result<()> {
+        self.submit(i, action, choice, extension, confirmed, None)
+    }
+
+    pub(super) fn submit(
+        &mut self,
+        i: usize,
+        action: Action,
+        choice: Option<Choice>,
+        extension: Option<crate::extensions::Selection>,
+        confirmed: Option<Uuid>,
+        reviewer: Option<String>,
+    ) -> Result<()> {
         // A replaced checkout can still be stopped, and a pending
         // permission can always be refused without authorizing new work.
         if !matches!(
@@ -1033,6 +1063,33 @@ impl Engine {
                 text.len() <= harness::MAX_MESSAGE_BYTES,
                 "This message exceeds 1 MB. Split it before sending."
             );
+            let input = delegation::instruction(text);
+            if input.goal || input.grant.enabled() {
+                let provider = match action {
+                    Action::Chat(p, _) | Action::Create(p, _) | Action::Continue(p, _) => Some(p),
+                    _ => self.tasks.get(&i).and_then(|task| task.provider),
+                };
+                ensure!(
+                    provider == Some(Provider::Codex),
+                    "Select Codex to lead a team or start a native goal."
+                );
+                ensure!(
+                    !input.text.is_empty(),
+                    "Describe the assignment after the command."
+                );
+                ensure!(
+                    !matches!(action, Action::Steer(_)),
+                    "Send a new message to change team or goal permissions."
+                );
+                if input.goal {
+                    ensure!(
+                        self.project.items.get(i).is_some_and(|item| item.is_chat())
+                            && !matches!(action, Action::Enqueue(_))
+                            && extension.is_none(),
+                        "Use /goal in an idle Codex chat without extensions."
+                    );
+                }
+            }
         }
         if extension.is_some() {
             ensure!(
@@ -1046,7 +1103,9 @@ impl Engine {
                 | Action::Create(p, _)
                 | Action::Continue(p, _)
                 | Action::AnalyzeVisual(_, p) => Some(*p),
-                Action::Resume(_) | Action::Compact | Action::Goal(_, goals::Edit::Run) => {
+                Action::Resume(_)
+                | Action::Compact
+                | Action::Goal(_, goals::Edit::Run | goals::Edit::Unlimit) => {
                     self.tasks.get(&i).and_then(|t| t.provider)
                 }
                 _ => None,
@@ -1107,7 +1166,7 @@ impl Engine {
         // session intact. The worker restores the editor exactly once.
         if idle {
             let previous = self.tasks.get(&i).cloned();
-            if let Err(error) = self.accept(i, action, choice, extension) {
+            if let Err(error) = self.accept(i, action, choice, extension, reviewer) {
                 if let Some(task) = previous {
                     self.tasks.insert(i, task);
                 } else {
@@ -1117,7 +1176,7 @@ impl Engine {
             }
             return Ok(());
         }
-        self.accept(i, action, choice, extension)
+        self.accept(i, action, choice, extension, reviewer)
     }
 
     fn accept(
@@ -1126,9 +1185,10 @@ impl Engine {
         action: Action,
         choice: Option<Choice>,
         extension: Option<crate::extensions::Selection>,
+        reviewer: Option<String>,
     ) -> Result<()> {
         if let Action::Goal(id, edit) = action {
-            return self.goal_action(i, id, edit, choice);
+            return self.goal_action(i, id, edit, choice, reviewer);
         }
         if matches!(action, Action::Dequeue) {
             let t = self.tasks.get_mut(&i).context("No active conversation")?;
@@ -1163,6 +1223,7 @@ impl Engine {
                         "This turn cannot queue another message"
                     );
                     t.pending = Some(s);
+                    t.reviewer = reviewer;
                     a.queue_authorized = a.account.is_some() && a.sent && !a.queue_blocked;
                     if let Err(error) = self.save(i) {
                         self.active.get_mut(&i).unwrap().queue_authorized = false;
@@ -1314,8 +1375,11 @@ impl Engine {
                     next.key.clone_from(&t.key);
                 }
                 next.extension = extension;
+                next.reviewer = reviewer;
                 *t = next;
-                let job = if self.project.items[i].is_chat() {
+                let job = if delegation::instruction(&t.objective).goal {
+                    t.composer_goal(self.project.id(), &t.objective.clone())?
+                } else if self.project.items[i].is_chat() {
                     Job::Turn(String::new(), false)
                 } else {
                     Job::Prepare
@@ -1400,9 +1464,37 @@ impl Engine {
                 t.storage = Some(new_key());
                 t.dispatched = None;
                 t.extension = extension;
-                self.plan(i, Job::Turn(s, false))
+                t.reviewer = reviewer;
+                let job = if delegation::instruction(&s).goal {
+                    t.composer_goal(self.project.id(), &s)?
+                } else {
+                    Job::Turn(s, false)
+                };
+                self.plan(i, job)
             }
             Action::Resume(s) => {
+                if !s.trim().is_empty() {
+                    t.reviewer = reviewer;
+                }
+                if delegation::instruction(&s).goal {
+                    ensure!(
+                        t.editable() && t.session.is_some(),
+                        "Start a new chat for this goal."
+                    );
+                    if choice.is_some() {
+                        t.set_choice(choice);
+                    }
+                    let job = t.composer_goal(self.project.id(), &s)?;
+                    t.user(&s);
+                    if t.provider_goal.is_some() {
+                        // Only the explicit replacement action may retire
+                        // an existing provider objective and reset its budget.
+                        t.stop_goal();
+                        t.status = "Goal saved · choose Replace and run in Goals".into();
+                        return self.save(i);
+                    }
+                    return self.plan(i, job);
+                }
                 ensure!(
                     t.dispatched.is_none() || !s.trim().is_empty(),
                     "Delivery uncertain. Check the files, then enter a new instruction."
@@ -1530,7 +1622,7 @@ impl Engine {
         t.status = if t
             .goal
             .as_ref()
-            .is_some_and(|g| g.state == goals::State::Blocked && g.spent() >= g.token_budget)
+            .is_some_and(|g| g.state == goals::State::Blocked && g.budget_exhausted())
         {
             "Goal token budget reached · inspect the last turn"
         } else {
@@ -1576,7 +1668,13 @@ impl Engine {
         !self.queue.is_empty() && self.low_memory
     }
     pub fn pump(&mut self, journal: &Journal) -> Result<()> {
-        let cap = self.project.profile.as_ref().unwrap().agents.max_workers;
+        let cap = self
+            .project
+            .profile
+            .as_ref()
+            .unwrap()
+            .agents
+            .worker_capacity();
         while !self.closing && self.active.len() < cap {
             let Some(&i) = self.queue.front() else { break };
             let t = &self.tasks[&i];
@@ -1612,8 +1710,11 @@ impl Engine {
                 }
                 self.low_memory = false;
             }
+            let Ok(slot) = self.slots.clone().try_acquire_owned() else {
+                break;
+            };
             self.queue.pop_front();
-            if let Err(e) = self.dispatch(i, journal) {
+            if let Err(e) = self.dispatch(i, journal, slot) {
                 self.pause(i);
                 self.tasks.get_mut(&i).unwrap().status = format!("Dispatch failed · {e:#}");
                 self.save(i)?;
@@ -1621,7 +1722,12 @@ impl Engine {
         }
         Ok(())
     }
-    fn dispatch(&mut self, i: usize, journal: &Journal) -> Result<()> {
+    fn dispatch(
+        &mut self,
+        i: usize,
+        journal: &Journal,
+        slot: tokio::sync::OwnedSemaphorePermit,
+    ) -> Result<()> {
         self.project.verify_checkout()?;
         let profile = self.project.profile.as_ref().unwrap();
         let item = self.project.items[i].clone();
@@ -1633,6 +1739,11 @@ impl Engine {
             t.queued = None;
         }
         let analyze = matches!(job, Job::Analyze(_));
+        if matches!(job, Job::Native(NativeOperation::Goal { .. })) && t.model.is_empty() {
+            let (model, effort) = profile.agents.default_for(Provider::Codex);
+            t.model = model.into();
+            t.effort = effort.into();
+        }
         t.phase = match job {
             Job::Focus | Job::Full => Phase::Checking,
             Job::Write => Phase::Applying,
@@ -1733,6 +1844,9 @@ impl Engine {
             String::new()
         };
         let work = Work {
+            project_id: self.project.id(),
+            _slot: slot,
+            slots: self.slots.clone(),
             checkout: self.project.checkout(),
             profile_source: self.project.profile_source(),
             store: self.store.clone(),
@@ -1788,6 +1902,16 @@ impl Engine {
                     return Ok(());
                 }
                 a.sent = true;
+                let fresh_goal = a.fresh_goal_session.is_some();
+                if let Some(id) = a.fresh_goal_session.take() {
+                    let goal = t.goal.as_mut().context("Missing new Codex goal")?;
+                    ensure!(
+                        t.session.is_none() && goal.session.is_none(),
+                        "The goal session changed."
+                    );
+                    goal.session = Some(id.clone());
+                    t.session = Some(id);
+                }
                 if let Job::Native(NativeOperation::Goal {
                     objective,
                     token_budget,
@@ -1795,7 +1919,15 @@ impl Engine {
                 }) = &a.job
                 {
                     let binding = (objective.clone(), *token_budget);
-                    if t.goal.as_ref().is_some_and(|g| !g.linked())
+                    if let Some(goal) = &mut t.goal
+                        && goal.linked()
+                        && *token_budget == 0
+                        && let Some((old, budget)) = &mut t.provider_goal
+                        && old == objective
+                        && *budget != 0
+                    {
+                        goal.previous_budget = Some(std::mem::take(budget));
+                    } else if t.goal.as_ref().is_some_and(|g| !g.linked())
                         || t.provider_goal.as_ref() != Some(&binding)
                     {
                         t.prior_binding = t.provider_goal.replace(binding);
@@ -1819,9 +1951,26 @@ impl Engine {
                     a.clock = Some(if matches!(a.job, Job::Analyze(_)) {
                         t.metrics.start_review()
                     } else {
-                        t.metrics.start(!matches!(a.job, Job::Turn(_, false)))
+                        t.metrics
+                            .start(!fresh_goal && !matches!(a.job, Job::Turn(_, false)))
                     });
                 }
+                self.save(i)?;
+                let _ = receipt.send(());
+                return Ok(());
+            }
+            Message::Signal(Signal::DelegateSend { dispatch, receipt }) => {
+                if !a.sent
+                    || a.stopping
+                    || self.closing
+                    || a.clock.is_none()
+                    || !a.job.editable_turn()
+                    || !a.delegated.insert(dispatch)
+                {
+                    return Ok(());
+                }
+                // The preceding attributed assignment is committed with the
+                // parent receipt. Neither can re-dispatch after a restart.
                 self.save(i)?;
                 let _ = receipt.send(());
                 return Ok(());
@@ -1840,7 +1989,18 @@ impl Engine {
                 let _ = receipt.send(());
                 return Ok(());
             }
-            Message::Signal(Signal::GoalVersion(version)) => {
+            Message::Signal(Signal::GoalVersion(version, budget)) => {
+                // After a lost activation reply the next verified snapshot
+                // resolves which budget is actually stored. Even completion
+                // without another run must leave the right replacement key.
+                if let Some(goal) = &mut t.goal
+                    && let Some(previous) = goal.previous_budget
+                    && (budget == previous || budget == 0)
+                    && let Some((_, saved)) = &mut t.provider_goal
+                {
+                    *saved = budget;
+                    goal.previous_budget = None;
+                }
                 // The immediately following Goal notification commits the
                 // complete snapshot in one task transaction.
                 t.goal_version = Some(version);
@@ -1911,18 +2071,50 @@ impl Engine {
                     t.dispatched = None;
                 }
             }
-            Message::Signal(Signal::Usage(usage)) => {
+            Message::Signal(Signal::Reviewer(account)) => {
+                if a.job.goal_run()
+                    && let Some(goal) = &mut t.goal
+                {
+                    ensure!(
+                        goal.team.reviews()
+                            && goal.reviewer.as_ref().is_none_or(|old| old == &account),
+                        "The Claude reviewer account changed."
+                    );
+                    goal.reviewer = Some(account);
+                }
+                return Ok(());
+            }
+            Message::Signal(Signal::DelegateUnmetered) => {
+                a.missing_usage = true;
+                a.queue_authorized = false;
+                a.queue_blocked = true;
+                t.note(
+                    "system",
+                    "Specialist usage missing",
+                    "The client did not report complete token usage. Totals may be incomplete.",
+                    "",
+                );
+            }
+            Message::Signal(Signal::DelegateLimits(limits)) => {
+                let _ = self.events.try_send(Event::Subscriptions(limits, None));
+                return Ok(());
+            }
+            Message::Signal(frame @ (Signal::Usage(_) | Signal::DelegateUsage(_))) => {
                 let Some(clock) = &a.clock else {
                     return Ok(());
                 };
                 let prior = t.metrics.last.compactions.unwrap_or(0);
-                t.metrics.report(clock, &usage);
+                match frame {
+                    Signal::Usage(usage) => t.metrics.report(clock, &usage),
+                    Signal::DelegateUsage(usage) => t.metrics.report_delegates(clock, &usage),
+                    _ => unreachable!(),
+                }
                 if t.metrics.last.compactions.unwrap_or(0) > prior {
                     t.note("compaction","Context compacted","The provider shortened its working context. Saved messages remain searchable in Mark.","done");
                 }
                 if matches!(a.job, Job::Step(..))
                     && let Some(goal) = &mut t.goal
-                    && goal.charge_step(t.metrics.last.total)
+                    && goal.charge_step(t.metrics.step_spend())
                     && !a.stopping
                 {
                     // A provider can report usage and continue with tools.
@@ -1959,6 +2151,14 @@ impl Engine {
             Message::Signal(Signal::Withdrawn) => t.approval = None,
             Message::Signal(Signal::Session(id)) => {
                 if !matches!(a.job, Job::Analyze(_)) {
+                    if matches!(a.job, Job::Native(NativeOperation::Goal { .. }))
+                        && t.session.is_none()
+                    {
+                        // A thread allocated before its first dispatch may
+                        // have no recoverable rollout. Bind it at BeforeSend.
+                        a.fresh_goal_session = Some(id);
+                        return Ok(());
+                    }
                     t.session = Some(id);
                     t.account.clone_from(&a.account);
                     t.refresh_owner();
@@ -2242,6 +2442,9 @@ impl Engine {
 }
 
 struct Work {
+    project_id: String,
+    _slot: tokio::sync::OwnedSemaphorePermit,
+    slots: std::sync::Arc<tokio::sync::Semaphore>,
     checkout: Option<crate::project::Checkout>,
     profile_source: Option<crate::project::ProfileSource>,
     analyze: bool,
@@ -2260,6 +2463,19 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'sta
 }
 
 impl Work {
+    fn upload_scope(&self) -> Result<crate::uploads::Scope> {
+        #[cfg(test)]
+        if let Some(script) = &self.fixture {
+            return crate::uploads::Scope::in_root(
+                &script.parent().context("Missing fixture")?.join("state"),
+                &self.project_id,
+                &self.item.slug,
+                &self.task.key,
+            );
+        }
+        crate::uploads::Scope::new(&self.project_id, &self.item.slug, &self.task.key)
+    }
+
     fn turn(&self, follow_up: String, resume: bool, actual: &str) -> Result<Turn> {
         let t = &self.task;
         let provider = t.provider.context("Missing agent")?;
@@ -2488,6 +2704,36 @@ impl Work {
                 );
                 if !matches!(job, Job::Freeze) {
                     let checkpoint = job.editable_turn();
+                    let reviewer = if job.goal_run() {
+                        self.task.goal.as_ref().and_then(|g| g.reviewer.clone())
+                    } else {
+                        self.task.reviewer.clone()
+                    };
+                    let grant = match &job {
+                        Job::Turn(text, false) if text.is_empty() => {
+                            delegation::instruction(&self.task.objective).grant
+                        }
+                        Job::Turn(text, _) => delegation::instruction(text).grant,
+                        _ if job.goal_run() => {
+                            self.task.goal.as_ref().map(|g| g.team).unwrap_or_default()
+                        }
+                        _ => delegation::Grant::default(),
+                    };
+                    // Resolve only the owner's current request. A tool response,
+                    // generated project context or a queued draft cannot publish files.
+                    let uploads = if checkpoint {
+                        let text = match &job {
+                            Job::Turn(text, false) if text.is_empty() => &self.task.objective,
+                            Job::Turn(text, _) | Job::Step(_, text) => text,
+                            Job::Native(NativeOperation::Goal { objective, .. }) => objective,
+                            _ => unreachable!("unexpected editable operation"),
+                        };
+                        let scope = self.upload_scope()?;
+                        let files = scope.publish(text)?;
+                        Some((std::sync::Arc::new(scope), files))
+                    } else {
+                        None
+                    };
                     let (follow_up, resume, operation) = match job {
                         Job::Turn(s, r) => (s, r, NativeOperation::Message),
                         Job::Step(_, s) => (s, true, NativeOperation::Message),
@@ -2522,21 +2768,42 @@ impl Work {
                             model: self.task.model.clone(),
                             effort: self.task.effort.clone(),
                             provider: self.task.provider.context("Missing agent")?,
-                            session: Some(
-                                self.task
-                                    .session
-                                    .clone()
-                                    .context("Start a conversation first")?,
-                            ),
+                            session: self.task.session.clone(),
                             images: Vec::new(),
                             prompt: String::new(),
                         }
                     } else {
                         self.turn(follow_up, resume, &actual)?
                     };
+                    if let Some((scope, files)) = uploads {
+                        turn.options.uploads = Some(scope);
+                        turn.options.files = files;
+                        if !turn.options.files.is_empty() && !native {
+                            turn.prompt.insert_str(0, crate::uploads::GUIDANCE);
+                        }
+                    }
                     // The selected tool's instruction must agree with the policy
                     // the adapter will enforce on this dispatch.
                     turn.options.interactive = self.profile.agents.ask_for_permissions;
+                    if checkpoint && turn.provider == Provider::Codex {
+                        if grant.enabled() && !native {
+                            turn.prompt.insert_str(0, &format!("{}\n", grant.routing()));
+                        }
+                        turn.options.delegation = Some(Box::new(delegation::Access {
+                            grant,
+                            slots: self.slots.clone(),
+                            reviewer,
+                            views: (grant.views() && self.profile_source.is_some()).then(|| {
+                                std::sync::Arc::new(delegation::Views {
+                                    store: self.store.clone(),
+                                    profile: self.profile.clone(),
+                                    source: self.profile_source.clone(),
+                                })
+                            }),
+                            #[cfg(test)]
+                            fixture: self.fixture.clone(),
+                        }));
+                    }
                     if let Some(selection) = self.task.extension.clone() {
                         let config = self.profile.extensions.clone();
                         turn.options
@@ -2553,7 +2820,8 @@ impl Work {
                     }
                     turn.options.dispatch_id = Some(sink.epoch);
                     if turn.provider == Provider::Codex
-                        && turn.session.is_some()
+                        && (turn.session.is_some()
+                            || matches!(turn.options.operation, NativeOperation::Goal { .. }))
                         && self.task.session == turn.session
                     {
                         let linked = self
@@ -2573,6 +2841,7 @@ impl Work {
                             .previous_goal
                             .clone_from(&self.task.prior_binding);
                         turn.options.expected_version = self.task.goal_version;
+                        turn.options.previous_budget = linked.and_then(|g| g.previous_budget);
                         turn.options.goal_reserve = linked.map_or(0, |goal| goal.extra_tokens);
                     }
                     turn.options.reconcile_goal =

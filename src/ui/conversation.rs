@@ -588,7 +588,7 @@ impl MemberLabel {
         Self {
             ix,
             name: child.label(),
-            note: first_line(task, 120),
+            note: first_line(&uploads::display(task), 120),
             status: activity_status(child.status),
         }
     }
@@ -1453,8 +1453,21 @@ impl Desk {
                         .py(px(8.))
                         .text_size(px(READ))
                         .line_height(px(22.))
+                        .when_some(
+                            self.upload_previews(message_body(line), cx),
+                            |bubble, strip| {
+                                // A reused picture can appear more than once in the same list.
+                                bubble.child(
+                                    div()
+                                        .id(format!("pictures-{}", line.key))
+                                        .pb_1()
+                                        .child(strip),
+                                )
+                            },
+                        )
                         .child(
-                            SelectableText::new(id, message_body(line).to_owned()).in_paint_order(),
+                            SelectableText::new(id, uploads::display(message_body(line)))
+                                .in_paint_order(),
                         ),
                 );
         }
@@ -1470,6 +1483,12 @@ impl Desk {
             .text_color(rgb(INK))
             .line_height(px(23.))
             .child(markdown(&state, color == FOCUS))
+            // Only chat-scoped uploads may appear here. Markdown URLs and
+            // arbitrary checkout or host paths still never load resources.
+            .when_some(
+                self.upload_previews(message_body(line), cx),
+                |row, strip| row.child(div().id(format!("pictures-{}", line.key)).child(strip)),
+            )
             .child(
                 // In the margin, so showing it moves nothing.
                 revealed(group, copy).absolute().top(px(5.)).right(px(-28.)),

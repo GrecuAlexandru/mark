@@ -480,6 +480,10 @@ impl Worker {
                         Action::ConfirmSession(nonce, action) => (*action, Some(nonce)),
                         action => (action, None),
                     };
+                    let (action, reviewer) = match action {
+                        Action::WithReviewer(owner, action) => (*action, Some(owner)),
+                        action => (action, None),
+                    };
                     let (action, extension) = match action {
                         Action::WithExtension(pair) => {
                             let (action, selection) = *pair;
@@ -569,7 +573,8 @@ impl Worker {
                             // Only the worker knows whether a UI submission was
                             // actually accepted. Keep a rejected draft on disk
                             // even if the UI quits before receiving Unsent.
-                            let result = e.action_with(i, action, choice, extension, confirmed);
+                            let result =
+                                e.submit(i, action, choice, extension, confirmed, reviewer);
                             if let Err(err) = &result {
                                 e.problem(i, format!("{err:#}"));
                             }

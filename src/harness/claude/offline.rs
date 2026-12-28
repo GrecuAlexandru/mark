@@ -1,4 +1,4 @@
-//! Exercise native tools and automatic summaries in a private Linux namespace.
+//! Exercise native tools, automatic summaries and writable Opus reviews in a private namespace.
 //! Production authentication never accepts the fixture's anonymous account.
 use super::*;
 use std::sync::Mutex;
@@ -22,6 +22,56 @@ async fn installed_claude_scripted_foreground_child_and_automatic_compaction() -
         session: None,
         images: vec![],
     };
+    run_installed(&binary, &turn).await
+}
+
+#[tokio::test]
+async fn installed_claude_opus_edits_dirty_checkout_with_text_and_inline_images() -> Result<()> {
+    let Some(binary) = crate::harness::tests::standalone_client(Provider::Claude).await? else {
+        return Ok(());
+    };
+    let temp = tempfile::tempdir_in("/tmp")?;
+    let root = temp.path().canonicalize()?;
+    let checkout = root.join("checkout");
+    fs::create_dir(&checkout)?;
+    let mut turn = Turn {
+        options: TurnOptions {
+            dispatch_id: Some(Uuid::new_v4()),
+            delegate: Some(delegation::Role::DesignReview),
+            ..Default::default()
+        },
+        provider: Provider::Claude,
+        cwd: checkout,
+        model: "claude-opus-5-6".into(),
+        effort: "high".into(),
+        prompt: "/compact @/tmp/label-fixture.txt\nReview the focus treatment.".into(),
+        session: None,
+        images: vec![],
+    };
+    run_installed(&binary, &turn).await?;
+
+    // Test the transport with valid, synthetic landscape and portrait PNGs.
+    // delegation::views tests the browser and revision checks separately.
+    for (name, data) in [
+        (
+            "desktop.png",
+            "iVBORw0KGgoAAAANSUhEUgAAACAAAAAQCAIAAAD4YuoOAAAAHUlEQVR4nGOQm7aFpohh1IJRC0YtGLVg1IKhYAEA2dvQH602rJwAAAAASUVORK5CYII=",
+        ),
+        (
+            "mobile.png",
+            "iVBORw0KGgoAAAANSUhEUgAAABAAAAAgCAIAAACU62+bAAAAHElEQVR4nGOQcY0nCTGMahjVMKphVMOohpGgAQDE+YAQZNzkOwAAAABJRU5ErkJggg==",
+        ),
+    ] {
+        let path = root.join(name);
+        fs::write(&path, STANDARD.decode(data)?)?;
+        turn.images.push(path);
+    }
+    turn.options.dispatch_id = Some(Uuid::new_v4());
+    turn.options.interactive = true;
+    run_installed(&binary, &turn).await
+}
+
+async fn run_installed(binary: &Path, turn: &Turn) -> Result<()> {
     let mut cmd = Command::new("/usr/bin/python3");
     cmd.env_clear()
         .arg("-I")
@@ -29,24 +79,39 @@ async fn installed_claude_scripted_foreground_child_and_automatic_compaction() -
         .arg("--stdio")
         .arg(binary)
         .arg("--checkout")
-        .arg(&turn.cwd)
-        .args([
-            "--",
-            "--restricted",
-            "--strict-mcp-config",
-            "--settings",
-            SETTINGS,
-        ]);
-    arguments(&mut cmd, Some(&turn));
+        .arg(&turn.cwd);
+    if turn.options.delegate.is_some() {
+        cmd.arg("--review").arg(if turn.images.is_empty() {
+            "text"
+        } else {
+            "images"
+        });
+    }
+    cmd.args([
+        "--",
+        "--restricted",
+        "--strict-mcp-config",
+        "--settings",
+        SETTINGS,
+    ]);
+    arguments(&mut cmd, Some(turn));
     let mut pipe = Pipe::spawn(&mut cmd)?;
-    let result = timeout(Duration::from_secs(30), scripted(&mut pipe, &turn)).await;
+    let result = timeout(Duration::from_secs(30), scripted(&mut pipe, turn)).await;
     pipe.close().await;
     assert_eq!(
         fs::read_dir(&turn.cwd)?.count(),
         0,
         "The test must only write inside the namespace"
     );
-    result.context("Scripted Claude Code took too long")?
+    result.context("Scripted Claude Code took too long")??;
+    if turn.options.delegate.is_some() {
+        // The loopback server checks for a persisted transcript after EOF.
+        ensure!(
+            pipe.child.try_wait()?.is_some_and(|s| s.success()),
+            "The review fixture failed its final isolation checks"
+        );
+    }
+    Ok(())
 }
 
 async fn scripted(pipe: &mut Pipe, turn: &Turn) -> Result<()> {
@@ -68,7 +133,22 @@ async fn scripted(pipe: &mut Pipe, turn: &Turn) -> Result<()> {
                     && builtin(body, "compact"),
                 "Expected a local test endpoint without a signed-in Claude account"
             );
-            pipe.claude_literal = true;
+            if turn.options.delegate.is_some() {
+                let models = body["models"]
+                    .as_array()
+                    .context("Missing Claude catalog")?;
+                let offers = models.iter().any(|entry| {
+                    let levels = entry["supportedEffortLevels"].as_array();
+                    entry["resolvedModel"] == turn.model
+                        && levels.is_some_and(|levels| levels.iter().any(|v| v == &turn.effort))
+                });
+                ensure!(offers, "Installed Claude Code did not offer Opus 5.6 high");
+            }
+            pipe.claude_literal = body["claude_code_version"]
+                .as_str()
+                .and_then(|version| version.strip_prefix("2.1."))
+                .and_then(|patch| patch.parse::<u32>().ok())
+                .is_some_and(|patch| patch >= 248);
             pipe.claude_compact = true;
             break;
         }
@@ -77,7 +157,8 @@ async fn scripted(pipe: &mut Pipe, turn: &Turn) -> Result<()> {
     let events = Mutex::new(Vec::new());
     let emit = |signal: Signal| {
         if let Signal::Approval(key, _) = &signal {
-            tx.send(Control::Decide(key.clone(), false)).unwrap();
+            tx.send(Control::Decide(key.clone(), turn.options.interactive))
+                .unwrap();
         }
         if let Signal::BeforeSend(ack) = signal {
             let _ = ack.send(());
@@ -85,7 +166,7 @@ async fn scripted(pipe: &mut Pipe, turn: &Turn) -> Result<()> {
             events.lock().unwrap().push(signal);
         }
     };
-    run(pipe, turn, &[], &emit, &mut rx).await?;
+    run(pipe, turn, &read_images(turn)?, &emit, &mut rx).await?;
     let events = events.into_inner().unwrap();
     let answers = events
         .iter()
@@ -97,11 +178,18 @@ async fn scripted(pipe: &mut Pipe, turn: &Turn) -> Result<()> {
             }
         })
         .collect::<Vec<_>>();
-    assert_eq!(answers, ["Continued after compaction"]);
-    assert!(
-        !events
-            .iter()
-            .any(|s| matches!(s, Signal::Denied | Signal::Approval(..)))
+    let expected = if turn.options.delegate.is_none() {
+        "Continued after compaction"
+    } else if turn.images.is_empty() {
+        "Reviewed the brief"
+    } else {
+        "Reviewed both captures"
+    };
+    assert_eq!(answers, [expected]);
+    assert!(!events.iter().any(|s| matches!(s, Signal::Denied)));
+    assert_eq!(
+        events.iter().any(|s| matches!(s, Signal::Approval(..))),
+        turn.options.interactive
     );
     let rows = events
         .iter()
@@ -113,6 +201,24 @@ async fn scripted(pipe: &mut Pipe, turn: &Turn) -> Result<()> {
             }
         })
         .collect::<Vec<_>>();
+    if turn.options.delegate.is_some() {
+        assert!(
+            rows.iter()
+                .all(|row| row.actor.is_empty() && row.kind != "subagent")
+        );
+        assert!(rows.iter().any(|row| row.kind == "file"
+            && row.title.contains("control.css")
+            && row.status.starts_with("done")));
+        assert!(rows.iter().any(|row| row.kind == "command"
+            && row.text.contains("+outline: 2px solid currentColor;")
+            && row.status.starts_with("done")));
+        assert!(
+            events
+                .iter()
+                .any(|s| matches!(s, Signal::Usage(u) if u.total == Some(864)))
+        );
+        return Ok(());
+    }
     let child = rows
         .iter()
         .find(|r| {

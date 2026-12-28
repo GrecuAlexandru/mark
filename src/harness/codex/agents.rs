@@ -102,7 +102,10 @@ impl<'a> Feed<'a> {
             commands: HashMap::new(),
             usage: usage::Codex::default(),
             compacted: false,
-            measure_progress: matches!(t.options.operation, NativeOperation::Goal { .. }),
+            // Codex sees tool activity, child work and compaction that may
+            // produce no visible transcript delta. Let its native blocker
+            // detection govern continuous goals.
+            measure_progress: matches!(t.options.operation, NativeOperation::Goal { max_turns, .. } if max_turns != 0),
             progress: None,
         }
     }

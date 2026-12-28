@@ -117,7 +117,7 @@ async fn unsupported(pipe: &mut Pipe, id: &Value) -> Result<()> {
         .await
 }
 
-async fn call(pipe: &mut Pipe, id: u64, method: &str, params: Value) -> Result<Value> {
+pub(super) async fn call(pipe: &mut Pipe, id: u64, method: &str, params: Value) -> Result<Value> {
     let mut request = json!({"id":id, "method":method});
     if !params.is_null() {
         request["params"] = params;
@@ -383,15 +383,47 @@ pub(super) async fn start_thread(pipe: &mut Pipe, t: &Turn) -> Result<String> {
                 "shell_tool":false,"image_generation":false}
         });
     }
+    const TEAM_SOURCE: &str = "mark.delegation.v1";
+    if t.options.delegate.is_some() {
+        params["config"]["agents"] = json!({"enabled":false});
+        params["config"]["features"] = json!({"multi_agent":false,"multi_agent_v2":false});
+    }
     let method = if let Some(id) = &t.session {
         params["threadId"] = json!(id);
         params["excludeTurns"] = json!(true);
+        if t.options
+            .delegation
+            .as_ref()
+            .is_some_and(|access| access.grant.enabled())
+        {
+            // Refresh routing guidance saved by older team-enabled clients.
+            params["developerInstructions"] = json!(delegation::INSTRUCTIONS);
+        }
         "thread/resume"
     } else {
         params["environments"] = environments(t);
+        if t.options.delegation.is_some() {
+            params["threadSource"] = json!(TEAM_SOURCE);
+            params["dynamicTools"] = delegation::tools();
+            params["developerInstructions"] = json!(delegation::INSTRUCTIONS);
+        }
         "thread/start"
     };
     let reply = call(pipe, 30, method, params).await?;
+    if t.options.delegation.as_ref().is_some_and(|access| {
+        // Discovery has no dispatch. A normal chat never needs a specialist.
+        access.grant.enabled() || t.options.dispatch_id.is_none()
+    }) && reply["thread"]["threadSource"] != TEAM_SOURCE
+    {
+        if t.session.is_some() {
+            bail!(
+                "This Codex chat predates Mark team tools. Start a new chat with Ctrl+N and send the team request there. Nothing was sent."
+            );
+        }
+        bail!(
+            "Codex did not confirm Mark team tools on the new chat. Check the client version. Nothing was sent."
+        );
+    }
     ensure!(
         reply["modelProvider"] == model_provider(t)
             && reply["model"] == t.model
@@ -468,7 +500,15 @@ async fn prepare(pipe: &mut Pipe, t: &Turn, emit: Sink<'_>) -> Result<Option<Pre
             "This message may already have run. Enter a new instruction."
         );
     }
-    if native || t.options.reconcile_goal || t.options.reconcile_dispatch.is_some() {
+    // A one-message native goal can be the first dispatch on a new thread.
+    // All other goal operations reconcile the saved identity before resuming.
+    let creating = matches!(t.options.operation, NativeOperation::Goal { .. })
+        && t.options.fresh_goal
+        && t.session.is_none()
+        && t.options.expected_goal.is_none()
+        && t.options.previous_goal.is_none()
+        && t.options.expected_version.is_none();
+    if (native && !creating) || t.options.reconcile_goal || t.options.reconcile_dispatch.is_some() {
         let id = t
             .session
             .as_deref()
@@ -598,25 +638,31 @@ fn dispatch(t: &Turn, thread: &str, images: &[String]) -> Result<Value> {
         NativeOperation::Goal {
             objective,
             token_budget,
-            max_turns,
+            ..
         } => {
             ensure!(
-                *max_turns > 0
-                    && *token_budget > 0
-                    && *token_budget <= i64::MAX as u64
+                *token_budget <= i64::MAX as u64
                     && (1..=4_000).contains(&objective.trim().chars().count()),
-                "A Codex goal needs an objective up to 4,000 characters and positive limits."
+                "A Codex goal needs an objective up to 4,000 characters and a supported budget."
             );
             ensure!(
-                t.options.goal_reserve < *token_budget,
+                *token_budget == 0 || t.options.goal_reserve < *token_budget,
                 "The saved Codex goal has reached its token budget."
             );
             let mut params = json!({"threadId":thread,"origin":"user","status":"active"});
-            // A status-only resume cannot create a missing goal or replace
-            // its objective, reset its usage, or silently change its budget.
+            // Omission preserves a saved budget. Explicit null clears it
+            // atomically with activation on a verified existing objective.
             if t.options.fresh_goal {
                 params["objective"] = json!(objective.trim());
-                params["tokenBudget"] = json!(token_budget);
+                params["tokenBudget"] = json!((*token_budget != 0).then_some(*token_budget));
+            } else if *token_budget == 0
+                && (t.options.previous_budget.is_some()
+                    || t.options
+                        .expected_goal
+                        .as_ref()
+                        .is_some_and(|(_, budget)| *budget != 0))
+            {
+                params["tokenBudget"] = Value::Null;
             }
             ("thread/goal/set", params)
         }
@@ -674,7 +720,9 @@ pub(super) async fn run(
             r = goals::confirm_goal_slot(emit) => r?,
         }
     }
-    let mut runtime = runtime::Runtime::new(&thread, t, emit, saved);
+    let approvals = delegation::Permissions::new(t, emit);
+    let routed = |s| approvals.root(s);
+    let mut runtime = runtime::Runtime::new(&thread, t, &routed, saved, &approvals);
     let result = runtime.drive(pipe, controls, request).await;
     controls.close();
     runtime.finish(pipe, result.is_err()).await;
@@ -704,10 +752,7 @@ impl Feed<'_> {
         } else {
             (method, string(&p["itemId"]))
         };
-        let mut key = format!("item/{thread}/{}/{id}", string(&p["turnId"]));
-        if key.len() > 300 || id.contains('/') {
-            key = blake3::hash(key.as_bytes()).to_string();
-        }
+        let key = item_key(thread, string(&p["turnId"]), id);
         // Deltas have no sequence number. Equal consecutive text can be
         // intentional. Suppress duplicate lifecycle events and late output
         // after a terminal item, preserving the authoritative final text.
@@ -906,7 +951,15 @@ impl Feed<'_> {
                     row.text =
                         "Tool call failed. Check the selected tool and its availability.".into();
                 }
-                ("tool", label(&format!("{source} {tool}")))
+                let title = if kind == "dynamicToolCall"
+                    && source.is_empty()
+                    && matches!(tool, "mark_delegate" | "mark_message")
+                {
+                    delegation::describe(tool, &i["arguments"], &mut row.text)
+                } else {
+                    label(&format!("{source} {tool}"))
+                };
+                ("tool", title)
             }
             "item/reasoning/summaryPartAdded" | "item/reasoning/summaryTextDelta" | "reasoning" => {
                 // Only the provider's public summary belongs in the conversation.
@@ -1133,6 +1186,15 @@ fn string(v: &Value) -> &str {
 
 fn array(v: &Value) -> &[Value] {
     v.as_array().map(Vec::as_slice).unwrap_or_default()
+}
+
+fn item_key(thread: &str, turn: &str, id: &str) -> String {
+    let key = format!("item/{thread}/{turn}/{id}");
+    if key.len() > 300 || id.contains('/') {
+        blake3::hash(key.as_bytes()).to_string()
+    } else {
+        key
+    }
 }
 
 fn status(item: &Value, complete: bool) -> &'static str {

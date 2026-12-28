@@ -3,6 +3,7 @@ use super::*;
 
 #[cfg(feature = "ui-tests")]
 mod startup;
+mod team;
 use crate::{flow::Line, worker::Events};
 
 struct OldProject {

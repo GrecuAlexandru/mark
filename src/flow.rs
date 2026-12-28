@@ -160,6 +160,7 @@ pub struct Panel {
     pub legacy: bool,
     pub workspace: Option<String>,
     pub can_resume: bool,
+    pub can_start_goal: bool,
     pub can_steer: bool,
     pub can_undo: bool,
     pub needs_check: bool,
@@ -176,6 +177,8 @@ pub struct Version {
 pub enum Action {
     ConfirmSession(uuid::Uuid, Box<Action>),
     WithExtension(Box<(Action, crate::extensions::Selection)>),
+    /// Fingerprint from the verified Claude catalog at submit time.
+    WithReviewer(String, Box<Action>),
     Goal(Option<String>, crate::engine::goals::Edit),
     Child(ChildTarget, Option<String>),
     Compact,
@@ -205,7 +208,7 @@ impl Action {
     pub fn reuses_session(&self, goal: Option<&crate::engine::goals::Goal>) -> bool {
         use crate::engine::goals::Edit;
         match self {
-            Self::Resume(_) | Self::Compact | Self::Goal(_, Edit::Run) => true,
+            Self::Resume(_) | Self::Compact | Self::Goal(_, Edit::Run | Edit::Unlimit) => true,
             Self::Goal(_, Edit::Cancel | Edit::Complete | Edit::Checklist) => {
                 goal.is_some_and(|g| g.linked())
             }

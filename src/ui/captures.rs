@@ -138,6 +138,7 @@ impl Desk {
             .min((viewport.width - px(48.)) / ratio)
             .max(px(40.));
         let width = height * ratio;
+        let picture = report.images[ix].clone();
         column()
             .absolute()
             .inset_0()
@@ -160,7 +161,26 @@ impl Desk {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(img(report.images[ix].clone()).w(width).h(height)),
+                    .child(
+                        div()
+                            .id("capture-picture")
+                            .test_support()
+                            .child(img(picture.clone()).w(width).h(height))
+                            .w(width)
+                            .h(height)
+                            .cursor_pointer()
+                            .tooltip(|window, cx| Tooltip::new("Open and zoom").build(window, cx))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if this.capture == Some(ix)
+                                    && this
+                                        .evidence
+                                        .as_ref()
+                                        .is_some_and(|report| report.images[ix] == picture)
+                                {
+                                    this.open_picture(picture.clone(), cx);
+                                }
+                            })),
+                    ),
             )
             .child(
                 column()

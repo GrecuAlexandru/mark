@@ -28,6 +28,8 @@ def launch():
                       help="Report 85%% of the reference context window on the first answer")
     mode.add_argument("--mcp", dest="mode", action="store_const", const="mcp",
                       help="Request two calls to one disposable local tool")
+    mode.add_argument("--delegation", dest="mode", action="store_const", const="delegation",
+                      help="Exercise Mark's parallel delegates and follow-ups inside a fresh goal")
     args.add_argument("--full", action="store_true",
                       help="Expect full access within this namespace for the child commands")
     args.set_defaults(mode="children")
@@ -75,11 +77,70 @@ def call(tool, key, **params):
     return item
 
 
+def delegation(request, number):
+    # Astra exposes both tools through functions.exec. The installed client
+    # runs the code in its own V8 host and assigns real nested call IDs.
+    if request["model"] != "gpt-6.2-astra" or request["reasoning"]["effort"] != "high":
+        return answer("Unexpected coordinator model or reasoning effort")
+    inputs = request["input"]
+    if number == 1:
+        if not any(i.get("name") == "goal_objective" and
+                   i["output"] == "Exercise both specialists" for i in inputs):
+            return answer("Expected the goal to own the first request")
+        tools = [i for i in inputs if i["type"] == "additional_tools"]
+        if not all(name in str(tools) for name in ("mark_delegate", "mark_message")):
+            return answer("Missing delegation tools")
+        return {"type": "custom_tool_call", "namespace": "functions", "name": "exec",
+                "call_id": "exchange", "input": """
+const tasks = Promise.all([
+    tools.mark_delegate({role: "testing", task: "Check keyboard behavior"}),
+    tools.mark_delegate({role: "design_review", task: "Review control labels"})
+])
+await yield_control()
+const [test, review] = (await tasks).map(value => JSON.parse(value))
+const retest = JSON.parse(await tools.mark_message({
+    agent_id: test.agent_id, message: "Verify the review suggestion", include_from: review.agent_id
+}))
+const recheck = JSON.parse(await tools.mark_message({
+    agent_id: review.agent_id, message: "Recheck the test findings", include_from: test.agent_id
+}))
+text([test, review, retest, recheck])
+"""}
+    if number == 2:
+        # Exercise the long-running cell path deterministically, without
+        # waiting for the default 30-second yield timer.
+        exchange = next(i for i in inputs if i.get("call_id") == "exchange"
+                        and i["type"] == "custom_tool_call_output")
+        line = exchange["output"].splitlines()[0]
+        if not line.startswith("Script running with cell ID "):
+            return answer("Missing code-mode cell handle")
+        return {"type": "function_call", "namespace": "functions", "name": "wait",
+                "call_id": "read-reports", "arguments": json.dumps({
+                    "cell_id": line.split()[-1], "yield_time_ms": 20000})}
+    # Read the actual nested outputs as seen by the coordinating model.
+    try:
+        exchange = next(i for i in inputs if i["type"] == "function_call_output"
+                        and i.get("call_id") == "read-reports")
+        replies = json.loads(exchange["output"][-1]["text"])
+        ids = [reply["agent_id"] for reply in replies]
+        answers = [(reply["role"], reply["answer"]) for reply in replies]
+    except (ValueError, KeyError, TypeError, IndexError, StopIteration):
+        return answer("Missing delegation output")
+    if len(set(ids)) != 2 or ids[:2] != ids[2:] or answers != [
+        ("testing", "Tab order passed"), ("design_review", "Keep labels visible"),
+        ("testing", "Visible labels verified"), ("design_review", "Findings incorporated")
+    ]:
+        return answer("Missing or crossed specialist replies")
+    return answer("Both specialists exchanged findings")
+
+
 def respond(request, mode, full, number):
     if mode == "compact":
         return answer("Original answer" if number == 1 else "Checkpoint summary")
     if mode == "goals":
         return answer(f"Goal report {number}")
+    if mode == "delegation":
+        return delegation(request, number)
 
     # Use the actual history for each agent. The two threads can interleave,
     # and parent turns can also receive subagent notification messages.
@@ -262,7 +323,7 @@ def run_inside(host_net, checkout, mode, permissions):
             'sandbox_workspace_write.exclude_slash_tmp=true',
             'sandbox_workspace_write.exclude_tmpdir_env_var=true',
         ]
-        if mode == "goals":
+        if mode in ("goals", "delegation"):
             config.append('features.goals=true')
         if mode == "mcp":
             config.append(mcp_config())

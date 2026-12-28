@@ -309,14 +309,8 @@ fn readonly(path: &Path) -> Result<Option<Connection>> {
 
 fn chat(slug: String, text: &str) -> Option<SavedChat> {
     Item::chat(slug.clone()).ok()?;
-    let mut words = text.split_whitespace();
-    let title = words
-        .next()?
-        .chars()
-        .chain(words.flat_map(|word| std::iter::once(' ').chain(word.chars())))
-        .take(80)
-        .collect();
-    Some(SavedChat { slug, title })
+    let title = crate::uploads::chat_title(text);
+    (!title.is_empty()).then_some(SavedChat { slug, title })
 }
 
 fn summaries(dir: &Path, root: &Path) -> Result<Vec<SavedChat>> {

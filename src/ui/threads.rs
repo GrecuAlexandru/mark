@@ -103,7 +103,7 @@ impl Desk {
                 index: Some(i),
                 slug: item.slug.clone(),
                 title: match draft {
-                    Some(draft) if !known => draft.chars().take(80).collect(),
+                    Some(draft) if !known => uploads::title_preview(draft, 80),
                     _ => self.chat_name(i),
                 },
                 status: status.or_else(|| unsent.then_some(("Draft", MUTED))),
@@ -317,7 +317,7 @@ impl Desk {
         }
         if !assignment.is_empty() {
             hint.push('\n');
-            hint.extend(assignment.chars().take(360));
+            hint.push_str(&uploads::title_preview(assignment, 360));
         }
         let owner = key.clone();
         let target = name.to_owned();

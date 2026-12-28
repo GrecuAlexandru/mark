@@ -187,6 +187,9 @@ async fn greet(pipe: &mut Pipe) -> Result<String> {
             label(version)
         }
     );
+    // ACP describes the client's input transport. This does not certify
+    // vision on any particular model in the Go or free catalog.
+    pipe.vision = hello["agentCapabilities"]["promptCapabilities"]["image"] == true;
     Ok(version.into())
 }
 
@@ -258,8 +261,7 @@ pub(super) async fn catalog(pipe: &mut Pipe, cwd: &Path) -> Result<Catalog> {
                     "Free. The provider may keep what you send.".into()
                 },
                 efforts: efforts(&reply),
-                // The client accepts images for every model. Whether a model
-                // reads them is not reported here.
+                // ACP offers no per-model image capability.
                 images: false,
             });
         }
@@ -281,7 +283,7 @@ pub(super) async fn catalog(pipe: &mut Pipe, cwd: &Path) -> Result<Catalog> {
 pub(super) async fn open(pipe: &mut Pipe, t: &Turn) -> Result<String> {
     ensure!(
         !t.options.read_only && t.images.is_empty(),
-        "OpenCode only supports text coding sessions"
+        "OpenCode does not support visual reviews or attached preview views"
     );
     ensure!(
         included(&t.model),
@@ -345,6 +347,7 @@ pub(super) async fn run(
     pipe: &mut Pipe,
     t: &Turn,
     session: &str,
+    images: &[String],
     emit: Sink<'_>,
     controls: &mut Controls,
 ) -> Result<()> {
@@ -352,6 +355,16 @@ pub(super) async fn run(
         matches!(t.options.operation, NativeOperation::Message),
         "OpenCode does not support this operation. Nothing was sent."
     );
+    // The text always carries the original file references. Clients that
+    // advertise image input can additionally display inline PNG previews.
+    let mut prompt = vec![json!({"type":"text","text":t.prompt})];
+    if pipe.vision {
+        prompt.extend(
+            images
+                .iter()
+                .map(|png| json!({"type":"image","data":png,"mimeType":"image/png"})),
+        );
+    }
     emit(Signal::Session(session.into()));
     tokio::select! {
         biased;
@@ -360,7 +373,7 @@ pub(super) async fn run(
     }
     pipe.send(
         json!({"jsonrpc":"2.0","id":PROMPT,"method":"session/prompt","params":{
-        "sessionId":session,"prompt":[{"type":"text","text":t.prompt}]}}),
+        "sessionId":session,"prompt":prompt}}),
     )
     .await?;
     let ready = format!("OpenCode · {} · {}", t.model, t.effort);

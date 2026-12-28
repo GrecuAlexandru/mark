@@ -4,6 +4,7 @@
 use super::accounts::{Access, account_name};
 use super::*;
 use crate::{
+    engine::goals::Edit as GoalEdit,
     flow::Choice,
     harness::{Catalog, Model, Problem},
     subscriptions::now,
@@ -553,6 +554,31 @@ impl Desk {
             .is_none_or(|model| model.images)
     }
 
+    pub(super) fn reviewer_owner(&self, action: &Action, cx: &App) -> Option<String> {
+        let review = match action {
+            Action::Chat(_, text)
+            | Action::Create(_, text)
+            | Action::Continue(_, text)
+            | Action::Enqueue(text)
+            | Action::Resume(text) => crate::harness::delegation::instruction(text)
+                .grant
+                .reviews(),
+            Action::Goal(_, GoalEdit::Run | GoalEdit::Unlimit) => self
+                .agents
+                .panels
+                .get(&self.index)?
+                .goal
+                .as_ref()?
+                .team
+                .reviews(),
+            _ => false,
+        };
+        if !review {
+            return None;
+        }
+        cx.try_global::<Catalogs>()?.account[Provider::Claude.slot()].clone()
+    }
+
     pub(super) fn model_request(&self, action: Action, cx: &App) -> Request {
         let p = match &action {
             Action::Chat(p, _)
@@ -561,7 +587,7 @@ impl Desk {
             | Action::AnalyzeVisual(_, p) => Some(*p),
             Action::Resume(_)
             | Action::Compact
-            | Action::Goal(_, crate::engine::goals::Edit::Run) => {
+            | Action::Goal(_, GoalEdit::Run | GoalEdit::Unlimit) => {
                 self.agents.panels.get(&self.index).and_then(|p| p.provider)
             }
             _ => None,

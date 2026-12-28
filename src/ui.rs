@@ -22,11 +22,13 @@ mod insights;
 mod layout;
 mod models;
 mod pane;
+mod pictures;
 mod review;
 mod sidebar;
 mod theme;
 mod threads;
 mod tray;
+mod uploads;
 mod workspace;
 use agent::AgentUi;
 use brand::logo;
@@ -211,6 +213,10 @@ struct Desk {
     renaming: Option<threads::Rename>,
     finder: Option<find::Finder>,
     goal_editor: Option<goals::Editor>,
+    upload: Option<uploads::Transfer>,
+    picture: Option<Entity<pictures::Viewer>>,
+    #[cfg(test)]
+    pub fixture_uploads: std::sync::OnceLock<tempfile::TempDir>,
     goal_drafts: HashMap<usize, String>,
     git: Option<git::Inspector>,
     extensions: extensions::Picker,
@@ -287,12 +293,13 @@ impl Desk {
                 {
                     return;
                 }
+                uploads::refresh(editor, cx);
                 let value = editor.read(cx).value().to_string();
                 // The field repaints itself. The sidebar only follows when the
                 // first line names an unsent chat.
                 let label = |s: Option<&String>| {
                     s.and_then(|s| s.trim().lines().next())
-                        .map(|l| l.chars().take(80).collect::<String>())
+                        .map(|l| uploads::title_preview(l, 80))
                 };
                 if this.is_chat() && label(this.briefs.get(&this.index)) != label(Some(&value)) {
                     this.refresh(Region::Rail, cx);
@@ -395,6 +402,10 @@ impl Desk {
             renaming: None,
             finder: None,
             goal_editor: None,
+            upload: None,
+            picture: None,
+            #[cfg(test)]
+            fixture_uploads: Default::default(),
             goal_drafts: HashMap::new(),
             composer_rows: 10,
             git: None,
@@ -469,9 +480,9 @@ impl Desk {
                         Some("The worker closed. Copy your message before leaving.".into());
                 }
                 if i == self.index {
-                    self.agents
-                        .reply
-                        .update(cx, |field, cx| field.set_value(value, window, cx));
+                    self.agents.reply.update(cx, |field, cx| {
+                        field.set_value(uploads::content(value), window, cx)
+                    });
                 } else {
                     self.agents.unsent.insert(i, value);
                 }
@@ -483,9 +494,9 @@ impl Desk {
                 if let Some(text) = replies.remove(&self.index)
                     && self.agents.reply.read(cx).value().is_empty()
                 {
-                    self.agents
-                        .reply
-                        .update(cx, |field, cx| field.set_value(text, window, cx));
+                    self.agents.reply.update(cx, |field, cx| {
+                        field.set_value(uploads::content(text), window, cx)
+                    });
                 }
                 self.agents.unsent.extend(replies);
             }
@@ -592,6 +603,7 @@ impl Desk {
             && !before.is_some_and(|p| p.can_queue || p.can_resume || p.can_steer);
         let titled = self.title_from(i, &panel, window, cx);
         if decision {
+            self.picture = None;
             self.dismiss_capture();
             self.goal_editor = None;
             self.git = None;
@@ -638,15 +650,7 @@ impl Desk {
             (!known)
                 .then(|| panel.timeline.iter().find(|l| l.kind == "user"))
                 .flatten()
-                .map(|l| {
-                    l.text
-                        .split_whitespace()
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                        .chars()
-                        .take(80)
-                        .collect()
-                })
+                .map(|l| crate::uploads::chat_title(&l.text))
         });
         if let Some(name) = title {
             self.chat_titles.entry(i).or_insert(name);
@@ -670,7 +674,7 @@ impl Desk {
         let s = self.briefs.get(&self.index).cloned().unwrap_or_default();
         self.brief.update(cx, |b, cx| {
             b.set_submit_on_enter(self.is_chat(), cx);
-            b.set_value(s, window, cx);
+            b.set_value(uploads::content(s), window, cx);
         });
     }
     fn busy(&self) -> bool {
@@ -683,6 +687,7 @@ impl Desk {
         if i != self.index {
             self.models.open = false;
             self.meter_open = false;
+            self.picture = None;
             self.dismiss_capture();
             self.finder = None;
             self.goal_editor = None;
@@ -690,6 +695,7 @@ impl Desk {
             self.extensions = Default::default();
             self.renaming = None;
             self.agents.switch(self.index, i, window, cx);
+            self.upload = None;
             self.index = i;
             self.settle_model(cx);
             self.set_editor(window, cx);
@@ -794,6 +800,16 @@ impl Desk {
 
     fn keys(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = &event.keystroke;
+        if let Some(viewer) = &self.picture {
+            if key.key == "escape" {
+                self.close_picture(window, cx);
+            } else {
+                viewer.update(cx, |viewer, cx| viewer.key(&key.key, window, cx));
+            }
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
         if self.capture.is_some() {
             if key.key == "escape" {
                 self.dismiss_capture();
@@ -1101,6 +1117,7 @@ impl Render for Desk {
             .when_some(self.dragging, |el, drag| {
                 el.child(self.resize_layer(drag, cx))
             })
+            .children(self.picture.clone())
     }
 }
 

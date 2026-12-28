@@ -40,15 +40,23 @@ pub struct Goal {
     project: String,
     task: String,
     pub outcome: String,
+    /// The owner's role selection belongs to the goal, never to all future chat messages.
+    #[serde(default)]
+    pub(crate) team: harness::delegation::Grant,
+    /// Opaque account binding for this goal's cross-provider reviews.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) reviewer: Option<String>,
     pub milestones: Vec<Milestone>,
     pub state: State,
     pub checkpoint: String,
     pub blocker: Option<String>,
     pub evidence: Vec<String>,
+    /// Zero disables the corresponding limit. Positive values are explicit or saved limits.
     pub token_budget: u64,
     pub max_turns: u32,
     pub tokens: Option<u64>,
-    /// Measured root requests after the native goal stopped charging.
+    /// Measured requests outside the native counter (team delegates and
+    /// the remainder of an in-flight turn after a native goal pause).
     /// Keep these separate from the provider's own saved goal counter.
     #[serde(default)]
     pub extra_tokens: u64,
@@ -70,6 +78,12 @@ pub struct Goal {
     /// Single-use foreground consent. This field must never deserialize.
     #[serde(skip)]
     allowance: u32,
+    #[serde(skip)]
+    continuous: bool,
+    /// Between the durable dispatch receipt and confirmation of a budget
+    /// removal, the saved provider goal may still have the original budget.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) previous_budget: Option<u64>,
     /// Debited deltas relative to this attempt, not the entire thread.
     #[serde(skip)]
     charged: u64,
@@ -86,6 +100,7 @@ pub enum Edit {
         native: bool,
     },
     Run,
+    Unlimit,
     Pause,
     Cancel,
     Complete,
@@ -103,22 +118,31 @@ impl Goal {
         token_budget: u64,
         native: bool,
     ) -> Result<Self> {
-        ensure!((1..=8).contains(&max_turns), "Choose between 1 and 8 turns");
         ensure!(
-            (1_000..=500_000).contains(&token_budget),
-            "Choose a goal budget from 1,000 to 500,000 tokens"
+            token_budget <= i64::MAX as u64,
+            "Goal budget exceeds the provider's supported range"
         );
         ensure!(
             outline.len() <= 8000,
             "Keep the goal and steps under 8,000 bytes"
         );
-        let mut lines = outline.lines().map(str::trim).filter(|s| !s.is_empty());
+        let request = harness::delegation::instruction(outline);
+        ensure!(
+            request
+                .requested_budget()?
+                .is_none_or(|limit| limit == token_budget),
+            "Use the budget control in the goal editor, or send the command in chat."
+        );
+        let mut lines = request
+            .text
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let outcome = lines
             .next()
             .context("Describe a verifiable outcome")?
             .to_owned();
         let mut steps = lines.map(str::to_owned).collect::<Vec<_>>();
-        ensure!(steps.len() <= 32, "Use at most 32 milestones");
         if steps.is_empty() {
             steps.push(outcome.clone());
         }
@@ -127,6 +151,8 @@ impl Goal {
             project,
             task,
             outcome,
+            team: request.grant,
+            reviewer: None,
             milestones: steps
                 .into_iter()
                 .map(|title| Milestone {
@@ -154,6 +180,8 @@ impl Goal {
             linked: false,
             switch_after_clear: false,
             allowance: 0,
+            continuous: false,
+            previous_budget: None,
             charged: 0,
             cancel_after_stop: false,
         })
@@ -163,6 +191,10 @@ impl Goal {
         self.tokens
             .unwrap_or_default()
             .saturating_add(self.extra_tokens)
+    }
+
+    pub(crate) fn budget_exhausted(&self) -> bool {
+        self.token_budget != 0 && self.spent() >= self.token_budget
     }
 
     pub fn next_step(&self) -> Option<usize> {
@@ -180,6 +212,7 @@ impl Goal {
 
     fn pause(&mut self, note: &str) {
         self.allowance = 0;
+        self.continuous = false;
         if !self.state.finished() && self.state != State::Blocked {
             self.state = State::Paused;
             self.checkpoint = note.into();
@@ -188,6 +221,7 @@ impl Goal {
 
     fn block(&mut self, reason: &str) {
         self.allowance = 0;
+        self.continuous = false;
         self.state = State::Blocked;
         self.blocker = Some(limit(reason, 800));
     }
@@ -225,12 +259,13 @@ impl Goal {
         self.session = None;
         self.provider = None;
         self.request = None;
+        self.previous_budget = None;
         self.linked = false;
         self.reconcile = false;
         self.checkpoint = "Mark checklist. Choose Resume goal to send the next step.".into();
     }
 
-    fn run(&mut self, provider: Provider, session: String) -> Result<Job> {
+    fn run(&mut self, provider: Provider, session: Option<String>, verified: bool) -> Result<Job> {
         ensure!(
             !self.state.finished() && self.state != State::Running,
             "No paused goal"
@@ -238,26 +273,41 @@ impl Goal {
         ensure!(
             self.session
                 .as_ref()
-                .is_none_or(|old| old == &session && self.provider == Some(provider)),
+                .is_none_or(|old| Some(old) == session.as_ref() && self.provider == Some(provider)),
             "The original session changed. Cancel this goal and create a new one here."
         );
         ensure!(
-            self.failures < 2,
-            "Two attempts failed. Add a checkpoint describing the fix before resuming."
+            !self.budget_exhausted(),
+            "Goal token budget reached. Choose Continue without limits to keep working."
         );
+        // The confirmation for a legacy session can only authorize one turn.
+        // On a fresh session the adapter enforces the same rule after login.
         ensure!(
-            self.spent() < self.token_budget,
-            "Goal token budget reached. Review the evidence before creating another goal."
+            !self.team.enabled() || provider == Provider::Codex,
+            "Use a Codex conversation to lead a Mark team."
         );
+        let allowance = if session.is_some() && !verified {
+            1
+        } else {
+            self.max_turns
+        };
         let job = if self.native {
             ensure!(
                 provider == Provider::Codex,
                 "Choose Mark checklist for this provider"
             );
             let mut objective = self.outcome.clone();
+            if self.team.enabled() {
+                objective.push('\n');
+                objective.push_str(self.team.routing());
+            }
             for step in self.milestones.iter().filter(|s| s.title != self.outcome) {
                 objective.push_str("\n- ");
                 objective.push_str(&step.title);
+            }
+            if crate::uploads::referenced(&objective) {
+                objective.push('\n');
+                objective.push_str(crate::uploads::GUIDANCE);
             }
             objective.push_str("\nWork only in this checkout on the current branch with shared local files. Preserve other edits. No worktrees, commits, pushes or design approval. Verify the outcome and report evidence.");
             ensure!(
@@ -268,17 +318,18 @@ impl Goal {
             Job::Native(NativeOperation::Goal {
                 objective,
                 token_budget: self.token_budget,
-                max_turns: self.max_turns,
+                max_turns: allowance,
             })
         } else {
             self.step()?
         };
-        self.session = Some(session);
+        self.session = session;
         self.provider = Some(provider);
         self.state = State::Running;
         self.blocker = None;
         self.checkpoint = "Waiting for the provider".into();
-        self.allowance = self.max_turns;
+        self.allowance = allowance;
+        self.continuous = allowance == 0;
         Ok(job)
     }
 
@@ -312,6 +363,7 @@ impl Goal {
 
     pub(super) fn native_turn(&mut self) {
         self.turns = self.turns.saturating_add(1);
+        self.failures = 0;
         self.allowance = self.allowance.saturating_sub(1);
         self.checkpoint = format!("Codex turn {} started", self.turns);
     }
@@ -360,10 +412,10 @@ impl Goal {
     /// notifications for a native goal, including its final request.
     pub(super) fn charge_step(&mut self, tokens: Option<u64>) -> bool {
         self.charge(tokens);
-        if self.spent() < self.token_budget || self.state.finished() {
+        if !self.budget_exhausted() || self.state.finished() {
             return false;
         }
-        self.block("Goal token budget reached. Review the results before starting another goal.");
+        self.block("Goal token budget reached. Choose Continue without limits to keep working.");
         self.checkpoint =
             "Stopped at the reported budget. Inspect the last turn and local edits.".into();
         true
@@ -404,12 +456,18 @@ impl Goal {
         self.failures = 0;
         self.checkpoint = format!("Step {} reported. Verify the result locally.", step + 1);
         if self.next_step().is_none() {
-            self.pause("Review the reported steps before marking the goal complete.");
-        } else if tokens.is_none() {
+            if self.continuous && self.token_budget == 0 {
+                self.state = State::Complete;
+                self.continuous = false;
+                self.checkpoint = "All steps reported evidence. Review the results locally.".into();
+            } else {
+                self.pause("Review the reported steps before marking the goal complete.");
+            }
+        } else if self.token_budget != 0 && tokens.is_none() {
             self.block("No token reading was supplied. Automatic continuation stopped.");
-        } else if self.spent() >= self.token_budget {
+        } else if self.budget_exhausted() {
             self.block("Goal token budget reached.");
-        } else if self.allowance == 0 {
+        } else if !self.continuous && self.allowance == 0 {
             self.pause("Run paused. Review the result before the next step.");
         } else {
             return self.step().ok();
@@ -419,6 +477,37 @@ impl Goal {
 }
 
 impl Task {
+    /// Start a native goal as the first model request. The session remains
+    /// unbound until the provider confirms it, before the delivery receipt.
+    pub(super) fn composer_goal(&mut self, project: String, text: &str) -> Result<Job> {
+        ensure!(
+            self.goal.as_ref().is_none_or(|g| g.state.finished()),
+            "Finish or cancel the current goal first."
+        );
+        ensure!(
+            self.pending.is_none()
+                && self.queued.is_none()
+                && self.dispatched.is_none()
+                && self.extension.is_none()
+                && self.operation.is_none(),
+            "Resolve pending work and remove extensions before starting a goal."
+        );
+        let limit = harness::delegation::instruction(text)
+            .requested_budget()?
+            .unwrap_or_default();
+        let mut goal = Goal::new(project, self.key.clone(), text, 0, limit, true)?;
+        if goal.team.reviews() {
+            goal.reviewer = self.reviewer.take();
+        }
+        let job = goal.run(
+            self.provider.context("Select Codex first")?,
+            self.session.clone(),
+            self.account.is_some(),
+        )?;
+        self.previous_goal = self.goal.replace(Box::new(goal));
+        Ok(job)
+    }
+
     pub(super) fn stop_goal(&mut self) {
         if let Some(goal) = &mut self.goal {
             goal.switch_after_clear = false;
@@ -479,11 +568,16 @@ impl Task {
             Job::Step(n, _) => {
                 if active.account.is_none() {
                     goal.allowance = 0;
+                    goal.continuous = false;
                 }
                 return goal.reported(
                     n,
                     active.answer.as_deref().unwrap_or_default(),
-                    self.metrics.last.total,
+                    if active.missing_usage {
+                        None
+                    } else {
+                        self.metrics.last.total.and(self.metrics.step_spend())
+                    },
                 );
             }
             Job::Native(NativeOperation::ClearGoal) => {
@@ -562,6 +656,7 @@ impl Engine {
         id: Option<String>,
         edit: Edit,
         choice: Option<Choice>,
+        reviewer: Option<String>,
     ) -> Result<()> {
         let project = self.project.id();
         let active = self.active.contains_key(&i) || self.queue.contains(&i);
@@ -646,7 +741,7 @@ impl Engine {
                     goal.use_checklist();
                 }
             }
-            Edit::Run => {
+            Edit::Run | Edit::Unlimit => {
                 ensure!(
                     !active
                         && task.pending.is_none()
@@ -655,16 +750,31 @@ impl Engine {
                         && !self.writes_blocked,
                     "Resolve pending or uncertain work before resuming the goal"
                 );
-                let session = task.session.clone().context("Start a conversation first")?;
-                let mut next = goal.run(task.provider.context("Choose a provider")?, session)?;
-                if task.account.is_none() {
-                    // A legacy session or an unidentified login gets one
-                    // explicit turn, never automatic permission for more.
-                    goal.allowance = 1;
-                    if let Job::Native(NativeOperation::Goal { max_turns, .. }) = &mut next {
-                        *max_turns = 1;
-                    }
+                ensure!(
+                    task.session.is_some()
+                        || (goal.native
+                            && task.provider == Some(Provider::Codex)
+                            && !task.objective.is_empty()
+                            && !goal.linked()),
+                    "Start a conversation first"
+                );
+                if goal.team.reviews() && goal.reviewer.is_none() {
+                    goal.reviewer = reviewer;
                 }
+                let mut candidate = goal.clone();
+                if matches!(edit, Edit::Unlimit) {
+                    if candidate.linked() && task.provider_goal.is_none() {
+                        task.provider_goal = candidate.expected();
+                    }
+                    candidate.max_turns = 0;
+                    candidate.token_budget = 0;
+                }
+                let next = candidate.run(
+                    task.provider.context("Choose a provider")?,
+                    task.session.clone(),
+                    task.account.is_some(),
+                )?;
+                *goal = candidate;
                 if choice.is_some() {
                     task.set_choice(choice);
                 }
@@ -686,6 +796,7 @@ impl Engine {
                     stop = true;
                     goal.cancel_after_stop = cancel;
                     goal.allowance = 0;
+                    goal.continuous = false;
                     if cancel && !self.active.contains_key(&i) {
                         goal.cancel_after_stop = false;
                         if goal.linked() {

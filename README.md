@@ -35,7 +35,7 @@ Mark works with a ChatGPT plan through `codex`, a Claude plan through `claude` a
 
 The clients keep their own credentials. Mark does not read, copy or store them, only opens sign-in pages on each provider's own hosts, and leaves API keys and gateway settings out of the client's environment.
 
-OpenCode needs version 2.3 or later and works with text only. Mark lists the models of the Go plan and OpenCode's free ones. Models billed by use are left out. If **Use balance** is on in your OpenCode console, the service can charge your balance after the plan's limits. Mark cannot read that setting, so check it there. Mark disables external OpenCode settings, skills, plugins and MCP and leaves project instructions to the client's own directory rules.
+OpenCode needs version 2.3 or later. Its client can accept image attachments when it advertises support, though its catalog does not verify each model’s visual capabilities. Mark lists the models of the Go plan and OpenCode's free ones. Models billed by use are left out. If **Use balance** is on in your OpenCode console, the service can charge your balance after the plan's limits. Mark cannot read that setting, so check it there. Mark disables external OpenCode settings, skills, plugins and MCP and leaves project instructions to the client's own directory rules.
 
 To switch accounts, use the official client's sign-in flow, then **Refresh** in **Ctrl+U**. Mark separates model lists, quota and session ownership by login when the client supplies an identity. A mismatch blocks reuse. Return to the original account or write an instruction and choose **New session**. A legacy or unverifiable session needs **Use once** each time. Check its history and account first. Mark stores an opaque fingerprint for matching, never a reusable credential.
 
@@ -54,7 +54,7 @@ Run `./run` to open chat for the configured project. Use **Ctrl+O** or the **+**
 
 ## Talk to an agent
 
-Click the composer’s model name or press **Ctrl+M** while idle. The menu shows the list saved from the last launch, and Mark checks each account again in the background when that list is older than ten minutes. Models are grouped by account. Type to filter, move with Up and Down, change the advertised effort with Left and Right, and press Enter. **Esc** closes the menu. The line under the list describes the highlighted model, and **Text only** marks one without screenshot support. An account that is not connected has one row that connects it.
+Click the composer’s model name or press **Ctrl+M** while idle. The menu shows the list saved from the last launch, and Mark checks each account again in the background when that list is older than ten minutes. Models are grouped by account. Type to filter, move with Up and Down, change the advertised effort with Left and Right, and press Enter. **Esc** closes the menu. The line under the list describes the highlighted model, and **Text only** marks one without confirmed model-level screenshot support. An account that is not connected has one row that connects it.
 
 The choice takes effect on your next send and the task remembers the model used. A new chat starts with your last pick, or with an account that works. Switching providers starts a separate session in the same local checkout. `./run --models` lists the same identifiers and capabilities without sending a prompt. Mark checks the model and effort again before each turn.
 
@@ -73,13 +73,50 @@ Run `./run --chat` with a configured project, or press **Ctrl+N** in the project
 - Press **Ctrl+F**, type a word or command, and press **Enter** to search the saved conversation locally. Leave the field blank to page through older activity. **Quote in reply** adds a quoted excerpt of up to 2,000 characters for editing. Each page contains at most 24 results. **Esc** returns to the conversation. The live view keeps up to 600 recent entries or about 2 MiB. Search also reaches older stored entries. Large outputs are clipped to about 96 KiB per entry or less if a client supplies a shorter excerpt.
 - Conversations from the retired private-copy workflow remain available for inspection. Start a new local chat for new work. Old sessions and queued prompts never resume against the checkout. The previous working files remain in their original location.
 
+## Attach files and pictures
+
+Choose **+ → Attach files and images**, drag files into the composer, or paste a picture with **Ctrl+V**. You can also attach files in the goal editor. Remove an attachment from the draft before sending to leave it out. Uploading a file alone does not start a turn.
+
+Pictures appear as thumbnails in drafts, goal fields and messages. Click a thumbnail or a saved desktop or mobile comparison to open the image. Scroll, pinch or use **+** and **−** to zoom. Drag to pan. Double-click to toggle actual size and fit, or use **1** for actual size, **0** for fit and **Esc** to return. Press Backspace just after a filename to remove that attachment before sending.
+
+Mark copies the selection into its private local state, outside the checkout. Agents in that conversation can read the sent copies, including during follow-ups. They cannot change those copies. Changes to the original file after selection do not update a copy. Select it again to send a newer version. Stored copies can outlive the draft or conversation. Avoid uploading secrets.
+
+For ordinary messages Mark includes inline PNG previews when the client supports them. The original files remain available through local paths, including for large images, text-only clients and native Codex goal objectives. A model needs vision support to interpret an image directly. Tool availability and file format determine which other files it can inspect. To involve a specialist, ask the lead to share the attachment in the assignment. A running Codex agent that accepts direct input can also receive files through steering.
+
+## One prompt with a team
+
+Start a **new Codex chat** with **Ctrl+N** and pick your lead with **Ctrl+M**. Use **+** in the composer or put the commands at the start of your message. The menu only edits the draft. Press Enter once.
+
+```text
+/goal /team Make the settings dialog usable with a keyboard and on a phone.
+Have Astra Medium reproduce the focus bug and run regression tests.
+Ask Opus 5.6 High for an independent design review. Pass its findings to the tester.
+Fix the problems, verify both layouts and report the evidence and any gaps.
+```
+
+| Prefix | What you request |
+| --- | --- |
+| `/team` | Ask the lead to delegate testing to Astra Medium and design review to Opus 5.6 High. |
+| `@astra-medium` or `@opus` | Ask for just that specialist. |
+| `/team /views` or `@opus /views` | Also allow the reviewer to receive fresh desktop and mobile images of named catalog components from a trusted profile. |
+| `/goal` | Start a native Codex goal from this message. Combine it with a team prefix. Mark keeps working until the goal finishes, a blocker occurs or you stop it. Add a token limit only if desired, for example `/goal=250k`. |
+
+The lead chooses when to call each specialist, can relay their reports in both directions and integrates their answers. Select an agent in the sidebar to check actual assignments, results and failures. Mark flags missing specialist reports even when the lead says it finished. The lead can ask follow-ups during the same run. Stop the lead to stop the whole team. There is no call count limit. Testing and design can run in parallel, with one active assignment per role. A new successful assignment replaces the previous session for that role. The lead can keep asking follow-up questions in the latest session.
+
+The tester uses the lead's Astra version at Medium for Astra 6, 6.2 and 6.3, or Astra 6.2 Medium for another Codex lead. **Both specialists can inspect the live checkout, run commands and edit project files.** They share the project's permission settings and can read uncommitted changes. A review request asks Opus to give findings. To have Opus implement a change, assign it specific files and keep other agents off them. Git metadata stays protected and design approval stays with you.
+
+Mark starts a fresh Claude process for each Opus assignment. A follow-up includes the last three question and answer pairs for that reviewer. Ask for new views when the UI changes. `/views` authorizes Mark's own desktop and mobile captures of a catalog entry. It is independent of files and images you attach directly. Keep files stable during capture.
+
+Roles apply to this send or the saved goal. An ordinary follow-up needs its own prefix to authorize another specialist. Existing chats created before team support need a fresh chat for delegation. Mark checks accounts, models and efforts before delivery. A missing specialist returns an error to the lead. `./run --doctor` with a configured profile checks tool registration and reports specialist availability without inference.
+
 ## Goals
 
-Use **Ctrl+G** in a conversation. Put a verifiable outcome on the first line and up to 32 milestones on separate lines. Choose 1, 3, 5 or 8 turns per run and a total budget of 10k, 25k, 50k or 100k tokens. The editor saves drafts locally. **Save goal** creates a paused checkpoint. Start the conversation first if needed, then choose **Run goal**.
+Use **Ctrl+G** in a conversation. Put a verifiable outcome on the first line and each milestone on a separate line. **No turn limit** and **No token limit** are the defaults. Usage is still measured and a long run can consume your available subscription quota. Click either control to choose a limit. The editor saves drafts locally. **Save goal** creates a paused checkpoint. Start the conversation first if needed, then choose **Run goal**.
 
 - **Codex goal** asks the client to manage its own continuation. Mark verifies the saved thread, goal and budget before changing them. Replacing a finished native goal requires **Replace and run**. If the client lacks goal support, review the status before choosing **Use Mark checklist**.
-- A **Mark checklist** asks the selected provider for one step at a time. It records reports separately from your confirmation. Check the evidence, add your own with **Save checkpoint**, and decide when to **Mark complete**. **Earlier goals** shows previous checkpoints in the conversation.
-- **Pause goal** interrupts work. **Cancel…** asks for confirmation. Both leave files in place. After reopening, review the last checkpoint and choose **Resume goal** explicitly. A blocked step, denied permission, repeated failures or missing usage reports can stop continuation. The token budget uses provider reports, which can arrive late. Treat it as a stop condition, never a billing guarantee.
+- A **Mark checklist** asks the selected provider for one step at a time. Each step needs a verification report. A continuous checklist finishes once every step has evidence or your confirmation. Provider reports and your check marks stay separate. Add your own evidence with **Save checkpoint**. **Earlier goals** shows previous checkpoints in the conversation.
+- **Pause goal** interrupts work. **Cancel…** asks for confirmation. Both leave files in place. After reopening, review the last checkpoint and choose **Resume goal** explicitly. A blocked step, denied permission, provider error or exhausted subscription can stop work. An unidentified session needs one-turn confirmation.
+- **Continue without limits** removes the turn and token limits on an existing goal, including an exhausted one. Mark verifies the saved session and preserves usage. If you choose a token budget, missing usage can pause the run and late reports can overshoot the limit.
 
 ## Find project context
 
@@ -101,7 +138,7 @@ Mark applies account events as the clients emit them. It also checks each accoun
 
 The optional `./run --claude-status` reads [Claude Code status line JSON](https://code.claude.com/docs/en/statusline) from standard input. It records only the reported five-hour and weekly counters and reset times. Mark does not change your Claude settings. Account snapshots are machine-local in `$XDG_STATE_HOME/mark/usage.json`, shared by open projects. After changing accounts, refresh and check the timestamps.
 
-The context meter in the composer opens the current conversation’s own figures. It reports token totals, cached input, output, reasoning tokens where available, context use and observed compactions. Input includes cache reads and writes. Output includes reasoning. The context gauge reflects the most recent request. Output speed divides the latest reported output by the time the agent client spent on the turn, including tools and permission waits. The timer advances every second while the client is working. Before the first output count arrives, **char/s** measures visible text received per second. Exact counts and **tok/s** update when the provider supplies them. A provider can defer counts until the turn ends. Explicit visual review turns add to the conversation total and leave the parent’s context gauge intact. Mark leaves native subagent accounting to the provider’s aggregate. Activity predating this feature can have missing counters. A tilde can indicate estimated or stale context. Open the meter to see which applies.
+The context meter in the composer opens the current conversation’s own figures. It reports token totals, cached input, output, reasoning tokens where available, context use and observed compactions. Input includes cache reads and writes. Output includes reasoning. The context gauge reflects the most recent request. Output speed divides the latest reported output by the time the agent client spent on the turn, including tools and permission waits. The timer advances every second while the client is working. Before the first output count arrives, **char/s** measures visible text received per second. Exact counts and **tok/s** update when the provider supplies them. A provider can defer counts until the turn ends. Explicit visual review turns add to the conversation total and leave the parent’s context gauge intact. Mark leaves native subagent accounting to the provider’s aggregate. For separately launched specialists the meter shows **Lead tokens** and **Team delegates** independently. Their work counts toward the goal budget and leaves the lead's context gauge intact. Activity predating this feature can have missing counters. A tilde can indicate estimated or stale context. Open the meter to see which applies.
 
 **Automatic compaction is on.** Mark configures Codex to try after a turn reaches 80% of its effective context window. Codex can compact earlier or defer the summary. Claude Code and OpenCode use their own thresholds. The conversation menu also offers **Compact now** in an idle Codex or Claude session. One click starts the summary. Compaction may use your subscription. Messages and goals remain saved in Mark. **Ctrl+F** retrieves older details even after the client replaces them with a summary.
 
@@ -124,7 +161,7 @@ On the latest saved component revision, choose **Visual agent**. Local Chromium 
 ## Work on a component
 
 1. Select a component, choose a model and enter a brief. **Ctrl+Enter** or the send button records a baseline, then starts the agent in your project. For manual editing, choose **Save baseline** from the composer’s **+** menu, edit locally and click **Save revision**.
-2. **Resume** continues a saved session. **Review with Claude** opens a new session in the same folder. Three tasks can run at once by default. Share file ownership explicitly when working in parallel. Closing stops workers and preserves the conversation. Reopening never sends a request automatically.
+2. **Resume** continues a saved session. **Review with Claude** opens a new session in the same folder. Tasks can run together while memory is available. Share file ownership explicitly when working in parallel. Closing stops workers and preserves the conversation. Reopening never sends a request automatically.
 3. **Changes** compares a saved version with the baseline. This includes other people's local edits made during the same time. **Review** compares it with the preceding version in Chromium. Pin feedback on B or use **Attach view** to include the newest capture in the next turn. Reopen the pair to detach it.
 4. After reviewing the latest version, choose **Run checks…**. Mark runs focused checks followed by full checks on disposable snapshots. If the checkout changes, save and review a fresh revision. Checks never apply, revert or commit files. Preview and check directories are temporary and never serve as coding workspaces.
 
@@ -170,7 +207,7 @@ components_label = "Components"
 toggle = { path = "/controls#toggle", title = "Toggle" }
 
 [agents]
-max_workers = 3
+# max_workers = 3
 # ask_for_permissions = true
 codex_model = "gpt-6.2-astra"
 codex_effort = "high"
@@ -200,7 +237,7 @@ The optional TypeScript adapter reads literal item metadata from static imports 
 
 A profile can add `[references]` with a relative `path` and an `export` name for a literal TypeScript reference map. Provider labels and titles appear in the catalog and its filter. [Reference parsing](src/project/references.rs) supports a group, title overrides and shorthand rules. Mark reads the declarations locally without evaluating the module or fetching links.
 
-Adapt the model IDs, instructions and validation commands to your project. `max_workers` accepts 1 through 3. Each command is an argument array. Mark expands `{slug}` and sets `MARK_COMPONENT`. Both check lists must be nonempty to enable Run checks. Checks run without external network access, with a 30-minute timeout per command. With `pnpm = true` Mark copies the local package store and installs dependencies offline with a frozen lockfile and lifecycle scripts disabled. Make sure your store already has all required packages, including those used by nested installations. Dry runs use disposable copies of current local files.
+Adapt the model IDs, instructions and validation commands to your project. Leave `max_workers` unset or set it to zero for no fixed worker cap. A positive value limits simultaneous jobs, including the lead and specialists. With one spare slot, specialists run in sequence. Each command is an argument array. Mark expands `{slug}` and sets `MARK_COMPONENT`. Both check lists must be nonempty to enable Run checks. Checks run without external network access, with a 30-minute timeout per command. With `pnpm = true` Mark copies the local package store and installs dependencies offline with a frozen lockfile and lifecycle scripts disabled. Make sure your store already has all required packages, including those used by nested installations. Dry runs use disposable copies of current local files.
 
 ```sh
 ./run --list
@@ -290,6 +327,8 @@ MARK_TEST_REVIEW=1 ./run --demo --ui-smoke
 ```
 
 The full suite needs Python 3, Git, Bubblewrap, the browser runtime, local sockets and a working graphics backend. Tests use disposable Git repositories and offline peers for the three provider protocols. When standalone clients and Linux namespaces are available, the [OpenCode check](src/harness/opencode/offline.rs) verifies configuration and empty session resume. [Codex](tools/verification/codex-native.py) and [Claude Code](tools/verification/claude-native.py) tests run the installed clients against scripted model responses on isolated loopback. The test checkout, home and client history are disposable. No login, external API or paid inference is involved. Run `cargo test --locked installed_ -- --nocapture` to see whether client checks ran or were skipped. The [protocol matrix](docs/codex-local.md) records the tested versions and limitations. Run the [release benchmarks](docs/performance.md) separately on an idle machine for meaningful timings.
+
+The [team workflow](src/worker/tests/delegation.rs) exercises a single submission, concurrent and sequential work, report exchange, account changes, cancellation, recovery and [real Chromium captures](src/worker/tests/delegation/visual.rs). The [installed Codex test](src/harness/delegation/offline.rs) runs Astra code mode with scripted responses and two offline child processes. The [installed Claude test](src/harness/claude/offline.rs) checks text-only and image reviews with a local test endpoint.
 
 The [end-to-end fixture](src/worker/tests/local.rs) exercises goals, two children and a nested failure, approvals, steering, interruption, recovery, Git undo and real Chromium on a dirty checkout. Other fixtures cover SQLite upgrades, account changes, stale notifications, malformed streams, interrupted writes, denial, compaction, process cleanup and restoring drafts across projects. The interface suite renders fixture states in `target/gallery`. Inspect both normal and narrow sizes.
 

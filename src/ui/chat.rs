@@ -148,7 +148,7 @@ initial="signal"
         .unwrap();
     cx.update_window(handle.into(), |_, window, cx| {
         // A starter fills the empty field. It never sends anything.
-        menu_pick("compose-menu", 4, window, cx);
+        menu_pick("compose-menu", 5, window, cx);
     })
     .unwrap();
     cx.run_until_parked();

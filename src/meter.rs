@@ -11,6 +11,11 @@ pub struct Metrics {
     pub turns: u64,
     pub total: Usage,
     pub last: Usage,
+    /// Separate provider sessions are not included in the lead's counters.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delegated: Option<Box<Usage>>,
+    #[serde(skip)]
+    pub(crate) last_delegated: Option<u64>,
     pub elapsed_ms: u64,
     pub first_text_ms: Option<u64>,
     /// Unicode scalar values actually received as main assistant text.
@@ -28,6 +33,7 @@ pub struct Metrics {
 pub struct Clock {
     pub(crate) started: Instant,
     before: Usage,
+    before_delegated: Option<Box<Usage>>,
     independent: bool,
 }
 impl Metrics {
@@ -37,6 +43,7 @@ impl Metrics {
         self.first_text_ms = None;
         self.visible_chars = 0;
         self.last = Usage::default();
+        self.last_delegated = None;
         self.review_cursor = None;
         self.context_stale = resume && self.total.context_used.is_some();
         if !resume {
@@ -48,6 +55,7 @@ impl Metrics {
         Clock {
             started: Instant::now(),
             before: self.total.clone(),
+            before_delegated: self.delegated.clone(),
             independent: false,
         }
     }
@@ -61,6 +69,20 @@ impl Metrics {
         clock.independent = true;
         clock
     }
+    pub(crate) fn report_delegates(&mut self, clock: &Clock, snapshot: &Usage) {
+        let mut total = clock.before_delegated.clone().unwrap_or_default();
+        total.add_spend(snapshot);
+        self.delegated = Some(total);
+        self.last_delegated = snapshot.total;
+    }
+
+    pub(crate) fn step_spend(&self) -> Option<u64> {
+        match (self.last.total, self.last_delegated) {
+            (Some(main), Some(team)) => Some(main.saturating_add(team)),
+            (main, other) => main.or(other),
+        }
+    }
+
     pub fn tick(&mut self, clock: &Clock) {
         self.elapsed_ms = clock.started.elapsed().as_millis() as u64;
     }

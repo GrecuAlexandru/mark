@@ -390,6 +390,7 @@ async fn stop_on_close_keeps_partial_files_and_never_redispatches() -> Result<()
 async fn five_local_tasks_share_one_checkout_obey_limit_and_dont_restart_after_close() -> Result<()>
 {
     let mut f = Fixture::new()?;
+    f.project.profile.as_mut().unwrap().agents.max_workers = 3;
     for n in 1..5 {
         let mut item = f.project.items[0].clone();
         item.slug = format!("item-{n}");
@@ -1277,6 +1278,7 @@ async fn old_private_session_cannot_resume_or_write_into_local_project() -> Resu
     Ok(())
 }
 
+mod delegation;
 mod local;
 mod shutdown;
 
@@ -1316,5 +1318,36 @@ async fn rejected_input_survives_new_typing_and_quit_until_the_editor_has_merged
         );
         assert!(!worker.engine.as_ref().unwrap().working());
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn default_profile_can_run_more_than_three_local_workers() -> Result<()> {
+    let mut f = Fixture::new()?;
+    for n in 1..5 {
+        let mut item = f.project.items[0].clone();
+        item.slug = format!("item-{n}");
+        f.project.items.push(item);
+    }
+    let (mut worker, tx, rx) = f.start()?;
+    tokio::join!(worker.run(), async {
+        for i in 0..5 {
+            tx.send(Request::Flow(
+                i,
+                Action::Create(Provider::Codex, "Try keyboard".into()),
+            ))
+            .unwrap();
+        }
+        let mut waiting = HashSet::new();
+        while waiting.len() < 5 {
+            if let Event::Flow(i, p) = next(&rx).await {
+                assert_ne!(p.phase, Phase::Failed, "{p:?}");
+                if p.approval.is_some() {
+                    waiting.insert(i);
+                }
+            }
+        }
+        tx.send(Request::Quit).unwrap();
+    });
     Ok(())
 }

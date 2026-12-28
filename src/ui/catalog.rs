@@ -160,7 +160,7 @@ impl Desk {
                 if self.agents.reply.read(cx).value().is_empty() {
                     self.agents
                         .reply
-                        .update(cx, |s, cx| s.set_value(value, window, cx));
+                        .update(cx, |s, cx| s.set_value(uploads::content(value), window, cx));
                 }
             } else {
                 self.agents.unsent.entry(i).or_insert(value);

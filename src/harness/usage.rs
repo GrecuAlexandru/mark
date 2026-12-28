@@ -26,6 +26,25 @@ pub struct Usage {
     pub cumulative: bool,
 }
 
+impl Usage {
+    /// Combine independent ledgers. Context, estimate flags, and cumulative
+    /// cursors have meaning only within their original provider session.
+    pub(crate) fn add_spend(&mut self, other: &Self) {
+        fn add(field: &mut Option<u64>, value: Option<u64>) {
+            if let Some(n) = value {
+                *field = Some(field.unwrap_or_default().saturating_add(n));
+            }
+        }
+        add(&mut self.input, other.input);
+        add(&mut self.output, other.output);
+        add(&mut self.cached_input, other.cached_input);
+        add(&mut self.cache_write, other.cache_write);
+        add(&mut self.reasoning_output, other.reasoning_output);
+        add(&mut self.total, other.total);
+        add(&mut self.compactions, other.compactions);
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Limit {
     pub provider: Provider,

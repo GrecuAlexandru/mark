@@ -35,10 +35,13 @@ impl Snapshot {
                 .filter(|s| !s.trim().is_empty() && s.chars().count() <= 4000)
                 .context("Invalid saved Codex goal objective")?
                 .into(),
-            budget: goal["tokenBudget"]
-                .as_u64()
-                .filter(|n| (1..=i64::MAX as u64).contains(n))
-                .context("Could not verify the saved Codex goal budget")?,
+            budget: match goal.get("tokenBudget") {
+                Some(Value::Null) => 0,
+                value => value
+                    .and_then(Value::as_u64)
+                    .filter(|n| (1..=i64::MAX as u64).contains(n))
+                    .context("Could not verify the saved Codex goal budget")?,
+            },
             tokens: goal["tokensUsed"]
                 .as_u64()
                 .context("Missing Codex goal usage")?,
@@ -75,7 +78,14 @@ impl Snapshot {
 
     pub(super) fn verify(&self, t: &Turn) -> Result<()> {
         ensure!(
-            self.matches(t.options.expected_goal.as_ref()),
+            self.matches(t.options.expected_goal.as_ref())
+                || (t.options.previous_budget == Some(self.budget)
+                    && t.options
+                        .expected_goal
+                        .as_ref()
+                        .is_some_and(|(objective, budget)| {
+                            *budget == 0 && self.objective == objective.trim()
+                        })),
             "The saved Codex goal or its budget differs from this conversation. Check the original session before continuing."
         );
         self.verify_version(t)
@@ -91,13 +101,36 @@ impl Snapshot {
         self.same_goal(next) && next.tokens >= self.tokens && next.seconds >= self.seconds
     }
 
+    pub(super) fn confirms_activation(&self, next: &Self, operation: &NativeOperation) -> bool {
+        if self.verifies_update(next) {
+            return true;
+        }
+        matches!(
+            operation,
+            NativeOperation::Goal {
+                token_budget: 0,
+                ..
+            }
+        ) && next.budget == 0
+            && self.objective == next.objective
+            && self.created_at == next.created_at
+            && next.tokens >= self.tokens
+            && next.seconds >= self.seconds
+            && self
+                .updated_at
+                .is_none_or(|old| next.updated_at.is_some_and(|new| new >= old))
+    }
+
     pub(super) fn emit(&self, emit: Sink<'_>) {
-        emit(Signal::GoalVersion(GoalVersion {
-            tokens: self.tokens,
-            seconds: self.seconds,
-            created: self.created_at,
-            updated: self.updated_at,
-        }));
+        emit(Signal::GoalVersion(
+            GoalVersion {
+                tokens: self.tokens,
+                seconds: self.seconds,
+                created: self.created_at,
+                updated: self.updated_at,
+            },
+            self.budget,
+        ));
         emit(Signal::Goal {
             status: self.status.clone(),
             tokens: self.tokens,
@@ -182,7 +215,8 @@ pub(super) async fn reconcile(
             token_budget,
             ..
         } => ensure!(
-            previous.objective == objective.trim() && previous.budget == *token_budget,
+            previous.objective == objective.trim()
+                && (*token_budget == 0 || previous.budget == *token_budget),
             "The requested Codex goal does not match the saved objective and budget."
         ),
         _ => {}
@@ -206,7 +240,7 @@ pub(super) async fn reconcile(
     if !matches!(op, Goal { .. }) || previous.status == "paused" {
         previous.emit(emit);
     }
-    if matches!(op, Goal { .. }) {
+    if matches!(op, Goal { token_budget, .. } if *token_budget != 0) {
         ensure!(
             previous.tokens.saturating_add(t.options.goal_reserve) < previous.budget
                 && previous.status != "budgetLimited",
@@ -284,6 +318,7 @@ pub(super) struct Goal<'a> {
     empty: bool,
     last_total: u64,
     prior_reserve: u64,
+    delegates: u64,
     reported_reserve: u64,
     final_turn: Option<FinalTurn>,
     pause_deferred: bool,
@@ -310,6 +345,7 @@ impl<'a> Goal<'a> {
             empty: false,
             last_total: 0,
             prior_reserve: t.options.goal_reserve,
+            delegates: 0,
             reported_reserve: t.options.goal_reserve,
             final_turn: None,
             pause_deferred: false,
@@ -365,12 +401,28 @@ impl<'a> Goal<'a> {
     // starts. Pausing an existing goal does not interrupt that turn.
     pub(super) fn begin(&mut self, feed: &Feed<'_>) -> Result<bool> {
         ensure!(
-            self.active() && self.turns < self.max_turns,
+            self.active() && (self.max_turns == 0 || self.turns < self.max_turns),
             "Codex exceeded the authorized goal turns."
         );
-        self.turns += 1;
+        self.turns = self.turns.saturating_add(1);
         (feed.emit)(Signal::GoalTurn);
         if self.turns == self.max_turns {
+            self.finalize_after_turn()?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    pub(super) fn budgeted(&self) -> bool {
+        self.budget != 0
+    }
+
+    pub(super) fn limit_to_one(&mut self) {
+        self.max_turns = 1;
+    }
+
+    pub(super) fn finalize_after_turn(&mut self) -> Result<()> {
+        if self.final_turn.is_none() {
             self.final_turn = Some(FinalTurn {
                 native_start: self
                     .snapshot
@@ -382,9 +434,8 @@ impl<'a> Goal<'a> {
                 previous_total: self.last_total,
                 finished: false,
             });
-            return Ok(true);
         }
-        Ok(false)
+        Ok(())
     }
 
     // Codex stops charging a paused goal, even if its final turn is still
@@ -441,22 +492,29 @@ impl<'a> Goal<'a> {
         Ok(())
     }
 
+    // External clients do not contribute to Codex's native goal counter.
+    // Charge uncached input and output exactly once across snapshot corrections.
+    pub(super) fn delegates(&mut self, spend: u64, emit: Sink<'_>) -> Result<()> {
+        self.delegates = spend;
+        self.check_budget(emit)
+    }
+
     fn check_budget(&mut self, emit: Sink<'_>) -> Result<()> {
         let snapshot = self
             .snapshot
             .as_ref()
             .context("Missing active Codex goal")?;
+        let mut reserve = self.prior_reserve.saturating_add(self.delegates);
         if let Some(turn) = &self.final_turn {
             let covered = snapshot.tokens.saturating_sub(turn.native_start);
-            let reserve = self
-                .prior_reserve
-                .saturating_add(turn.measured.saturating_sub(covered));
-            if reserve != self.reported_reserve {
-                self.reported_reserve = reserve;
-                emit(Signal::GoalReserve(reserve));
-            }
+            reserve = reserve.saturating_add(turn.measured.saturating_sub(covered));
+        }
+        if reserve != self.reported_reserve {
+            self.reported_reserve = reserve;
+            emit(Signal::GoalReserve(reserve));
         }
         if (snapshot.status == "active" || snapshot.status == "paused" && self.final_turn.is_some())
+            && self.budgeted()
             && snapshot.tokens.saturating_add(self.reported_reserve) >= self.budget
         {
             self.finish_turn(emit);
@@ -478,6 +536,9 @@ impl<'a> Goal<'a> {
 
     pub(super) fn check_progress(&mut self, feed: &mut Feed<'_>) -> Result<()> {
         self.finish_turn(feed.emit);
+        if !feed.measure_progress {
+            return Ok(());
+        }
         let progress = feed.progress.take().map(|hasher| hasher.finalize());
         if self.active() && !self.pause_requested {
             ensure!(

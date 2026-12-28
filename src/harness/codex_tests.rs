@@ -1426,7 +1426,7 @@ reply("thread/goal/get",goal=dict(saved,{change}))
             );
             assert!(!events.iter().any(|e| matches!(
                 e,
-                Signal::Session(_) | Signal::Goal { .. } | Signal::GoalVersion(_)
+                Signal::Session(_) | Signal::Goal { .. } | Signal::GoalVersion(..)
             )));
         }
     }
@@ -2420,4 +2420,119 @@ fn unknown_provider_failures_never_echo_transport_bodies() {
         let error = provider_error(&error);
         assert!(!format!("{error:#}").contains("HIDDEN"));
     }
+}
+
+#[tokio::test]
+async fn removing_a_saved_budget_verifies_identity_and_recovers_either_side_of_a_lost_reply() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut turn = linked_goal(
+        &dir,
+        NativeOperation::Goal {
+            objective: "Run the checks".into(),
+            token_budget: 0,
+            max_turns: 0,
+        },
+    );
+    turn.options.goal_reserve = 3000;
+    for (uncertain, saved) in [(false, "2500"), (true, "2500"), (true, "None")] {
+        if uncertain {
+            turn.options.previous_budget = Some(2500);
+            turn.options.expected_goal = Some(("Run the checks".into(), 0));
+        }
+        let body = format!(
+            r#"
+previous=dict(goal("budgetLimited" if {saved} else "paused",3000),createdAt=5,tokenBudget={saved})
+reply("thread/goal/get",goal=previous)
+resume()
+reply("thread/goal/get",goal=previous)
+r=expect("thread/goal/set")
+assert r["params"]==dict(threadId="main",origin="user",status="active",tokenBudget=None),r
+active=dict(previous,status="active",tokenBudget=None)
+send(id=r["id"],result=dict(goal=active))
+begin("main","first")
+event("thread/goal/updated",goal=dict(active,status="complete",tokensUsed=600000))
+finish()
+"#
+        );
+        let (result, events) = wire(&turn, &body, true, |_, _| {}).await;
+        result.unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Signal::Goal{status,tokens:600000,..} if status=="complete"))
+        );
+    }
+    for saved in [
+        "dict(goal('paused'),tokenBudget=1)",
+        "goal('paused', objective='Foreign')",
+        "dict(goal('paused'),tokenBudget=0)",
+        "{k:v for k,v in goal('paused').items() if k != 'tokenBudget'}",
+    ] {
+        let body = format!("reply('thread/goal/get',goal={saved})\n");
+        let (result, events) = wire(&turn, &body, true, |_, _| {}).await;
+        assert!(result.unwrap_err().to_string().contains("budget"));
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, Signal::GoalTurn | Signal::BeforeSend(_)))
+        );
+    }
+}
+
+#[tokio::test]
+async fn live_steering_publishes_files_and_images_for_the_root_and_direct_child() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let state = tempfile::tempdir()?;
+    let scope = crate::uploads::Scope::in_root(state.path(), "project", "slug", "conversation")?;
+    let picture = dir.path().join("logo.jpg");
+    image::RgbImage::new(4, 4).save(&picture)?;
+    let notes = dir.path().join("brief.txt");
+    fs::write(&notes, "owner brief")?;
+    let refs = scope.stage(&[picture, notes])?;
+    let mut turn = fixture_turn(&dir, NativeOperation::Message);
+    turn.options.uploads = Some(std::sync::Arc::new(scope.clone()));
+    let prelude = HELLO
+        .split_once("reply(\"thread/start\"")
+        .unwrap()
+        .0
+        .replace(
+            "dict(model=\"example\",",
+            "dict(model=\"example\",inputModalities=['image'],",
+        );
+    let (result, _) = exchange(
+        &turn,
+        &prelude,
+        r#"
+resume()
+reply("turn/start",turn=dict(id="first"))
+child("direct","two",direct=True)
+item("completed","go","agentMessage",text="Ready")
+for who,tid in [("main","first"),("direct","two")]:
+    r=expect("turn/steer")
+    p=r["params"]
+    assert p["threadId"]==who and p["expectedTurnId"]==tid
+    text,image=p["input"]
+    assert "brief.txt" in text["text"] and "logo.jpg" in text["text"]
+    assert image["url"].startswith("data:image/png;base64,iVBORw")
+    send(id=r["id"],result=dict(turnId=tid))
+finish("direct","two")
+finish()
+"#,
+        true,
+        |s, tx| {
+            if matches!(s, Signal::Text(text) if text=="Ready") {
+                tx.send(Control::Steer(refs.clone())).unwrap();
+                tx.send(Control::Child {
+                    thread: "direct".into(),
+                    turn: "two".into(),
+                    text: Some(refs.clone()),
+                })
+                .unwrap();
+            }
+        },
+    )
+    .await;
+    result?;
+    assert_eq!(scope.published(&refs)?.len(), 2);
+    Ok(())
 }

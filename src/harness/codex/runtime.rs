@@ -3,6 +3,11 @@
 use super::*;
 use tokio::time::Instant;
 
+enum Input {
+    Lead(Value),
+    Team(delegation::Change),
+}
+
 enum Pending {
     Steer { thread: String, turn: String },
     Interrupt { thread: String, turn: String },
@@ -12,6 +17,7 @@ enum Pending {
 
 pub(super) struct Runtime<'a> {
     feed: Feed<'a>,
+    team: delegation::Team<'a>,
     request: &'a Turn,
     turn: String,
     last_turn: Option<String>,
@@ -30,9 +36,11 @@ impl<'a> Runtime<'a> {
         t: &'a Turn,
         emit: Sink<'a>,
         saved: Option<goals::Snapshot>,
+        approvals: &'a delegation::Permissions<'a>,
     ) -> Self {
         Self {
             feed: Feed::new(thread, emit, t),
+            team: delegation::Team::new(approvals),
             request: t,
             turn: String::new(),
             last_turn: None,
@@ -95,12 +103,29 @@ impl<'a> Runtime<'a> {
             self.status("No active turn. Steering was not delivered.");
             return Ok(());
         }
+        let mut input = vec![json!({"type":"text","text":text,"text_elements":[]})];
+        if let Some(scope) = &self.request.options.uploads
+            && crate::uploads::referenced(&text)
+        {
+            let paths = match scope.publish(&text) {
+                Ok(paths) => paths,
+                Err(error) => {
+                    self.status(format!(
+                        "Attachment unavailable. Steering was not delivered. {error:#}"
+                    ));
+                    return Ok(());
+                }
+            };
+            for png in attachments::previews(&paths, pipe.vision, self.feed.emit).await {
+                input.push(json!({"type":"image","url":format!("data:image/png;base64,{png}")}));
+            }
+        }
         self.send(
             pipe,
             "turn/steer",
             json!({"threadId":thread,"expectedTurnId":turn,
             "clientUserMessageId":Uuid::new_v4().to_string(),
-            "input":[{"type":"text","text":text,"text_elements":[]}]}),
+            "input":input}),
             Pending::Steer { thread, turn },
         )
         .await
@@ -109,7 +134,15 @@ impl<'a> Runtime<'a> {
     async fn control(&mut self, pipe: &mut Pipe, control: Option<Control>) -> Result<()> {
         match control {
             Some(Control::Decide(key, allow)) => {
-                if let Some(ticket) = self.feed.pending.resolve(&key, self.feed.emit) {
+                if self.team.decide(&key, allow) {
+                    if !allow {
+                        (self.feed.emit)(Signal::Denied);
+                        ensure!(
+                            self.goal.is_none(),
+                            "Specialist permission denied. Check the goal before resuming."
+                        );
+                    }
+                } else if let Some(ticket) = self.feed.pending.resolve(&key, self.feed.emit) {
                     if !allow {
                         (self.feed.emit)(Signal::Denied);
                     }
@@ -131,6 +164,9 @@ impl<'a> Runtime<'a> {
             }
             Some(Control::Steer(_)) => self.status("Steering is unavailable for this action."),
             Some(Control::Child { thread, turn, text }) => {
+                if self.team.control(&thread, &turn, text.as_deref()) {
+                    return Ok(());
+                }
                 let target = self.feed.children.get(&thread);
                 if target
                     .is_none_or(|a| a.turn.as_deref() != Some(&turn) || text.is_some() && !a.direct)
@@ -216,6 +252,10 @@ impl<'a> Runtime<'a> {
             }
             bail!("Codex did not complete the turn. Check the local files before resuming.");
         }
+        ensure!(
+            !self.team.busy(),
+            "The lead ended with a specialist still running. Check the partial work before resuming."
+        );
         if matches!(self.request.options.operation, NativeOperation::Compact) {
             ensure!(
                 self.feed.compacted,
@@ -247,9 +287,9 @@ impl<'a> Runtime<'a> {
             {
                 let next = goals::Snapshot::read(&result["goal"], feed.root)?;
                 ensure!(
-                    self.saved
-                        .as_ref()
-                        .is_some_and(|s| s.verifies_update(&next)),
+                    self.saved.as_ref().is_some_and(
+                        |s| s.confirms_activation(&next, &self.request.options.operation)
+                    ),
                     "Codex changed the saved goal or reset its usage. Check the original session."
                 );
             }
@@ -330,6 +370,26 @@ impl<'a> Runtime<'a> {
         };
         let p = &msg["params"];
         if let Some(id) = msg.get("id") {
+            if method == "item/tool/call" {
+                if let Some(reply) = self.team.request(
+                    self.request,
+                    pipe.account.as_deref(),
+                    delegation::Callback {
+                        root: self.feed.root,
+                        turn: &self.turn,
+                        rpc: id,
+                        params: p,
+                        completed: self.feed.completed.contains(&item_key(
+                            self.feed.root,
+                            &self.turn,
+                            string(&p["callId"]),
+                        )),
+                    },
+                )? {
+                    pipe.send(reply).await?;
+                }
+                return Ok(());
+            }
             let handled = self
                 .feed
                 .request(pipe, method, p, id, &self.request.cwd, &self.turn)
@@ -344,6 +404,16 @@ impl<'a> Runtime<'a> {
             return Ok(());
         }
         let root = self.feed.root;
+        if self.team.busy() && p["threadId"] == root {
+            if method == "serverRequest/resolved" {
+                self.team.withdraw(&p["requestId"], true);
+            } else if method == "item/completed"
+                && p["turnId"] == self.turn
+                && p["item"]["type"] == "dynamicToolCall"
+            {
+                self.team.withdraw(&p["item"]["id"], false);
+            }
+        }
         match method {
             "item/started" | "item/completed"
                 if self.request.options.read_only
@@ -477,21 +547,78 @@ impl<'a> Runtime<'a> {
         }
     }
 
+    // Give Stop and explicit decisions priority, while letting the lead
+    // and specialists make progress even during large command output.
+    async fn read(&mut self, pipe: &mut Pipe, waiting: bool) -> Result<Input> {
+        tokio::select! {
+            msg = pipe.read_event(waiting) => msg.map(Input::Lead),
+            update = self.team.next(), if self.team.busy() => update.map(Input::Team),
+        }
+    }
+
+    async fn specialist(&mut self, pipe: &mut Pipe, update: delegation::Change) -> Result<()> {
+        if self.team.missing_usage
+            && let Some(goal) = &mut self.goal
+            && goal.active()
+            && goal.budgeted()
+            && !goal.pause_requested
+        {
+            // Let the lead integrate this answer, but stop a budgeted run
+            // if we can no longer account for the configured limit.
+            goal.finalize_after_turn()?;
+            goal.pause_requested = true;
+            self.send(
+                pipe,
+                "thread/goal/set",
+                goals::pause(self.feed.root),
+                Pending::Pause,
+            )
+            .await?;
+            self.status("Missing specialist usage · pausing after this turn");
+        }
+        match update {
+            delegation::Change::Denied => ensure!(
+                self.goal.is_none(),
+                "Specialist permission declined. Check the goal before resuming."
+            ),
+            delegation::Change::Report(reply) => pipe.send(reply).await?,
+            delegation::Change::Usage(spend) => {
+                if let Some(goal) = &mut self.goal {
+                    goal.delegates(spend, self.feed.emit)?;
+                }
+            }
+            delegation::Change::Continue => {}
+        }
+        Ok(())
+    }
+
     pub(super) async fn drive(
         &mut self,
         pipe: &mut Pipe,
         controls: &mut Controls,
         request: Value,
     ) -> Result<()> {
+        // The engine limits unverified resumes before dispatch. Only a
+        // brand-new goal learns its owner for the first time at this point.
+        if self.request.session.is_none()
+            && pipe.account.is_none()
+            && self.request.options.dispatch_id.is_some()
+            && let Some(goal) = &mut self.goal
+        {
+            goal.limit_to_one();
+        }
         pipe.send(request).await?;
         while !self.done() {
-            let waiting = !self.feed.pending.pending.is_empty();
+            let waiting = !self.feed.pending.pending.is_empty() || self.team.busy();
             tokio::select! {
                 biased;
                 control = controls.recv() => self.control(pipe, control).await?,
                 _ = tokio::time::sleep_until(self.deadline), if self.turn.is_empty() && !waiting =>
                     bail!("Codex did not confirm the operation. Verify the conversation before resuming."),
-                msg = pipe.read_event(waiting) => self.event(pipe, msg?).await?,
+                input = self.read(pipe, waiting) => match input? {
+                    Input::Lead(msg) => self.event(pipe, msg).await?,
+                    Input::Team(change) => self.specialist(pipe, change).await?,
+                },
             }
         }
         if self
@@ -509,6 +636,7 @@ impl<'a> Runtime<'a> {
     pub(super) async fn finish(&mut self, pipe: &mut Pipe, interrupted: bool) {
         // No ticket can still be answered after the reader exits. Dismiss
         // them together before attempting bounded provider cleanup.
+        self.team.interrupt();
         self.feed.pending.cancel(|_| true, self.feed.emit);
         if let Some(goal) = &mut self.goal {
             goal.finish_turn(self.feed.emit);
@@ -545,6 +673,15 @@ impl<'a> Runtime<'a> {
             }
         })
         .await;
+        let spend = self.team.shutdown().await;
+        if let Some(goal) = &mut self.goal {
+            // Persist reports already queued when Stop won the select.
+            // There is no further turn to interrupt on budget exhaustion.
+            let _ = goal.delegates(spend, self.feed.emit);
+        }
+        if !interrupted && let Some(access) = &self.request.options.delegation {
+            self.team.check_reports(access);
+        }
         self.feed.finish_children(interrupted);
     }
 }

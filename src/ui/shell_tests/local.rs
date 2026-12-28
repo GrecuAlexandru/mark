@@ -162,16 +162,18 @@ fn gallery_local_goals_need_explicit_authorization() {
         });
         stage.local_shot("34-goal-editor", &["goal-mode", "save-goal"]);
         stage.act(|w, cx| w.click("goal-mode", cx));
+        stage.act(|w, cx| w.press("escape", cx));
+        stage.act(|w, cx| w.click("open-goal", cx));
         assert!(stage.commands().is_empty());
         stage.act(|w, cx| w.click("save-goal", cx));
         assert!(
             matches!(stage.one_action(), Action::Goal(None, Edit::Create {
-            outline, max_turns: 3, token_budget: 50_000, native: false
+            outline, max_turns: 1, token_budget: 10_000, native: false
         }) if outline == OUTLINE)
         );
 
         let mut goal =
-            Goal::new("studio".into(), "focus".into(), OUTLINE, 3, 50_000, false).unwrap();
+            Goal::new("studio".into(), "focus".into(), OUTLINE, 1, 10_000, false).unwrap();
         let mut panel = stage.finished();
         panel.goal = Some(Box::new(goal.clone()));
         stage.send(chat, panel.clone());
@@ -214,7 +216,10 @@ fn gallery_local_goals_need_explicit_authorization() {
             w.click(field.path().last().unwrap().clone(), cx);
         });
         stage.paste(EVIDENCE);
-        stage.local_shot("35-goal-checkpoint", &["run-goal", "goal-evidence"]);
+        stage.local_shot(
+            "35-goal-checkpoint",
+            &["run-goal", "unlimit-goal", "goal-evidence"],
+        );
         stage.act(|w, cx| w.click("goal-evidence", cx));
         assert!(matches!(stage.goal_edit(&goal), Edit::Evidence(text) if text == EVIDENCE));
         goal.evidence.push(EVIDENCE.into());
@@ -875,7 +880,10 @@ fn gallery_goal_drafts_survive_reopen_and_history_is_read_only() {
         let chat = stage.chat;
         stage.act(|w, cx| w.press("ctrl-g", cx));
         stage.paste(PLAN);
-        stage.act(|w, cx| w.click("goal-turns", cx));
+        stage.local_shot(
+            "62-continuous-editor",
+            &["goal-turns", "goal-budget", "save-goal"],
+        );
         let raw = stage
             .sent()
             .into_iter()
@@ -892,9 +900,9 @@ fn gallery_goal_drafts_survive_reopen_and_history_is_read_only() {
         stage.act(|w, cx| w.click("open-goal", cx));
         stage.act(|w, cx| w.click("save-goal", cx));
         assert!(
-            matches!(stage.one_action(),Action::Goal(None,Edit::Create{outline,max_turns:3,..}) if outline==PLAN)
+            matches!(stage.one_action(),Action::Goal(None,Edit::Create{outline,max_turns:0,token_budget:0,native:true}) if outline==PLAN)
         );
-        let goal = Goal::new("studio".into(), "task".into(), PLAN, 3, 25000, true).unwrap();
+        let goal = Goal::new("studio".into(), "task".into(), PLAN, 0, 0, true).unwrap();
         let mut panel = stage.finished();
         panel.goal = Some(Box::new(goal));
         stage.send(chat, panel);
@@ -987,4 +995,252 @@ fn gallery_local_coding_indicator_matches_the_trusted_permission_policy() {
         });
         assert!(stage.commands().is_empty());
     }
+}
+
+fn paste_image(stage: &mut Stage) {
+    // A real design sheet makes both the small thumbnail and the enlarged
+    // image distinguishable from a placeholder in the gallery.
+    let image = gpui::Image::from_bytes(
+        gpui::ImageFormat::Png,
+        include_bytes!("../../../assets/mark-variants/preview.png").to_vec(),
+    );
+    stage.act(|w, cx| {
+        cx.write_to_clipboard(ClipboardItem::new_image(&image));
+        w.press("ctrl-v", cx);
+    });
+}
+
+#[::core::prelude::v1::test]
+fn gallery_attachments_preserve_the_draft_until_submit() {
+    for (width, height) in SIZES {
+        let mut stage = Stage::ready(width, height);
+        stage.act(|w, cx| w.press("ctrl-l", cx));
+        stage.paste("@opus Review the menu.");
+        paste_image(&mut stage);
+        let text = stage.reply_text();
+        assert!(
+            text.starts_with("@opus Review the menu. /tmp/mark-uploads/"),
+            "{text}"
+        );
+        assert!(text.ends_with("/clipboard.png "));
+        assert_eq!(crate::uploads::count(&text), 1);
+        assert_eq!(
+            uploads::display(&text),
+            "@opus Review the menu. [clipboard.png] "
+        );
+        stage.cx.update(|cx| {
+            let tokens = stage.desk.read(cx).agents.reply.read(cx).tokens();
+            assert_eq!(tokens.len(), 1);
+            assert_eq!(tokens[0].token().label().as_ref(), "clipboard.png");
+        });
+        assert!(stage.commands().is_empty());
+        stage.local_shot(
+            "64-attachments",
+            &[
+                "attachment-status",
+                "picture-thumb",
+                "opus-access",
+                "composer",
+                "resume-agent",
+            ],
+        );
+        stage.act(|w, cx| w.press("ctrl-z", cx));
+        assert_eq!(stage.reply_text(), "@opus Review the menu.");
+        assert!(!stage.has("picture-thumb"));
+        stage.act(|w, cx| w.press("ctrl-g", cx));
+        stage.paste("Compare the supplied design");
+        paste_image(&mut stage);
+        stage.local_shot(
+            "65-goal-attachments",
+            &[
+                "attach-goal",
+                "save-goal",
+                "attachment-status",
+                "picture-thumb",
+            ],
+        );
+        stage.act(|w, cx| w.click("save-goal", cx));
+        assert!(
+            matches!(stage.one_action(),Action::Goal(None,Edit::Create{outline,..}) if outline.starts_with("Compare the supplied design /tmp/mark-uploads/"))
+        );
+    }
+}
+
+#[::core::prelude::v1::test]
+fn gallery_attachments_open_pictures_before_and_after_sending() {
+    for (width, height) in SIZES {
+        let mut stage = Stage::ready(width, height);
+        stage.act(|w, cx| w.press("ctrl-l", cx));
+        stage.paste("Compare the mark variants.");
+        paste_image(&mut stage);
+        let draft = stage.reply_text();
+        stage.act(|w, cx| w.click("picture-thumb", cx));
+        stage.local_shot(
+            "66-picture-viewer",
+            &[
+                "picture-viewer",
+                "picture-in",
+                "picture-fit",
+                "picture-close",
+            ],
+        );
+        let position = |stage: &mut Stage| {
+            stage.cx.update(|cx| {
+                stage
+                    .desk
+                    .read(cx)
+                    .picture
+                    .as_ref()
+                    .unwrap()
+                    .read(cx)
+                    .position()
+            })
+        };
+        assert_eq!(position(&mut stage), (None, Point::default()));
+        stage.act(|w, cx| w.click("picture-in", cx));
+        let closer = position(&mut stage).0.unwrap();
+        stage.act(|w, cx| {
+            w.scroll(
+                "picture-canvas",
+                ScrollDelta::Pixels(point(px(0.), px(115.))),
+                cx,
+            )
+        });
+        assert!(position(&mut stage).0.unwrap() > closer);
+        stage.act(|w, cx| {
+            let from = w.find("picture-canvas").bounds().center();
+            w.drag(from, from + point(px(48.), px(38.)), cx);
+        });
+        assert!(position(&mut stage).1.x > px(0.));
+        stage.act(|w, cx| w.press("1", cx));
+        assert_eq!(position(&mut stage), (Some(1.), Point::default()));
+        stage.act(|w, cx| w.click("picture-fit", cx));
+        assert_eq!(position(&mut stage), (None, Point::default()));
+        stage.act(|w, cx| w.press("escape", cx));
+        assert!(!stage.has("picture-viewer"));
+        assert_eq!(stage.reply_text(), draft);
+        stage.act(|w, cx| w.click("resume-agent", cx));
+        assert!(matches!(stage.one_action(), Action::Resume(body) if body == draft));
+        assert!(stage.reply_text().is_empty() && !stage.has("picture-thumb"));
+        let mut panel = stage.finished();
+        panel
+            .timeline
+            .push(line("picture", "", "user", "You", &draft, "").into());
+        stage.send(stage.chat, panel);
+        stage.local_shot("67-picture-sent", &["picture-thumb", "composer"]);
+        stage.act(|w, cx| w.click("picture-thumb", cx));
+        assert!(stage.has("picture-viewer"));
+        stage.act(|w, cx| w.click("picture-close", cx));
+        assert!(!stage.has("picture-viewer"));
+        assert!(stage.commands().is_empty());
+        stage.act(|w, cx| w.press("ctrl-n", cx));
+        stage.paste("Choose a mark.");
+        paste_image(&mut stage);
+        stage.local_shot(
+            "68-picture-new",
+            &["picture-thumb", "composer", "send-chat"],
+        );
+    }
+}
+
+#[::core::prelude::v1::test]
+fn gallery_attachments_drop_multiple_files_and_abandon_switched_conversations() {
+    let mut stage = Stage::ready(840., 580.);
+    let tmp = tempfile::tempdir().unwrap();
+    let a = tmp.path().join("notes 1.md");
+    let b = tmp.path().join("notes 2.md");
+    fs::write(&a, "First file").unwrap();
+    fs::write(&b, "Second file").unwrap();
+    let paths = ExternalPaths([a, b].into_iter().collect());
+    let desk = stage.desk.clone();
+    stage.act(|window, cx| desk.update(cx, |desk, cx| desk.drop_files(&paths, window, cx)));
+    let text = stage.reply_text();
+    assert!(
+        text.contains("notes_1.md") && text.contains("notes_2.md"),
+        "{text}"
+    );
+    assert_eq!(crate::uploads::count(&text), 2);
+    assert!(!stage.has("picture-thumb"));
+    let other = stage.other;
+    let chat = stage.chat;
+    stage.act(|window, cx| desk.update(cx, |desk, cx| desk.select(other, window, cx)));
+    stage.act(|window, cx| desk.update(cx, |desk, cx| desk.select(chat, window, cx)));
+    assert_eq!(stage.reply_text(), text);
+    stage
+        .cx
+        .update(|cx| assert_eq!(stage.desk.read(cx).agents.reply.read(cx).tokens().len(), 2));
+    stage.act(|window, cx| {
+        let reply = desk.read(cx).agents.reply.clone();
+        reply.update(cx, |field, cx| {
+            let at = field.tokens()[0].range().end;
+            field.set_selected_range(at..at, cx);
+            field.focus(window, cx);
+        });
+    });
+    stage.act(|window, cx| window.press("backspace", cx));
+    assert_eq!(
+        stage.reply_text().trim(),
+        text.split_whitespace().next_back().unwrap()
+    );
+    stage.act(|window, cx| window.press("ctrl-z", cx));
+    assert_eq!(stage.reply_text(), text);
+    stage
+        .cx
+        .update(|cx| assert_eq!(stage.desk.read(cx).agents.reply.read(cx).tokens().len(), 2));
+    stage.act(|window, cx| {
+        desk.update(cx, |desk, cx| {
+            desk.drop_files(&paths, window, cx);
+            desk.select(other, window, cx);
+        })
+    });
+    assert!(!crate::uploads::referenced(&stage.reply_text()));
+    assert!(stage.commands().is_empty());
+}
+
+#[::core::prelude::v1::test]
+fn gallery_attachments_open_the_selected_picture_in_a_group_and_a_queued_reply() {
+    let mut stage = Stage::ready(840., 580.);
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = ["first.png", "second.png"].map(|name| {
+        let path = tmp.path().join(name);
+        brand::raster(96).save(&path).unwrap();
+        path
+    });
+    let paths = ExternalPaths(paths.into_iter().collect());
+    let desk = stage.desk.clone();
+    stage.act(|w, cx| desk.update(cx, |desk, cx| desk.drop_files(&paths, w, cx)));
+    let draft = stage.reply_text();
+    stage.act(|w, cx| {
+        assert_eq!(w.find_all("picture-thumb").len(), 2);
+        w.within(("picture", 1usize)).click("picture-thumb", cx);
+    });
+    stage.cx.update(|cx| {
+        assert_eq!(
+            desk.read(cx).picture.as_ref().unwrap().read(cx).filename(),
+            "second.png"
+        );
+    });
+    stage.act(|w, cx| w.press("escape", cx));
+    assert_eq!(stage.reply_text(), draft);
+    stage.act(|w, cx| w.press("ctrl-z", cx));
+    assert!(
+        stage.reply_text().is_empty(),
+        "Expected undo after closing the viewer"
+    );
+    let mut panel = stage.finished();
+    panel.pending = Some(draft.clone());
+    stage.send(stage.chat, panel);
+    stage.act(|w, cx| w.click("queued-message", cx));
+    stage.act(|w, cx| {
+        assert_eq!(w.find_all("picture-thumb").len(), 2);
+        w.within(("picture", 0usize)).click("picture-thumb", cx);
+    });
+    assert!(stage.has("picture-viewer"));
+    stage.act(|w, cx| w.press("escape", cx));
+    let mut panel = stage.finished();
+    panel
+        .timeline
+        .push(line("agent-pictures", "", "assistant", "Codex", &draft, "").into());
+    stage.send(stage.chat, panel);
+    stage.with(|w, _| assert_eq!(w.find_all("picture-thumb").len(), 2));
 }

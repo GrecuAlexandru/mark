@@ -14,6 +14,8 @@ use workspace::Workspace;
 mod local;
 #[path = "shell_tests/stack.rs"]
 mod stack;
+#[path = "shell_tests/team.rs"]
+mod team;
 
 fn line(key: &str, agent: &str, kind: &str, title: &str, text: &str, status: &str) -> Line {
     Line {

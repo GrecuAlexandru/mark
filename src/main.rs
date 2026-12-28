@@ -17,6 +17,7 @@ mod revision;
 mod snapshot;
 mod subscriptions;
 mod ui;
+mod uploads;
 mod visual;
 mod worker;
 use anyhow::{Context, Result, bail, ensure};
