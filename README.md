@@ -61,7 +61,9 @@ The choice takes effect on your next send and the task remembers the model used.
 Run `./run --chat` with a configured project, or press **Ctrl+N** in the project window. Type a question or describe a change. **Enter** sends and **Shift+Enter** adds a line. Conversations have separate histories and share the project’s live files. Opening a chat or typing a draft does not contact a model.
 
 - The **+** in an empty composer offers **Explore project**, **Plan a change** and **Review code**. Each puts editable text in the field. Inspect it before pressing Enter.
-- **Steer** sends an instruction to a running Codex turn when available. **Queue** schedules one follow-up after success. When the client finishes, Mark withdraws live steering while it saves local changes. If a stale control is already closed, Mark returns the text to the composer. Remove or edit a held message there. Denial, interruption or closing disarms automatic delivery. With interactive permissions enabled, requests identify the actor and each decision applies once.
+- **Steer** sends your message to the active Codex turn, including during goals and specialist work. Press **Enter** when the composer says “Enter steers now.” A message addressed to an expired turn never moves to the next turn. Check the conversation for delivery status.
+- **Queue** saves a follow-up for after the goal finishes or an ordinary turn succeeds. Between goal turns Enter queues the message. Additional plain messages append to the same follow-up in order. A team command needs its own follow-up. Stopping, a blocked goal, denial or closing leaves the text unsent. Edit or remove it in the composer.
+- **Stop** interrupts the lead and its specialists immediately. Typing “stop everything” sends an instruction to the lead and depends on when it reads the message. With interactive permissions enabled, requests identify the actor and each decision applies once.
 - **Resume** continues a saved session. When delivery is uncertain, check the last activity and the local changes, then write a fresh instruction describing what to inspect. Mark can reconcile a Codex message ID against saved turns. It never uses the ID to retry an edit. **New session** starts fresh with the original objective on the same files.
 
 - Activity reads as one line per step. Related reads, searches and edits share a line, such as **Explored 12 files, 3 searches**. A failed operation stays on its own line and shows the error beneath it. Open a command for its exact text, folder, output, exit status and reported duration. Long output opens at its end and can be expanded in full.
@@ -98,18 +100,33 @@ Fix the problems, verify both layouts and report the evidence and any gaps.
 | --- | --- |
 | `/team` | Ask the lead to delegate testing to Astra Medium and design review to Opus 5.6 High. |
 | `@astra-medium` or `@opus` | Ask for just that specialist. |
-| `/team /views` or `@opus /views` | Also allow the reviewer to receive fresh desktop and mobile images of named catalog components from a trusted profile. |
+| `/team /views` or `@opus /views` | Have the lead build A first. Opus can inspect desktop and mobile views of each named catalog component and propose an alternative B. Requires a trusted profile. |
 | `/goal` | Start a native Codex goal from this message. Combine it with a team prefix. Mark keeps working until the goal finishes, a blocker occurs or you stop it. Add a token limit only if desired, for example `/goal=250k`. |
 
 The lead chooses when to call each specialist, can relay their reports in both directions and integrates their answers. Select an agent in the sidebar to check actual assignments, results and failures. Mark flags missing specialist reports even when the lead says it finished. The lead can ask follow-ups during the same run. Stop the lead to stop the whole team. There is no call count limit. Testing and design can run in parallel, with one active assignment per role. A new successful assignment replaces the previous session for that role. The lead can keep asking follow-up questions in the latest session.
 
-The tester uses the lead's Astra version at Medium for Astra 6, 6.2 and 6.3, or Astra 6.2 Medium for another Codex lead. **Both specialists can inspect the live checkout, run commands and edit project files.** They share the project's permission settings and can read uncommitted changes. A review request asks Opus to give findings. To have Opus implement a change, assign it specific files and keep other agents off them. Git metadata stays protected and design approval stays with you.
+The tester uses the lead's Astra version at Medium for Astra 6, 6.2 and 6.3, or Astra 6.2 Medium for another Codex lead. Both specialists can inspect the live checkout, run commands and edit project files on ordinary assignments. They share the project's permission settings and can read uncommitted changes. A review request asks Opus to give findings. To have Opus implement a change, assign it specific files and keep other agents off them. Git metadata stays protected and design approval stays with you.
+
+If Claude rejects an assignment, Mark shows the reported error code and guidance when available. A confirmed API rejection leaves unrelated Opus reviews available. Mark discards unverified designs and refuses a repeat of the rejected brief for that component in the same run. A real model mismatch or uncertain delivery still stops further assignments to that provider for the run.
 
 Mark starts a fresh Claude process for each Opus assignment. A follow-up includes the last three question and answer pairs for that reviewer. Ask for new views when the UI changes. `/views` authorizes Mark's own desktop and mobile captures of a catalog entry. It is independent of files and images you attach directly. Keep files stable during capture.
 
 Roles apply to this send or the saved goal. An ordinary follow-up needs its own prefix to authorize another specialist. Existing chats created before team support need a fresh chat for delegation. Mark checks accounts, models and efforts before delivery. A missing specialist returns an error to the lead. `./run --doctor` with a configured profile checks tool registration and reports specialist availability without inference.
 
+### Choose a component design
+
+Use `/goal /team /views` in a trusted catalog project. Ask Astra to finish and register each component, then call Opus with the exact catalog slug. Mark snapshots Astra’s working version A, including uncommitted changes. During this comparison Opus can read the checkout and write a separate proposal. A stays in place. If Opus recommends A, the review can end with feedback alone. A missing proposal does not imply endorsement.
+
+When Opus supplies a distinct B, open **Compare designs** above the chat composer. Choose **Compare** for a component to exercise both frozen versions in Chromium. The lead can continue independent work while choices are pending. Once project work stops, choose in Mark.
+
+- **Keep A · Astra** records your decision without writing project files.
+- **Keep B · Opus** shows the affected files and asks for confirmation. Mark only replaces existing UI source files that still match A. If those files, their permissions, branch, HEAD or Git index changed, ask for a fresh comparison. Unrelated working edits stay intact.
+
+Choices survive restarts and the original comparisons remain available. Choosing a design does not commit, publish, run a new model turn or grant formal approval. Verify the integrated result after selecting B.
+
 ## Goals
+
+For a long `/goal`, start with a clear outcome. Mark uses that heading for the native goal and keeps the complete instructions in a private, read-only file when the request would exceed Codex’s 4,000-character objective field. Reopening or compacting does not require pasting the brief again. The same 1 MB input limit as chat applies.
 
 Use **Ctrl+G** in a conversation. Put a verifiable outcome on the first line and each milestone on a separate line. **No turn limit** and **No token limit** are the defaults. Usage is still measured and a long run can consume your available subscription quota. Click either control to choose a limit. The editor saves drafts locally. **Save goal** creates a paused checkpoint. Start the conversation first if needed, then choose **Run goal**.
 

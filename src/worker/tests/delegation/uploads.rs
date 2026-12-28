@@ -143,3 +143,50 @@ async fn native_goal_preserves_upload_references_without_sending_a_second_prompt
     assert_eq!(scope.published(&refs)?.len(), 2);
     Ok(())
 }
+
+#[tokio::test]
+async fn long_native_goal_uses_one_readable_objective_and_the_exact_private_brief() -> Result<()> {
+    let f = fixture("goal")?;
+    let slug = &f.project.items[CHAT].slug;
+    let refs = stage(&f, slug)?;
+    let owner = format!(
+        "My outcome\nRun tests and review\n\n## Work\n{}   {refs}\nLast line 🐈",
+        "  • Preserve spacing, whitespace and Unicode. ✓\r\n".repeat(280)
+    );
+    let path = crate::uploads::goal_path(&owner);
+    let script = f.dir.path().join("peer.py");
+    let source = fs::read_to_string(&script)?.replace(
+        r#"        assert "My outcome" in p["objective"] and "Run tests and review" in p["objective"]"#,
+        &format!(r#"        assert p["objective"].startswith("My outcome\n") and len(p["objective"]) <= 4000
+        assert "{path}" in p["objective"] and "Owner attachments" in p["objective"]
+        assert "Component screenshots are authorized" in p["objective"]
+        assert "Last line" not in p["objective"] and "design_review" in p["objective"]"#)
+    );
+    fs::write(script, source)?;
+    let prompt = format!("/goal /team /views {owner}");
+    let result = conversation(&f, Some(&prompt)).await?;
+    check_team(&result);
+    let restored = conversation(&f, None).await?;
+    check_team(&restored);
+    assert_eq!(events(&f).lines().filter(|v| *v == "goal").count(), 1);
+    let db = rusqlite::Connection::open(f.dir.path().join("state/tasks.sqlite3"))?;
+    let body: String = db.query_row("SELECT body FROM tasks WHERE slug=?", [slug], |r| r.get(0))?;
+    let saved: Value = serde_json::from_str(&body)?;
+    let scope = crate::uploads::Scope::in_root(
+        &f.dir.path().join("state"),
+        &f.project.id(),
+        slug,
+        saved["key"].as_str().unwrap(),
+    )?;
+    assert_eq!(scope.published(&refs)?.len(), 2);
+    assert_eq!(
+        fs::read_to_string(
+            scope
+                .sent()
+                .join(path.strip_prefix("/tmp/mark-uploads/").unwrap())
+        )?,
+        owner
+    );
+    assert_eq!(saved["goal"]["brief"], owner);
+    Ok(())
+}

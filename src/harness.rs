@@ -80,6 +80,8 @@ impl From<anyhow::Error> for Problem {
 }
 
 pub const MAX_MESSAGE_BYTES: usize = 1_000_000;
+/// Codex protocol MAX_THREAD_GOAL_OBJECTIVE_CHARS (Unicode scalar values).
+pub(crate) const MAX_GOAL_CHARS: usize = 4_000;
 
 pub struct Turn {
     pub options: TurnOptions,
@@ -128,6 +130,8 @@ pub struct TurnOptions {
     /// A shared, read-only view of sent files, never the draft staging area.
     pub(crate) uploads: Option<std::sync::Arc<crate::uploads::Scope>>,
     pub(crate) files: Vec<PathBuf>,
+    /// A comparison can write replacement files here, preserving the live design.
+    pub(crate) design_output: Option<PathBuf>,
     #[cfg(test)]
     pub scripted_codex: bool,
     /// A separate, non-resumable image review. Never an ordinary attachment.
@@ -216,6 +220,7 @@ pub enum Signal {
     DelegateUnmetered,
     DelegateLimits(Vec<Limit>),
     Reviewer(String),
+    Design(Box<crate::design::Design>),
     GoalSlot(tokio::sync::oneshot::Sender<()>),
     GoalVersion(GoalVersion, u64),
     Account(String),
@@ -238,6 +243,8 @@ pub enum Signal {
     Limits(Vec<Limit>),
     Session(String),
     Steerable,
+    GoalSteerable(String),
+    SteeringClosed,
     /// No more live input. Process cleanup and sealing local edits can take longer.
     ClientFinished {
         success: bool,
@@ -258,6 +265,10 @@ pub enum Control {
     },
     Stop,
     Steer(String),
+    SteerGoal {
+        turn: String,
+        text: String,
+    },
     Decide(String, bool),
 }
 
@@ -689,9 +700,45 @@ fn isolated(
         cmd.arg("--tmpfs").arg(sockets);
     }
     crate::privacy::isolate(&mut cmd, Some(provider), Some(cwd))?;
-    cmd.arg(if read_only { "--ro-bind" } else { "--bind" })
-        .arg(cwd)
-        .arg(cwd);
+    if let Some(output) = &options.design_output {
+        // Claude's native Write requires a path under the checkout. Supply
+        // an empty mount point only inside its namespace, never on disk in A.
+        let mounts = output.join("mounts");
+        let files = output.join("files");
+        let proposal = cwd.join(".mark-proposal");
+        ensure!(
+            local
+                && !read_only
+                && provider == Provider::Claude
+                && options.delegate == Some(delegation::Role::DesignReview)
+                && output.parent() == Some(root)
+                && output
+                    .file_name()
+                    .and_then(|v| v.to_str())
+                    .is_some_and(|v| v.starts_with("design-output-"))
+                && output.canonicalize()? == *output
+                && output.metadata()?.mode() & 0o077 == 0
+                && files.canonicalize()? == files
+                && files.is_dir()
+                && mounts.join(".mark-proposal").canonicalize()? == mounts.join(".mark-proposal")
+                && !proposal.try_exists()?
+                && !proposal.is_symlink(),
+            "Invalid or occupied design output directory"
+        );
+        cmd.arg("--overlay-src")
+            .arg(cwd)
+            .arg("--overlay-src")
+            .arg(mounts)
+            .arg("--ro-overlay")
+            .arg(cwd)
+            .arg("--bind")
+            .arg(files)
+            .arg(proposal);
+    } else {
+        cmd.arg(if read_only { "--ro-bind" } else { "--bind" })
+            .arg(cwd)
+            .arg(cwd);
+    }
     // Reserve a mount point only in the empty namespace. Keep the parent
     // read-only even for nested tools. A client binds just its selected
     // state directory after this, and probes retain their own scratch mount.
@@ -711,6 +758,7 @@ fn isolated(
             .arg(scope.sent())
             .arg("/tmp/mark-uploads");
     }
+
     cmd.arg("--chdir").arg(cwd);
     Ok((cmd, home))
 }
@@ -1317,7 +1365,7 @@ async fn drive(
             // before waiting for process exit. Never replay a late instruction.
             controls.close();
             while let Ok(control) = controls.try_recv() {
-                if matches!(control, Control::Steer(_) | Control::Child { text: Some(_), .. }) {
+                if matches!(control, Control::Steer(_) | Control::SteerGoal { .. } | Control::Child { text: Some(_), .. }) {
                     emit(Signal::Status("The turn ended. The instruction was not sent.".into()));
                 }
             }

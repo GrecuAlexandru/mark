@@ -195,7 +195,7 @@ impl Desk {
             State::Closing => Some("Closing review"),
             _ => None,
         };
-        let away = self.review_owner != Some(self.index) || self.visible.is_empty();
+        let away = self.review_owner != Some(self.index) || (!chat && self.visible.is_empty());
         row()
             .h_full()
             .min_w_0()

@@ -1,7 +1,9 @@
-//! Exercise native tools, automatic summaries and writable Opus reviews in a private namespace.
+//! Exercise native tools, automatic summaries and Opus proposals in a private namespace.
 //! Production authentication never accepts the fixture's anonymous account.
 use super::*;
 use std::sync::Mutex;
+
+const REJECTED: &str = "Reject this fixture request";
 
 #[tokio::test]
 async fn installed_claude_scripted_foreground_child_and_automatic_compaction() -> Result<()> {
@@ -48,6 +50,13 @@ async fn installed_claude_opus_edits_dirty_checkout_with_text_and_inline_images(
         session: None,
         images: vec![],
     };
+    // The local client reports a synthetic assistant event before the
+    // terminal API error. Exercise this with the real executable, without
+    // sending anything outside the disposable test namespace.
+    turn.prompt = REJECTED.into();
+    run_installed(&binary, &turn).await?;
+    turn.options.dispatch_id = Some(Uuid::new_v4());
+    turn.prompt = "/compact @/tmp/label-fixture.txt\nReview the focus treatment.".into();
     run_installed(&binary, &turn).await?;
 
     // Test the transport with valid, synthetic landscape and portrait PNGs.
@@ -68,7 +77,17 @@ async fn installed_claude_opus_edits_dirty_checkout_with_text_and_inline_images(
     }
     turn.options.dispatch_id = Some(Uuid::new_v4());
     turn.options.interactive = true;
-    run_installed(&binary, &turn).await
+    run_installed(&binary, &turn).await?;
+
+    // The fixture creates both writable directories only inside its private
+    // namespace. The installed client must use the proposal mount for B.
+    let output = root.join("design-output-fixture");
+    turn.options.dispatch_id = Some(Uuid::new_v4());
+    turn.options.interactive = false;
+    turn.options.design_output = Some(output.clone());
+    run_installed(&binary, &turn).await?;
+    assert!(!output.exists());
+    Ok(())
 }
 
 async fn run_installed(binary: &Path, turn: &Turn) -> Result<()> {
@@ -81,7 +100,11 @@ async fn run_installed(binary: &Path, turn: &Turn) -> Result<()> {
         .arg("--checkout")
         .arg(&turn.cwd);
     if turn.options.delegate.is_some() {
-        cmd.arg("--review").arg(if turn.images.is_empty() {
+        cmd.arg("--review").arg(if turn.prompt == REJECTED {
+            "rejected"
+        } else if turn.options.design_output.is_some() {
+            "proposal"
+        } else if turn.images.is_empty() {
             "text"
         } else {
             "images"
@@ -166,8 +189,20 @@ async fn scripted(pipe: &mut Pipe, turn: &Turn) -> Result<()> {
             events.lock().unwrap().push(signal);
         }
     };
-    run(pipe, turn, &read_images(turn)?, &emit, &mut rx).await?;
+    let result = run(pipe, turn, &read_images(turn)?, &emit, &mut rx).await;
     let events = events.into_inner().unwrap();
+    if turn.prompt == REJECTED {
+        let error = result.unwrap_err();
+        assert!(error.is::<ApiFailure>(), "{error:#}");
+        assert!(error.to_string().contains("HTTP 400"));
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, Signal::Answer(_) | Signal::Text(_) | Signal::Design(_)))
+        );
+        return Ok(());
+    }
+    result?;
     let answers = events
         .iter()
         .filter_map(|s| {
@@ -180,6 +215,8 @@ async fn scripted(pipe: &mut Pipe, turn: &Turn) -> Result<()> {
         .collect::<Vec<_>>();
     let expected = if turn.options.delegate.is_none() {
         "Continued after compaction"
+    } else if turn.options.design_output.is_some() {
+        "Proposed an alternative"
     } else if turn.images.is_empty() {
         "Reviewed the brief"
     } else {
@@ -209,6 +246,12 @@ async fn scripted(pipe: &mut Pipe, turn: &Turn) -> Result<()> {
         assert!(rows.iter().any(|row| row.kind == "file"
             && row.title.contains("control.css")
             && row.status.starts_with("done")));
+        if turn.options.design_output.is_some() {
+            assert!(rows.iter().any(|row| row.kind == "file"
+                && row.title.starts_with("Write ")
+                && row.title.ends_with(".mark-proposal/control.css")
+                && row.status.starts_with("done")));
+        }
         assert!(rows.iter().any(|row| row.kind == "command"
             && row.text.contains("+outline: 2px solid currentColor;")
             && row.status.starts_with("done")));

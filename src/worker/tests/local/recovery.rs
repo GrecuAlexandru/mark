@@ -1666,3 +1666,78 @@ done()
     assert_eq!(log(&f).len(), 35);
     Ok(())
 }
+
+#[tokio::test]
+async fn native_goal_delivers_live_steering_then_one_combined_followup_after_completion()
+-> Result<()> {
+    let f = fixture()?;
+    seed(&f).await?;
+    peer(
+        &f,
+        &format!(
+            "{NATIVE}\n{}",
+            r#"
+if not state.exists():
+    g=activate()
+    r=read("turn/steer")
+    p=r["params"]
+    assert p["threadId"]=="main" and p["expectedTurnId"]=="first"
+    assert p["input"][0]["text"]=="Review focus now"
+    mark("steered")
+    send(id=r["id"],result=dict(turnId="first"))
+    g=dict(g,status="complete",tokensUsed=321,timeUsedSeconds=2)
+    save(g)
+    event("thread/goal/updated",goal=g)
+    item("verified","agentMessage",phase="final_answer",text="Verified focus")
+    done()
+else:
+    assert json.loads(state.read_text())["status"]=="complete"
+    session()
+    content=start("Report results")
+    assert "Report results\n\nInclude screenshots" in content
+    answer("Follow-up complete")
+"#
+        ),
+    );
+    let (mut worker, tx, rx) = f.start()?;
+    tokio::join!(worker.run(), async {
+        ready(&rx).await;
+        let id = goal(&tx, &rx, true, 3).await;
+        send(&tx, Action::Goal(Some(id), Edit::Run));
+        let p = wait(&rx, |p| p.goal_running && p.can_steer && p.can_queue).await;
+        send(&tx, Action::Enqueue("Report results".into()));
+        wait(&rx, |p| p.scheduled && p.can_steer).await;
+        send(&tx, Action::Enqueue("Include screenshots".into()));
+        wait(&rx, |p| {
+            p.pending.as_deref() == Some("Report results\n\nInclude screenshots")
+        })
+        .await;
+        send(
+            &tx,
+            Action::SteerGoal {
+                turn: p.goal_turn.unwrap(),
+                text: "Review focus now".into(),
+            },
+        );
+        let panel = wait(&rx, |p| {
+            p.phase == Phase::Ready
+                && p.timeline
+                    .iter()
+                    .any(|e| e.text.contains("Follow-up complete"))
+        })
+        .await;
+        assert!(panel.pending.is_none() && !panel.scheduled);
+        assert_eq!(panel.goal.unwrap().state, State::Complete);
+        assert_eq!(
+            log(&f),
+            [
+                "send Remember the first decision",
+                "activate",
+                "steered",
+                "send Report results"
+            ]
+        );
+        tx.send(Request::Quit).unwrap();
+    });
+    Ok(())
+}

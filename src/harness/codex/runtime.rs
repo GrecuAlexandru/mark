@@ -120,15 +120,23 @@ impl<'a> Runtime<'a> {
                 input.push(json!({"type":"image","url":format!("data:image/png;base64,{png}")}));
             }
         }
-        self.send(
-            pipe,
-            "turn/steer",
-            json!({"threadId":thread,"expectedTurnId":turn,
-            "clientUserMessageId":Uuid::new_v4().to_string(),
-            "input":input}),
-            Pending::Steer { thread, turn },
-        )
-        .await
+        let result = self
+            .send(
+                pipe,
+                "turn/steer",
+                json!({
+                    "threadId":thread,
+                    "expectedTurnId":turn,
+                    "clientUserMessageId":Uuid::new_v4().to_string(),
+                    "input":input
+                }),
+                Pending::Steer { thread, turn },
+            )
+            .await;
+        if result.is_err() {
+            self.status("Steering delivery not confirmed");
+        }
+        result
     }
 
     async fn control(&mut self, pipe: &mut Pipe, control: Option<Control>) -> Result<()> {
@@ -163,6 +171,20 @@ impl<'a> Runtime<'a> {
                     .await?;
             }
             Some(Control::Steer(_)) => self.status("Steering is unavailable for this action."),
+            Some(Control::SteerGoal { turn, text }) => {
+                // A goal shares one control channel across several native
+                // turns. A click on a prior turn must never cross that boundary,
+                // even if the next turn has already started in the app-server.
+                if self.goal.is_some()
+                    && !self.request.options.read_only
+                    && !turn.is_empty()
+                    && turn == self.turn
+                {
+                    self.steer(pipe, self.feed.root.into(), turn, text).await?;
+                } else {
+                    self.status("No matching goal turn. The instruction was not sent.");
+                }
+            }
             Some(Control::Child { thread, turn, text }) => {
                 if self.team.control(&thread, &turn, text.as_deref()) {
                     return Ok(());
@@ -223,6 +245,9 @@ impl<'a> Runtime<'a> {
                 .await?;
                 self.status("Last authorized Codex turn · pausing continuation");
             }
+            if !self.request.options.read_only {
+                (self.feed.emit)(Signal::GoalSteerable(self.turn.clone()));
+            }
         } else if !self.request.options.read_only
             && matches!(self.request.options.operation, NativeOperation::Message)
         {
@@ -266,6 +291,9 @@ impl<'a> Runtime<'a> {
         self.ended.insert(std::mem::take(&mut self.turn));
         self.deadline = Instant::now() + Duration::from_secs(45);
         if let Some(goal) = &mut self.goal {
+            if !self.request.options.read_only {
+                (self.feed.emit)(Signal::SteeringClosed);
+            }
             goal.check_progress(&mut self.feed)?;
         }
         Ok(())
@@ -621,19 +649,23 @@ impl<'a> Runtime<'a> {
                 },
             }
         }
-        if self
-            .outstanding
-            .values()
-            .any(|request| matches!(request, Pending::Steer { .. }))
-        {
-            self.status("Steering delivery not confirmed");
-        }
         Ok(())
     }
 
     // Do not wait indefinitely for acknowledgments while shutting down a
     // broken stream. Pipe::close owns the final process-group boundary.
     pub(super) async fn finish(&mut self, pipe: &mut Pipe, interrupted: bool) {
+        if !self.turn.is_empty()
+            && !self.request.options.read_only
+            && matches!(self.request.options.operation, NativeOperation::Goal { .. })
+        {
+            (self.feed.emit)(Signal::SteeringClosed);
+        }
+        for pending in self.outstanding.values() {
+            if matches!(pending, Pending::Steer { .. }) {
+                self.status("Steering delivery not confirmed");
+            }
+        }
         // No ticket can still be answered after the reader exits. Dismiss
         // them together before attempting bounded provider cleanup.
         self.team.interrupt();

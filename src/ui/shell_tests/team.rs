@@ -287,3 +287,165 @@ fn gallery_team_continue_past_saved_limit_requires_explicit_click() {
         );
     }
 }
+
+#[::core::prelude::v1::test]
+fn gallery_goal_steering_queues_and_stop_stay_available_during_native_work() {
+    for (width, height) in SIZES {
+        let mut stage = Stage::new(width, height, false);
+        stage.catalogs();
+        let chat = stage.chat;
+        let mut panel = team_panel(&stage);
+        panel.can_queue = true;
+        panel.can_steer = true;
+        panel.goal_turn = Some("goal-turn-1".into());
+        stage.send(chat, panel.clone());
+        stage.act(|w, cx| w.press("ctrl-l", cx));
+        let stop = stage.with(|w, _| {
+            assert_eq!(w.find("stop-agent").label(), Some("Stop goal"));
+            w.find("stop-agent").bounds().center()
+        });
+        stage.paste("stop everything");
+        stage.local_shot(
+            "75-goal-steer",
+            &["goal-input-status", "steer", "queue", "stop-agent"],
+        );
+        stage.with(|w, _| {
+            assert_eq!(w.find("stop-agent").bounds().center(), stop);
+            assert_eq!(
+                w.find("goal-input-status").label(),
+                Some("Enter steers now. Queue sends after the goal finishes.")
+            );
+        });
+        stage.act(|w, cx| w.press("enter", cx));
+        assert_eq!(
+            stage.one_action(),
+            Action::SteerGoal {
+                turn: "goal-turn-1".into(),
+                text: "stop everything".into(),
+            }
+        );
+        assert!(stage.reply_text().is_empty());
+        stage.paste("Summarize your findings.");
+        stage.act(|w, cx| w.click("queue", cx));
+        assert_eq!(
+            stage.one_action(),
+            Action::Enqueue("Summarize your findings.".into())
+        );
+
+        panel.pending = Some("Summarize your findings.".into());
+        panel.scheduled = true;
+        panel.can_steer = false;
+        panel.goal_turn = None;
+        panel.phase = Phase::Queued;
+        stage.send(chat, panel.clone());
+        stage.paste("Include screenshots.");
+        stage.local_shot(
+            "76-goal-between-turns",
+            &["goal-input-status", "queued-message", "queue", "stop-agent"],
+        );
+        assert!(!stage.has("steer"));
+        stage.act(|w, cx| w.press("enter", cx));
+        assert_eq!(
+            stage.one_action(),
+            Action::Enqueue("Include screenshots.".into())
+        );
+
+        panel.pending = Some("Summarize your findings.\n\nInclude screenshots.".into());
+        panel.can_steer = true;
+        panel.goal_turn = Some("goal-turn-2".into());
+        panel.phase = Phase::Running;
+        stage.send(chat, panel.clone());
+        stage.paste("Check the dialog too.");
+        stage.local_shot(
+            "77-goal-queued",
+            &["steer", "queue", "stop-agent", "queued-message"],
+        );
+        stage.with(|w, _| {
+            assert_eq!(
+                w.find("queued-message").description(),
+                Some("Summarize your findings. Include screenshots.")
+            );
+        });
+        stage.act(|w, cx| w.click("steer", cx));
+        assert_eq!(
+            stage.one_action(),
+            Action::SteerGoal {
+                turn: "goal-turn-2".into(),
+                text: "Check the dialog too.".into(),
+            }
+        );
+        stage.paste("Keep these notes.");
+        stage.act(|w, cx| w.click("stop-agent", cx));
+        assert_eq!(stage.one_action(), Action::Stop);
+        assert_eq!(stage.reply_text(), "Keep these notes.");
+
+        panel.goal_running = false;
+        panel.goal_turn = None;
+        panel.scheduled = false;
+        panel.can_queue = false;
+        panel.can_steer = false;
+        panel.phase = Phase::Paused;
+        panel.goal.as_mut().unwrap().state = GoalState::Paused;
+        stage.send(chat, panel);
+        stage.local_shot(
+            "78-goal-unsent",
+            &["queued-message", "edit-pending", "dequeue"],
+        );
+        stage.act(|w, cx| w.click("edit-pending", cx));
+        assert_eq!(stage.one_action(), Action::Dequeue);
+        assert_eq!(
+            stage.reply_text(),
+            "Keep these notes.\n\nSummarize your findings.\n\nInclude screenshots."
+        );
+    }
+}
+
+#[::core::prelude::v1::test]
+fn goal_steer_pressed_before_turn_change_never_targets_the_next_turn() {
+    use gpui::test::TestEventExt;
+    let mut stage = Stage::new(840., 580., false);
+    let chat = stage.chat;
+    let mut panel = team_panel(&stage);
+    panel.can_steer = true;
+    panel.goal_turn = Some("first".into());
+    stage.send(chat, panel.clone());
+    stage.act(|w, cx| w.press("ctrl-l", cx));
+    stage.paste("Only this turn");
+    let press = stage.with(|w, _| w.find("steer").bounds().center());
+    stage.act(|w, cx| {
+        w.pointer_move(press, None, cx);
+        w.pointer_down(press, MouseButton::Left, cx);
+    });
+    panel.goal_turn = Some("second".into());
+    stage.send(chat, panel);
+    stage.act(|w, cx| w.pointer_up(press, MouseButton::Left, cx));
+    assert!(stage.commands().is_empty());
+    assert_eq!(stage.reply_text(), "Only this turn");
+    stage.act(|w, cx| w.click("steer", cx));
+    assert_eq!(
+        stage.one_action(),
+        Action::SteerGoal {
+            turn: "second".into(),
+            text: "Only this turn".into(),
+        }
+    );
+}
+
+#[::core::prelude::v1::test]
+fn ordinary_turns_append_pending_messages_when_the_worker_supports_it() {
+    let mut stage = Stage::new(840., 580., false);
+    let mut panel = stage.panel.clone();
+    panel.scheduled = true;
+    panel.pending = Some("First".into());
+    panel.can_queue = true;
+    stage.send(stage.chat, panel.clone());
+    stage.act(|w, cx| w.press("ctrl-l", cx));
+    stage.paste("Second");
+    stage.act(|w, cx| w.click("queue", cx));
+    assert_eq!(stage.one_action(), Action::Enqueue("Second".into()));
+    panel.can_steer = false;
+    stage.send(stage.chat, panel);
+    stage.paste("Third");
+    stage.act(|w, cx| w.press("enter", cx));
+    assert_eq!(stage.one_action(), Action::Enqueue("Third".into()));
+}

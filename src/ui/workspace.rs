@@ -413,6 +413,7 @@ impl Workspace {
         }
         self.current.update(cx, |desk, _| {
             desk.front = false;
+            desk.designs.close();
             desk.extensions = Default::default();
             desk.agents.confirm = None;
             desk.models.open = false;

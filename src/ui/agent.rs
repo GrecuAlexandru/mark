@@ -43,6 +43,7 @@ pub(super) struct Shape<'a> {
     pending: Option<&'a String>,
     participants: &'a [crate::flow::Participant],
     tickets: &'a [(String, String)],
+    designs: &'a [crate::design::Summary],
     scheduled: bool,
     uncertain: bool,
     can_compact: bool,
@@ -50,6 +51,7 @@ pub(super) struct Shape<'a> {
     unknown_owner: Option<uuid::Uuid>,
     goal: Option<&'a crate::engine::goals::Goal>,
     goal_running: bool,
+    goal_turn: Option<&'a str>,
     replaces_goal: bool,
     workspace: Option<&'a String>,
     revisions: Vec<(&'a str, bool)>,
@@ -77,6 +79,7 @@ impl<'a> Shape<'a> {
             pending: p.pending.as_ref(),
             participants: &p.participants,
             tickets: &p.tickets,
+            designs: &p.designs,
             scheduled: p.scheduled,
             uncertain: p.uncertain,
             can_compact: p.can_compact,
@@ -84,6 +87,7 @@ impl<'a> Shape<'a> {
             unknown_owner: p.unknown_owner,
             goal: p.goal.as_deref(),
             goal_running: p.goal_running,
+            goal_turn: p.goal_turn.as_deref(),
             replaces_goal: p.replaces_goal,
             workspace: p.workspace.as_ref(),
             revisions: p
@@ -395,6 +399,7 @@ impl Desk {
                     | Action::Resume(..)
                     | Action::Enqueue(..)
                     | Action::Steer(..)
+                    | Action::SteerGoal { .. }
                     | Action::Child(_, Some(_))
             )
         {
@@ -534,8 +539,13 @@ impl Desk {
         if p.can_steer && p.approval.is_none() {
             return Some(Followup::Steer);
         }
-        if p.can_queue && p.pending.is_none() {
+        // The worker can append to a pending follow-up. It also exposes
+        // queueing while a native goal is between steerable turns.
+        if p.can_queue {
             return Some(Followup::Queue);
+        }
+        if p.goal_running {
+            return None;
         }
         if (!self.busy() || self.is_chat()) && editable(p) {
             if p.can_resume {
@@ -569,7 +579,13 @@ impl Desk {
             return;
         }
         let action = match target {
-            Followup::Steer => Action::Steer(msg),
+            Followup::Steer => match &p.goal_turn {
+                Some(turn) => Action::SteerGoal {
+                    turn: turn.clone(),
+                    text: msg,
+                },
+                None => Action::Steer(msg),
+            },
             Followup::Queue => Action::Enqueue(msg),
             Followup::Resume => Action::Resume(msg),
             Followup::Start(provider) => Action::Continue(provider, msg),

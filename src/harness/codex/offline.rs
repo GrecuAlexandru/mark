@@ -391,13 +391,29 @@ async fn run_scripted(
         turn.options.dispatch_id = Some(Uuid::new_v4());
         turn.options.fresh_goal = false;
         let (stop, mut controls) = mpsc::unbounded_channel();
-        let turns = std::sync::atomic::AtomicUsize::new(0);
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+        let turns = AtomicUsize::new(0);
+        let receipts = AtomicUsize::new(0);
+        let seen_by_model = AtomicBool::new(false);
         let emit = |signal| match signal {
             Signal::BeforeSend(receipt) => {
                 receipt.send(()).unwrap();
             }
-            Signal::GoalTurn if turns.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 11 => {
+            Signal::GoalTurn if turns.fetch_add(1, Relaxed) == 11 => {
                 stop.send(Control::Stop).unwrap();
+            }
+            Signal::GoalSteerable(id) if turns.load(Relaxed) == 1 => {
+                stop.send(Control::SteerGoal {
+                    turn: id,
+                    text: "Check keyboard navigation too".into(),
+                })
+                .unwrap();
+            }
+            Signal::Status(s) if s == "Steering delivered" => {
+                receipts.fetch_add(1, Relaxed);
+            }
+            Signal::Answer(s) if s.contains("Keyboard request received") => {
+                seen_by_model.store(true, Relaxed);
             }
             _ => {}
         };
@@ -406,6 +422,8 @@ async fn run_scripted(
             .unwrap_err();
         assert!(stopped.to_string().contains("Codex stopped"), "{stopped:#}");
         assert_eq!(turns.into_inner(), 12);
+        assert_eq!(receipts.into_inner(), 1);
+        assert!(seen_by_model.into_inner());
         let saved = call(
             pipe,
             98,

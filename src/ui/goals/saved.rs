@@ -142,7 +142,8 @@ impl Desk {
         if let Some(text) = &saved
             && let Some(local) = self.goal_drafts.get(&index)
             && let Ok(draft) = serde_json::from_str::<Draft>(local)
-            && draft.text.trim() != text
+            // Goal outlines preserve whitespace. Checkpoint evidence is trimmed.
+            && (if draft.creating { draft.text.as_str() } else { draft.text.trim() }) != text
         {
             return;
         }
@@ -151,7 +152,7 @@ impl Desk {
             && let Some(editor) = &mut self.goal_editor
         {
             let created = editor.creating_for.take().is_some();
-            if saved.is_none_or(|text| editor.field.read(cx).value().trim() == text) {
+            if saved.is_none_or(|text| editor.field.read(cx).value().trim() == text.trim()) {
                 editor
                     .field
                     .update(cx, |field, cx| field.set_value("", window, cx));

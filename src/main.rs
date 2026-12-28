@@ -1,6 +1,7 @@
 extern crate gpui_kit as gpui;
 mod checkout;
 mod checks;
+mod design;
 mod engine;
 mod extensions;
 mod flow;

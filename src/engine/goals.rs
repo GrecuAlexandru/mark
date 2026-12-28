@@ -71,6 +71,10 @@ pub struct Goal {
     /// local rules. A future upgrade must not retarget a saved provider goal.
     #[serde(default)]
     request: Option<String>,
+    /// Preserve the user's actual outline (including formatting and images)
+    /// for long objectives. The native session is bound to the short request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) brief: Option<String>,
     #[serde(default)]
     linked: bool,
     #[serde(skip)]
@@ -123,8 +127,8 @@ impl Goal {
             "Goal budget exceeds the provider's supported range"
         );
         ensure!(
-            outline.len() <= 8000,
-            "Keep the goal and steps under 8,000 bytes"
+            outline.len() <= harness::MAX_MESSAGE_BYTES,
+            "This message exceeds 1 MB. Split it before sending."
         );
         let request = harness::delegation::instruction(outline);
         ensure!(
@@ -177,6 +181,7 @@ impl Goal {
             provider: None,
             reconcile: false,
             request: None,
+            brief: native.then(|| request.text.to_owned()),
             linked: false,
             switch_after_clear: false,
             allowance: 0,
@@ -259,10 +264,59 @@ impl Goal {
         self.session = None;
         self.provider = None;
         self.request = None;
+        self.brief = None;
         self.previous_budget = None;
         self.linked = false;
         self.reconcile = false;
         self.checkpoint = "Mark checklist. Choose Resume goal to send the next step.".into();
+    }
+
+    /// Codex checks the native field after Mark adds its routing and local
+    /// rules. Mirror the Codex TUI's file handoff for longer assignments.
+    fn native_objective(&mut self) -> Result<String> {
+        if let Some(sent) = &self.request {
+            return Ok(sent.clone());
+        }
+        let mut inline = self.outcome.clone();
+        for step in self.milestones.iter().filter(|s| s.title != self.outcome) {
+            inline.push_str("\n- ");
+            inline.push_str(&step.title);
+        }
+        let owner = self.brief.as_deref().unwrap_or(&inline);
+        let mut rules = String::new();
+        if self.team.enabled() {
+            rules.push('\n');
+            rules.push_str(self.team.routing());
+        }
+        if crate::uploads::referenced(owner) {
+            rules.push('\n');
+            rules.push_str(crate::uploads::GUIDANCE);
+        }
+        rules.push_str("\nWork only in this checkout on the current branch with shared local files. Preserve other edits. No worktrees, commits, pushes or design approval. Verify the outcome and report evidence.");
+        let body = if inline.chars().count().max(owner.chars().count()) + rules.chars().count()
+            > harness::MAX_GOAL_CHARS
+        {
+            // Keep a useful outcome in Codex's own goal UI. Never split an
+            // attachment token or make this heading the whole assignment.
+            let heading = crate::uploads::title_preview(&self.outcome, 512);
+            let path = crate::uploads::goal_path(owner);
+            if self.brief.is_none() {
+                self.brief = Some(inline);
+            }
+            format!(
+                "{heading}\nRead the complete owner instructions in {path} before starting or resuming, including after compaction. Read in sections if needed. That file defines the full goal and completion criteria. Follow every requirement. If unavailable, report the blocker."
+            )
+        } else {
+            self.brief = None;
+            inline
+        };
+        let request = body + &rules;
+        ensure!(
+            request.chars().count() <= harness::MAX_GOAL_CHARS,
+            "Could not fit the goal reference and execution rules in Codex"
+        );
+        self.request = Some(request.clone());
+        Ok(request)
     }
 
     fn run(&mut self, provider: Provider, session: Option<String>, verified: bool) -> Result<Job> {
@@ -296,25 +350,7 @@ impl Goal {
                 provider == Provider::Codex,
                 "Choose Mark checklist for this provider"
             );
-            let mut objective = self.outcome.clone();
-            if self.team.enabled() {
-                objective.push('\n');
-                objective.push_str(self.team.routing());
-            }
-            for step in self.milestones.iter().filter(|s| s.title != self.outcome) {
-                objective.push_str("\n- ");
-                objective.push_str(&step.title);
-            }
-            if crate::uploads::referenced(&objective) {
-                objective.push('\n');
-                objective.push_str(crate::uploads::GUIDANCE);
-            }
-            objective.push_str("\nWork only in this checkout on the current branch with shared local files. Preserve other edits. No worktrees, commits, pushes or design approval. Verify the outcome and report evidence.");
-            ensure!(
-                objective.chars().count() <= 4000,
-                "Codex supports 4,000 characters including the local execution rules. Use the checklist for a longer goal."
-            );
-            let objective = self.request.get_or_insert(objective).clone();
+            let objective = self.native_objective()?;
             Job::Native(NativeOperation::Goal {
                 objective,
                 token_budget: self.token_budget,

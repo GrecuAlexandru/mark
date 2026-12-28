@@ -98,6 +98,8 @@ struct Call {
     dispatch: Uuid,
     task: String,
     member: Member,
+    component: Option<String>,
+    design: Option<Box<crate::design::Design>>,
     controls: UnboundedSender<Control>,
     clock: Option<Clock>,
     answer: Option<String>,
@@ -178,6 +180,16 @@ impl Call {
                     self.answer = Some(s);
                 }
             }
+            Signal::Design(design) => {
+                ensure!(
+                    self.member.role == Role::DesignReview
+                        && self.component.as_ref() == Some(&design.summary.slug)
+                        && self.design.is_none(),
+                    "Unexpected design proposal."
+                );
+                // Publish only after a successful, uncancelled final answer.
+                self.design = Some(design);
+            }
             Signal::Usage(usage) => {
                 if let Some(clock) = &self.clock {
                     self.member.metrics.report(clock, &usage);
@@ -235,6 +247,8 @@ impl Call {
                 self.steerable = true;
                 emit(self.activity("running", "Testing in this checkout"));
             }
+            // Specialists never own the lead's goal or its turn token.
+            Signal::SteeringClosed | Signal::GoalSteerable(_) => self.steerable = false,
             Signal::Status(text) if !self.stopped => {
                 emit(self.activity(
                     if self.clock.is_some() {
@@ -268,7 +282,14 @@ impl Call {
 
 enum Update {
     Event(Box<Signal>),
-    Done(Result<()>),
+    Done(Result<Delivery>),
+}
+
+// Rejecting a file after Claude has finished is not an uncertain delivery.
+// Retain the verified answer and permit another, corrected assignment.
+enum Delivery {
+    Completed,
+    InvalidAlternative(&'static str),
 }
 
 pub(in crate::harness) struct Callback<'a> {
@@ -292,6 +313,7 @@ pub(in crate::harness) struct Team<'a> {
     pub(in crate::harness) missing_usage: bool,
     reported: [bool; Provider::ALL.len()],
     blocked: [bool; Provider::ALL.len()],
+    rejected_reviews: HashSet<blake3::Hash>,
     owners: [Option<String>; Provider::ALL.len()],
     tasks: JoinSet<()>,
     tx: UnboundedSender<(Uuid, Update)>,
@@ -319,6 +341,7 @@ impl<'a> Team<'a> {
             missing_usage: false,
             reported: [false; Provider::ALL.len()],
             blocked: [false; Provider::ALL.len()],
+            rejected_reviews: HashSet::new(),
             owners: Default::default(),
             tasks: JoinSet::new(),
             tx,
@@ -460,7 +483,7 @@ impl<'a> Team<'a> {
         Ok(Change::Continue)
     }
 
-    fn finish(&mut self, id: Uuid, result: Result<()>) -> Result<Change> {
+    fn finish(&mut self, id: Uuid, result: Result<Delivery>) -> Result<Change> {
         let mut call = self.active.remove(&id).context("Unknown specialist")?;
         self.hub.route(&call.member.id, Signal::Tickets(vec![]));
         // A pair requested together can share one spare worker. Pass
@@ -496,17 +519,38 @@ impl<'a> Team<'a> {
                 "Stopped. Check the last result before continuing."
             ))
         } else {
-            result.and_then(|_| {
+            result.and_then(|delivery| {
                 call.answer
                     .take()
                     .context("The specialist returned no verified final answer.")
+                    .map(|answer| (delivery, answer))
             })
         };
         let report = match result {
-            Ok(answer) => {
+            Ok((delivery, answer)) => {
                 self.reported[role.provider().slot()] = true;
                 (self.hub.emit)(call.activity("completed", &status));
-                let body = json!({"agent_id":call.member.id, "role":role, "answer":answer});
+                let mut body = json!({"agent_id":call.member.id, "role":role, "answer":answer});
+                if let Some(component) = &call.component {
+                    let (status, guidance) = if let Delivery::InvalidAlternative(reason) = delivery
+                    {
+                        ("invalid_alternative", reason)
+                    } else if let Some(design) = call.design.take() {
+                        (self.hub.emit)(Signal::Design(design));
+                        (
+                            "owner_choice_pending",
+                            "Mark archived B. Leave A in the checkout and both options unchanged. Tell the owner about the comparison. Only the owner may choose. Continue independent work.",
+                        )
+                    } else {
+                        (
+                            "no_alternative",
+                            "No distinct B was supplied. Report the actual feedback. Do not infer endorsement from the absence of B.",
+                        )
+                    };
+                    body["comparison"] = json!({
+                        "component":component, "status":status, "guidance":guidance,
+                    });
+                }
                 call.member.remember(call.task, answer);
                 // Retire the previous handle (and its private tester home)
                 // only once the replacement has actually succeeded.
@@ -515,23 +559,34 @@ impl<'a> Team<'a> {
                 body
             }
             Err(reason) => {
-                if call.stopped || call.clock.is_some() {
+                let rejection = reason
+                    .downcast_ref::<claude::ApiFailure>()
+                    .filter(|_| role == Role::DesignReview && !call.stopped);
+                if rejection.is_some() {
+                    // This disposable session returned a confirmed rejection.
+                    // Do not resend the same assignment under a fresh tool ID.
+                    self.rejected_reviews
+                        .insert(review_key(call.component.as_deref(), &call.task));
+                } else if call.stopped || call.clock.is_some() {
                     // A different tool ID cannot revive a stopped specialist
                     // or retry a potentially delivered call on its own.
                     self.blocked[role.provider().slot()] = true;
                 }
                 let detail = label(&format!("{reason:#}"));
-                let category = if call.stopped {
-                    "The specialist was stopped. Do not retry."
+                let message = if call.stopped {
+                    "The specialist was stopped. Do not retry.".to_owned()
+                } else if let Some(rejection) = rejection {
+                    format!(
+                        "{rejection} No verified review was returned. Inspect existing work. Do not repeat this assignment. Independent assignments remain available."
+                    )
                 } else {
-                    diagnostic(&detail)
+                    let mut message = diagnostic(&detail).to_owned();
+                    if call.clock.is_some() {
+                        message.push_str(" Delivery may have occurred. Inspect existing work. Do not retry automatically.");
+                    }
+                    message
                 };
-                let suffix = if call.clock.is_some() && !call.stopped {
-                    " Delivery may have occurred. Inspect existing work. Do not retry automatically."
-                } else {
-                    ""
-                };
-                error = Some(format!("{category}{suffix}"));
+                error = Some(message);
                 (self.hub.emit)(
                     call.activity(if call.stopped { "stopped" } else { "failed" }, &detail),
                 );
@@ -623,6 +678,16 @@ fn uncached(usage: &Usage) -> u64 {
 
 fn output(body: Value, success: bool) -> Value {
     json!({"success":success,"contentItems":[{"type":"inputText","text":body.to_string()}]})
+}
+
+fn review_key(component: Option<&str>, task: &str) -> blake3::Hash {
+    let mut hash = blake3::Hasher::new();
+    hash.update(component.unwrap_or_default().as_bytes());
+    // Neither the catalog slug nor a validated brief can contain NUL.
+    for word in task.split_whitespace() {
+        hash.update(&[0]).update(word.as_bytes());
+    }
+    hash.finalize()
 }
 
 // Keep local process details in the attributed transcript, off the other

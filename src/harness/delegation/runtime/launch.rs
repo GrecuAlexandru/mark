@@ -148,6 +148,14 @@ impl Team<'_> {
             !self.blocked[role.provider().slot()],
             "This specialist stopped or delivery was uncertain. Do not retry during this run."
         );
+        if role == Role::DesignReview && !self.rejected_reviews.is_empty() {
+            ensure!(
+                !self
+                    .rejected_reviews
+                    .contains(&review_key(component.as_deref(), &task)),
+                "Claude already rejected this assignment. Nothing was resent. Continue independent work."
+            );
+        }
         ensure!(
             !self.active.values().any(|call| call.member.role == role),
             "This role has an assignment in progress. Wait for its result before following up."
@@ -255,6 +263,8 @@ impl Team<'_> {
             dispatch,
             task,
             member,
+            component: component.clone(),
+            design: None,
             controls,
             clock: None,
             answer: None,
@@ -353,17 +363,17 @@ impl Client {
 
     async fn run(
         mut self,
-        emit: impl Fn(Signal) + Send + Sync + 'static,
+        emit: impl Fn(Signal) + Clone + Send + Sync + 'static,
         mut rx: Controls,
-    ) -> Result<()> {
-        if let Some(gate) = self.gate {
+    ) -> Result<Delivery> {
+        if let Some(gate) = self.gate.take() {
             tokio::select! {
                 biased;
                 _ = cancel_before_start(&mut rx, &emit) => bail!("Specialist stopped while queued."),
                 result = gate => result.context("Team worker no longer available.")?,
             }
         }
-        let _captures = if let Some((views, slug)) = self.views {
+        let comparison = if let Some((views, slug)) = self.views.take() {
             Some(
                 views
                     .capture(&slug, &mut self.turn, &emit, &mut rx)
@@ -373,6 +383,32 @@ impl Client {
         } else {
             None
         };
+        self.invoke(emit.clone(), rx).await?;
+        if let Some(comparison) = comparison {
+            match tokio::task::spawn_blocking(move || comparison.finish()).await? {
+                Ok(Some(design)) => emit(Signal::Design(design)),
+                Ok(None) => {}
+                Err(error) => {
+                    let reason = format!("{error:#}");
+                    emit(Signal::Activity(Activity {
+                        kind: "system".into(),
+                        title: "Design alternative rejected".into(),
+                        text: label(&reason),
+                        status: "failed".into(),
+                        ..Default::default()
+                    }));
+                    return Ok(Delivery::InvalidAlternative(rejection(&reason)));
+                }
+            }
+        }
+        Ok(Delivery::Completed)
+    }
+
+    async fn invoke(
+        self,
+        emit: impl Fn(Signal) + Send + Sync + 'static,
+        rx: Controls,
+    ) -> Result<()> {
         #[cfg(test)]
         if let Some(script) = self.fixture {
             let mut cmd = Command::new("/usr/bin/python3");
@@ -389,8 +425,23 @@ impl Client {
                 )
                 .arg("-I")
                 .arg(script);
+            if let Some(output) = &self.turn.options.design_output {
+                cmd.env("MARK_FIXTURE_DESIGN_OUTPUT", output.join("files"));
+            }
             return crate::harness::fixture(cmd, self.turn, emit, rx).await;
         }
         run_in(self.turn, ClientHome::Specialist(&self.store), emit, rx).await
+    }
+}
+
+// Keep checkout paths and local errors off the lead provider's wire.
+fn rejection(reason: &str) -> &'static str {
+    let lower = reason.to_ascii_lowercase();
+    if lower.contains("changed") || lower.contains("checkout") {
+        "No B was archived. The checkout could not be verified against A. Let edits finish, then request fresh views of the same component."
+    } else if lower.contains("limit") || lower.contains("size") {
+        "No B was archived. Reduce the proposed changes to essential UI source files before requesting a fresh comparison."
+    } else {
+        "Mark could not validate B. For a corrected comparison, request only complete UTF-8 replacements of existing UI source files in .mark-proposal. No new files, links, tests, configuration or notes."
     }
 }

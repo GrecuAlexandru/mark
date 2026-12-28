@@ -2,6 +2,7 @@
 //! approves filesystem writes or identifies a revision by its position in a list.
 pub mod changes;
 mod conversation;
+mod designs;
 mod evidence;
 pub mod goals;
 #[cfg(test)]
@@ -45,6 +46,8 @@ struct Operation {
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
 struct Task {
     key: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    designs: Vec<crate::design::Design>,
     /// Synthetic placeholder only. The original task row must never be
     /// overwritten by this process, including archive and recovery paths.
     #[serde(skip)]
@@ -59,6 +62,9 @@ struct Task {
     visual: Option<Box<crate::visual::Report>>,
     #[serde(default)]
     pending: Option<String>,
+    /// Transfer queue consent only across automatically continued checklist steps.
+    #[serde(skip)]
+    next_step_queue: bool,
     #[serde(skip)]
     timeline: crate::flow::Timeline,
     #[serde(skip)]
@@ -191,6 +197,16 @@ impl Task {
     }
 
     fn recovered(&mut self, operations: &[(String, String)]) {
+        // A crash between a confirmed write and SQLite commit must not
+        // present an already chosen alternative as an outstanding request.
+        for design in &mut self.designs {
+            if operations
+                .iter()
+                .any(|(id, status)| id == &design.summary.id && status == "applied")
+            {
+                design.summary.kept = Some(true);
+            }
+        }
         self.refresh_owner();
         self.reclaim_unsent();
         self.end_participants(true);
@@ -287,6 +303,7 @@ struct Active {
     job: Job,
     stopping: bool,
     steerable: bool,
+    goal_turn: Option<String>,
     queue_authorized: bool,
     queue_blocked: bool,
     previous_goal: bool,
@@ -301,6 +318,15 @@ struct Active {
     missing_usage: bool,
 }
 impl Active {
+    fn accepts_queue(&self, task: &Task) -> bool {
+        self.job.editable_turn()
+            && self.account.is_some()
+            && self.sent
+            && !self.stopping
+            && !self.queue_blocked
+            && (task.pending.is_none() || self.queue_authorized)
+    }
+
     fn new(epoch: Uuid, controls: UnboundedSender<Control>, job: Job) -> Self {
         Self {
             epoch,
@@ -308,6 +334,7 @@ impl Active {
             job,
             stopping: false,
             steerable: false,
+            goal_turn: None,
             queue_authorized: false,
             queue_blocked: false,
             previous_goal: false,
@@ -722,6 +749,7 @@ impl Engine {
             }
         });
         Panel {
+            designs: t.designs.iter().map(|d| d.summary.clone()).collect(),
             goal: t.goal.clone(),
             replaces_goal: t.provider_goal.is_some()
                 && t.goal
@@ -731,7 +759,7 @@ impl Engine {
                 || t.queued.as_ref().is_some_and(Job::goal_run),
             participants: t.participants.clone(),
             tickets: t.tickets.clone(),
-            scheduled: self.active.get(&i).is_some_and(|a| a.queue_authorized),
+            scheduled: t.next_step_queue || self.active.get(&i).is_some_and(|a| a.queue_authorized),
             uncertain: ready && t.dispatched.is_some(),
             unknown_owner: t.owner_nonce.filter(|_| ready),
             problem: t.damaged,
@@ -776,14 +804,7 @@ impl Engine {
                 }),
             timeline: t.timeline.clone(),
             pending: t.pending.clone(),
-            can_queue: t.pending.is_none()
-                && self.active.get(&i).is_some_and(|a| {
-                    matches!(a.job, Job::Turn(..))
-                        && a.account.is_some()
-                        && a.sent
-                        && !a.stopping
-                        && !a.queue_blocked
-                }),
+            can_queue: self.active.get(&i).is_some_and(|a| a.accepts_queue(t)),
             phase: t.phase,
             status: t.status.clone(),
             text: t.text.clone(),
@@ -815,6 +836,7 @@ impl Engine {
                     .as_ref()
                     .map(|_| self.dir(t).join("source").display().to_string())
             },
+            goal_turn: self.active.get(&i).and_then(|a| a.goal_turn.clone()),
             can_steer: t.provider == Some(Provider::Codex)
                 && self
                     .active
@@ -1057,7 +1079,8 @@ impl Engine {
         | Action::Resume(text)
         | Action::Continue(_, text)
         | Action::Enqueue(text)
-        | Action::Steer(text) = &action
+        | Action::Steer(text)
+        | Action::SteerGoal { text, .. } = &action
         {
             ensure!(
                 text.len() <= harness::MAX_MESSAGE_BYTES,
@@ -1078,7 +1101,7 @@ impl Engine {
                     "Describe the assignment after the command."
                 );
                 ensure!(
-                    !matches!(action, Action::Steer(_)),
+                    !matches!(action, Action::Steer(_) | Action::SteerGoal { .. }),
                     "Send a new message to change team or goal permissions."
                 );
                 if input.goal {
@@ -1193,6 +1216,7 @@ impl Engine {
         if matches!(action, Action::Dequeue) {
             let t = self.tasks.get_mut(&i).context("No active conversation")?;
             let pending = t.pending.take().context("No queued message")?;
+            t.next_step_queue = false;
             if let Some(active) = self.active.get_mut(&i) {
                 active.queue_authorized = false;
             }
@@ -1206,7 +1230,10 @@ impl Engine {
             let t = self.tasks.get_mut(&i).unwrap();
             if matches!(
                 action,
-                Action::Steer(_) | Action::Child(..) | Action::Decide(..)
+                Action::Steer(_)
+                    | Action::SteerGoal { .. }
+                    | Action::Child(..)
+                    | Action::Decide(..)
             ) {
                 ensure!(
                     !a.controls.is_closed(),
@@ -1216,18 +1243,36 @@ impl Engine {
             let control = match action {
                 Action::Enqueue(s) => {
                     ensure!(
-                        matches!(a.job, Job::Turn(..))
-                            && !a.stopping
-                            && t.pending.is_none()
-                            && !s.trim().is_empty(),
+                        a.accepts_queue(t) && !s.trim().is_empty(),
                         "This turn cannot queue another message"
                     );
-                    t.pending = Some(s);
-                    t.reviewer = reviewer;
-                    a.queue_authorized = a.account.is_some() && a.sent && !a.queue_blocked;
+                    // A follow-up has one permission scope and one receipt.
+                    // Never let an append change who receives earlier text.
+                    let previous = t.pending.clone();
+                    let previous_reviewer = t.reviewer.clone();
+                    let authorized = a.queue_authorized;
+                    if let Some(first) = &mut t.pending {
+                        ensure!(
+                            !delegation::instruction(&s).grant.enabled()
+                                && !delegation::instruction(first).grant.enabled(),
+                            "Edit the queued team request before changing assignments."
+                        );
+                        ensure!(
+                            first.len() + 2 + s.len() <= harness::MAX_MESSAGE_BYTES,
+                            "The combined follow-up exceeds 1 MB."
+                        );
+                        first.push_str("\n\n");
+                        first.push_str(&s);
+                    } else {
+                        t.pending = Some(s);
+                        t.reviewer = reviewer;
+                    }
+                    a.queue_authorized = true;
                     if let Err(error) = self.save(i) {
-                        self.active.get_mut(&i).unwrap().queue_authorized = false;
-                        self.tasks.get_mut(&i).unwrap().pending = None;
+                        self.active.get_mut(&i).unwrap().queue_authorized = authorized;
+                        let task = self.tasks.get_mut(&i).unwrap();
+                        task.pending = previous;
+                        task.reviewer = previous_reviewer;
                         return Err(error);
                     }
                     return Ok(());
@@ -1244,7 +1289,21 @@ impl Engine {
                     .into();
                     Control::Stop
                 }
-                Action::Steer(s) if a.steerable && !a.stopping && !s.trim().is_empty() => {
+                Action::SteerGoal { turn, text }
+                    if a.steerable
+                        && !a.stopping
+                        && a.goal_turn.as_ref() == Some(&turn)
+                        && !text.trim().is_empty() =>
+                {
+                    t.note("user", "You · instruction", &text, "requested");
+                    Control::SteerGoal { turn, text }
+                }
+                Action::Steer(s)
+                    if a.steerable
+                        && a.goal_turn.is_none()
+                        && !a.stopping
+                        && !s.trim().is_empty() =>
+                {
                     t.note("user", "You · instruction", &s, "requested");
                     Control::Steer(s)
                 }
@@ -1371,19 +1430,19 @@ impl Engine {
                     next.set_choice(choice);
                 }
                 if t.goal.is_some() {
-                    next.goal = t.goal.take();
+                    next.goal = t.goal.clone();
                     next.key.clone_from(&t.key);
                 }
                 next.extension = extension;
                 next.reviewer = reviewer;
-                *t = next;
-                let job = if delegation::instruction(&t.objective).goal {
-                    t.composer_goal(self.project.id(), &t.objective.clone())?
+                let job = if delegation::instruction(&next.objective).goal {
+                    next.composer_goal(self.project.id(), &next.objective.clone())?
                 } else if self.project.items[i].is_chat() {
                     Job::Turn(String::new(), false)
                 } else {
                     Job::Prepare
                 };
+                *t = next;
                 self.plan(i, job)
             }
             Action::Freeze => {
@@ -1612,6 +1671,7 @@ impl Engine {
         t.extension = None;
         t.reclaim_unsent();
         t.stop_goal();
+        t.next_step_queue = false;
         if matches!(
             t.queued,
             Some(Job::Analyze(_) | Job::Native(_) | Job::Step(..))
@@ -1866,8 +1926,12 @@ impl Engine {
         };
         let (controls, rx) = mpsc::unbounded_channel();
         self.save(i)?;
-        self.active
-            .insert(i, Active::new(epoch, controls, job.clone()));
+        let mut active = Active::new(epoch, controls, job.clone());
+        let task = self.tasks.get_mut(&i).unwrap();
+        active.queue_authorized = std::mem::take(&mut task.next_step_queue)
+            && matches!(job, Job::Step(..))
+            && task.pending.is_some();
+        self.active.insert(i, active);
         let worker = sink.clone();
         let handle = tokio::spawn(async move { work.execute(job, rx, worker).await });
         tokio::spawn(async move {
@@ -2063,12 +2127,41 @@ impl Engine {
             Message::Signal(Signal::ClientFinished { success }) => {
                 a.clock = None;
                 a.steerable = false;
+                a.goal_turn = None;
                 t.disarm();
                 if !success {
                     a.queue_authorized = false;
                     a.queue_blocked = true;
                 } else if matches!(a.job, Job::Turn(..) | Job::Step(..)) {
                     t.dispatched = None;
+                }
+            }
+            Message::Signal(Signal::Design(design)) => {
+                if a.stopping || !a.sent || self.closing {
+                    return Ok(());
+                }
+                let candidate = &design.summary;
+                ensure!(
+                    candidate.ids[0] == design.base.id
+                        && candidate.ids[0] != candidate.ids[1]
+                        && !candidate.files.is_empty()
+                        && !candidate.reviewed
+                        && candidate.kept.is_none()
+                        && crate::project::slug_ok(&candidate.slug),
+                    "Invalid comparison from Opus"
+                );
+                if !t
+                    .designs
+                    .iter()
+                    .any(|d| d.summary.ids == candidate.ids && d.summary.slug == candidate.slug)
+                {
+                    t.note(
+                        "system",
+                        "Designs ready",
+                        &format!("{} · Compare Astra and Opus in Designs.", candidate.slug),
+                        "",
+                    );
+                    t.designs.push(*design);
                 }
             }
             Message::Signal(Signal::Reviewer(account)) => {
@@ -2086,8 +2179,10 @@ impl Engine {
             }
             Message::Signal(Signal::DelegateUnmetered) => {
                 a.missing_usage = true;
-                a.queue_authorized = false;
-                a.queue_blocked = true;
+                if a.job.goal_run() && t.goal.as_ref().is_some_and(|g| g.token_budget != 0) {
+                    a.queue_authorized = false;
+                    a.queue_blocked = true;
+                }
                 t.note(
                     "system",
                     "Specialist usage missing",
@@ -2164,7 +2259,22 @@ impl Engine {
                     t.refresh_owner();
                 }
             }
-            Message::Signal(Signal::Steerable) => a.steerable = matches!(a.job, Job::Turn(..)),
+            Message::Signal(Signal::Steerable) => {
+                a.steerable = matches!(a.job, Job::Turn(..) | Job::Step(..))
+            }
+            Message::Signal(Signal::GoalSteerable(turn)) => {
+                if matches!(a.job, Job::Native(NativeOperation::Goal { .. }))
+                    && a.sent
+                    && !a.stopping
+                {
+                    a.goal_turn = Some(turn);
+                    a.steerable = true;
+                }
+            }
+            Message::Signal(Signal::SteeringClosed) => {
+                a.steerable = false;
+                a.goal_turn = None;
+            }
             Message::Signal(Signal::Approval(key, prompt)) => {
                 if a.stopping {
                     return Ok(());
@@ -2260,6 +2370,29 @@ impl Engine {
                 }
                 t.end_participants(active.stopping || result.is_err());
                 let followup = t.goal_finished(&active, &result, self.closing);
+                // A native client may complete a request because a goal
+                // paused, exhausted its budget or hit a blocker. Only real
+                // completion authorizes a separate follow-up.
+                let scheduled = active.queue_authorized
+                    && !self.closing
+                    && !active.stopping
+                    && active.account.is_some()
+                    && active.account == t.account
+                    && t.session.is_some()
+                    && t.pending.is_some()
+                    && matches!(
+                        result,
+                        Ok(Outcome::ChatComplete | Outcome::NativeComplete | Outcome::Saved(_))
+                    );
+                let deliver = scheduled
+                    && (matches!(active.job, Job::Turn(..))
+                        || (active.job.goal_run()
+                            && t.goal
+                                .as_ref()
+                                .is_some_and(|g| g.state == goals::State::Complete)));
+                if scheduled && matches!(followup, Some(Job::Step(..))) {
+                    t.next_step_queue = true;
+                }
                 if active.stopping && !matches!(active.job, Job::Write) {
                     if let Ok(Outcome::Prepared(b)) = result {
                         t.base = Some(b);
@@ -2283,15 +2416,6 @@ impl Engine {
                         Ok(Outcome::ChatComplete) => {
                             t.phase = Phase::Ready;
                             t.status.clear();
-                            if active.queue_authorized
-                                && active.account.is_some()
-                                && !self.closing
-                                && t.session.is_some()
-                                && let Some(message) = t.pending.take()
-                            {
-                                t.user(&message);
-                                return self.plan(i, Job::Turn(message, true));
-                            }
                         }
                         Ok(Outcome::Prepared(base)) => {
                             t.base = Some(base);
@@ -2347,16 +2471,6 @@ impl Engine {
                                 if let Some(report) = &mut t.visual {
                                     report.mark_stale();
                                 }
-                            }
-                            if active.queue_authorized
-                                && active.account.is_some()
-                                && matches!(active.job, Job::Turn(..))
-                                && !self.closing
-                                && t.session.is_some()
-                                && let Some(message) = t.pending.take()
-                            {
-                                t.user(&message);
-                                return self.plan(i, Job::Turn(message, true));
                             }
                         }
                         Ok(Outcome::Pass) => match active.job {
@@ -2434,6 +2548,12 @@ impl Engine {
                 }
                 if let Some(job) = followup {
                     return self.plan(i, job);
+                }
+                if deliver {
+                    let task = self.tasks.get_mut(&i).unwrap();
+                    let message = task.pending.take().context("Missing queued follow-up")?;
+                    task.user(&message);
+                    return self.plan(i, Job::Turn(message, true));
                 }
             }
         }
@@ -2722,13 +2842,26 @@ impl Work {
                     // Resolve only the owner's current request. A tool response,
                     // generated project context or a queued draft cannot publish files.
                     let uploads = if checkpoint {
+                        let scope = self.upload_scope()?;
                         let text = match &job {
                             Job::Turn(text, false) if text.is_empty() => &self.task.objective,
                             Job::Turn(text, _) | Job::Step(_, text) => text,
-                            Job::Native(NativeOperation::Goal { objective, .. }) => objective,
+                            Job::Native(NativeOperation::Goal { objective, .. }) => {
+                                if let Some(owner) =
+                                    self.task.goal.as_ref().and_then(|goal| goal.brief.as_ref())
+                                {
+                                    ensure!(
+                                        objective.contains(&crate::uploads::goal_path(owner)),
+                                        "Goal instructions changed since the native goal was saved"
+                                    );
+                                    scope.publish_goal(owner)?;
+                                    owner
+                                } else {
+                                    objective
+                                }
+                            }
                             _ => unreachable!("unexpected editable operation"),
                         };
-                        let scope = self.upload_scope()?;
                         let files = scope.publish(text)?;
                         Some((std::sync::Arc::new(scope), files))
                     } else {

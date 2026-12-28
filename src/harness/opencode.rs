@@ -391,7 +391,7 @@ pub(super) async fn run(
                         }
                         None => emit(Signal::Status("Approval expired".into())),
                     },
-                    Some(Control::Steer(_)) => emit(Signal::Status(
+                    Some(Control::Steer(_) | Control::SteerGoal { .. }) => emit(Signal::Status(
                         "OpenCode has no verified live steering. Send a follow-up when it finishes.".into(),
                     )),
                     Some(Control::Child { .. }) => emit(Signal::Status(

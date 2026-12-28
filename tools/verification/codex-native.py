@@ -15,6 +15,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 
 
 def launch():
@@ -106,22 +107,21 @@ const recheck = JSON.parse(await tools.mark_message({
 }))
 text([test, review, retest, recheck])
 """}
-    if number == 2:
-        # Exercise the long-running cell path deterministically, without
-        # waiting for the default 30-second yield timer.
-        exchange = next(i for i in inputs if i.get("call_id") == "exchange"
-                        and i["type"] == "custom_tool_call_output")
-        line = exchange["output"].splitlines()[0]
+    # A steer can return control to the model while the same cell is
+    # still running. Continue the wait without repeating any assignment.
+    output = next(i["output"] for i in reversed(inputs)
+                  if i["type"] in ("custom_tool_call_output", "function_call_output")
+                  and (i.get("call_id") or "").startswith(("exchange", "read-reports-")))
+    if isinstance(output, str):
+        line = output.splitlines()[0]
         if not line.startswith("Script running with cell ID "):
             return answer("Missing code-mode cell handle")
         return {"type": "function_call", "namespace": "functions", "name": "wait",
-                "call_id": "read-reports", "arguments": json.dumps({
+                "call_id": f"read-reports-{number}", "arguments": json.dumps({
                     "cell_id": line.split()[-1], "yield_time_ms": 20000})}
     # Read the actual nested outputs as seen by the coordinating model.
     try:
-        exchange = next(i for i in inputs if i["type"] == "function_call_output"
-                        and i.get("call_id") == "read-reports")
-        replies = json.loads(exchange["output"][-1]["text"])
+        replies = json.loads(output[-1]["text"])
         ids = [reply["agent_id"] for reply in replies]
         answers = [(reply["role"], reply["answer"]) for reply in replies]
     except (ValueError, KeyError, TypeError, IndexError, StopIteration):
@@ -138,7 +138,14 @@ def respond(request, mode, full, number):
     if mode == "compact":
         return answer("Original answer" if number == 1 else "Checkpoint summary")
     if mode == "goals":
-        return answer(f"Goal report {number}")
+        if number == 3:
+            # Keep the first resumed turn open while the installed client
+            # handles the steering request sent at turn/started.
+            time.sleep(0.35)
+        messages = [part.get("text") for item in request["input"] if item.get("role") == "user"
+                    for part in item["content"]]
+        marker = " Keyboard request received" if "Check keyboard navigation too" in messages else ""
+        return answer(f"Goal report {number}{marker}")
     if mode == "delegation":
         return delegation(request, number)
 

@@ -806,6 +806,81 @@ fn clipping_large_command_output_keeps_first_and_last_diagnostics() {
 }
 
 #[tokio::test]
+async fn synthetic_service_errors_use_only_safe_diagnostics_and_never_supply_answers() {
+    for (script, hint) in [
+        (
+            r#"reply(text("HIDDEN image dimensions exceed the limit"), model="<synthetic>", error="unknown", api_error_status=400)
+send(type="result",subtype="success",is_error=True,result="HIDDEN")"#,
+            "HTTP 400). Reduce the image dimensions",
+        ),
+        (
+            r#"reply(text("HIDDEN"), model="<synthetic>", error="unknown")
+send(type="result",subtype="success",is_error=True,api_error_status=400,result="HIDDEN")"#,
+            "HTTP 400). Claude rejected",
+        ),
+        (
+            r#"reply(text("HIDDEN"), model="<synthetic>", error="unknown")
+send(type="result",subtype="error",is_error=True,result="HIDDEN")"#,
+            "Claude API error.",
+        ),
+        (
+            r#"send(type="result",subtype="error",is_error=True,api_error_status=413,result="HIDDEN")"#,
+            "HTTP 413",
+        ),
+    ] {
+        let (result, events) = play(script).await;
+        let error = result.unwrap_err();
+        assert!(
+            error.is::<ApiFailure>() && error.to_string().contains(hint),
+            "{error}"
+        );
+        assert!(!format!("{error:#} {events:?}").contains("HIDDEN"));
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, Signal::Answer(_) | Signal::Text(_)))
+        );
+    }
+}
+
+#[tokio::test]
+async fn unconfirmed_synthetic_errors_and_other_models_never_qualify_as_rejections() {
+    for (script, hint) in [
+        (
+            r#"reply(text("HIDDEN"), model="<synthetic>", error="unknown", api_error_status=400)"#,
+            "without confirming",
+        ),
+        (
+            r#"reply(text("HIDDEN"), model="other", error="unknown", api_error_status=400)"#,
+            "different model",
+        ),
+        (
+            r#"reply(text("HIDDEN"), model="<synthetic>", error="unknown")
+send(type="result",session_id="stale",is_error=True,api_error_status=400)"#,
+            "unexpected session",
+        ),
+        (
+            r#"reply(text("HIDDEN"), model="<synthetic>", error="unknown")
+raise SystemExit"#,
+            "before completion",
+        ),
+    ] {
+        let (result, events) = play(script).await;
+        let error = result.unwrap_err();
+        assert!(
+            !error.is::<ApiFailure>() && error.to_string().contains(hint),
+            "{error}"
+        );
+        assert!(!format!("{error:#} {events:?}").contains("HIDDEN"));
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, Signal::Answer(_) | Signal::Text(_)))
+        );
+    }
+}
+
+#[tokio::test]
 async fn parent_model_and_permission_checks_stay_active() {
     for frame in [
         r#"reply(text("HIDDEN"),model="other")"#,

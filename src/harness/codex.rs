@@ -642,7 +642,7 @@ fn dispatch(t: &Turn, thread: &str, images: &[String]) -> Result<Value> {
         } => {
             ensure!(
                 *token_budget <= i64::MAX as u64
-                    && (1..=4_000).contains(&objective.trim().chars().count()),
+                    && (1..=MAX_GOAL_CHARS).contains(&objective.trim().chars().count()),
                 "A Codex goal needs an objective up to 4,000 characters and a supported budget."
             );
             ensure!(

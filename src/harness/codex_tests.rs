@@ -1508,6 +1508,132 @@ reply("thread/goal/get",goal=None)
 }
 
 #[tokio::test]
+async fn native_goal_steering_binds_each_click_and_receipt_to_one_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let turn = fixture_turn(&dir, bounded_goal(2));
+    let sent_in_gap = std::sync::atomic::AtomicBool::new(false);
+    let (result, events) = wire(
+        &turn,
+        r#"
+reply("thread/goal/get",goal=None)
+resume()
+activate()
+def steer(turn):
+    r=expect("turn/steer")
+    p=r["params"]
+    assert p["threadId"]=="main" and p["expectedTurnId"]==turn, r
+    assert p["input"]==[dict(type="text",text="Inspect "+turn,text_elements=[])], r
+    assert p["clientUserMessageId"], r
+    return r
+begin("main","first")
+begin("main","first")
+first=steer("first")
+finish()
+finish()
+begin("main","second")
+reply("thread/goal/set",goal=goal("paused",1,1))
+second=steer("second")
+assert first["params"]["clientUserMessageId"]!=second["params"]["clientUserMessageId"]
+# An old response is legitimate for its own request. A mismatched turn
+# on the current request is not, and duplicate receipts cannot repair it.
+send(id=first["id"],result=dict(turnId="first"))
+send(id=second["id"],result=dict(turnId="first"))
+send(id=second["id"],result=dict(turnId="second"))
+finish(turn="second")
+"#,
+        true,
+        |s, tx| {
+            let stale = || Control::SteerGoal {
+                turn: "first".into(),
+                text: "Stale click".into(),
+            };
+            match s {
+                Signal::GoalSteerable(id) => {
+                    if id == "second" {
+                        tx.send(stale()).unwrap();
+                    }
+                    tx.send(Control::SteerGoal {
+                        turn: id.clone(),
+                        text: format!("Inspect {id}"),
+                    })
+                    .unwrap();
+                }
+                Signal::SteeringClosed
+                    if !sent_in_gap.swap(true, std::sync::atomic::Ordering::Relaxed) =>
+                {
+                    tx.send(stale()).unwrap();
+                }
+                _ => {}
+            }
+        },
+    )
+    .await;
+    result.unwrap();
+    let receipts: Vec<_> = events
+        .iter()
+        .filter_map(|s| match s {
+            Signal::GoalSteerable(id) => Some(id.as_str()),
+            Signal::SteeringClosed => Some("closed"),
+            Signal::Steerable => panic!("a goal cannot use turn-agnostic steering"),
+            Signal::Status(text) if text.contains("Steering") || text.contains("not sent") => {
+                Some(text.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        receipts,
+        [
+            "first",
+            "closed",
+            "No matching goal turn. The instruction was not sent.",
+            "second",
+            "No matching goal turn. The instruction was not sent.",
+            "Steering delivered",
+            "Steering declined or stale. Send a new follow-up.",
+            "closed",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn native_goal_steering_closes_and_reports_missing_receipts_on_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    let turn = fixture_turn(&dir, bounded_goal(0));
+    let (result, events) = wire(
+        &turn,
+        r#"
+reply("thread/goal/get",goal=None)
+resume()
+activate()
+begin("main","first")
+assert expect("turn/steer")["params"]["expectedTurnId"]=="first"
+assert expect("thread/goal/set")["params"]["status"]=="paused"
+assert expect("turn/interrupt")["params"]==dict(threadId="main",turnId="first")
+"#,
+        true,
+        |s, tx| {
+            if let Signal::GoalSteerable(id) = s {
+                tx.send(Control::SteerGoal {
+                    turn: id.clone(),
+                    text: "Inspect this turn".into(),
+                })
+                .unwrap();
+                tx.send(Control::Stop).unwrap();
+            }
+        },
+    )
+    .await;
+    assert!(result.unwrap_err().to_string().contains("Codex stopped"));
+    assert!(events.iter().any(|e| matches!(e, Signal::SteeringClosed)));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Signal::Status(s) if s=="Steering delivery not confirmed"))
+    );
+}
+
+#[tokio::test]
 async fn stale_native_goal_is_paused_before_resume_and_never_uses_turn_start() {
     let dir = tempfile::tempdir().unwrap();
     let turn = linked_goal(&dir, bounded_goal(2));

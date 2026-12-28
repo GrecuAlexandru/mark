@@ -981,6 +981,77 @@ impl Transcript {
     }
 }
 
+/// Only constructed as a returned error for a terminal provider rejection.
+/// Never forward the service's free text: it can echo prompt or file data.
+#[derive(Debug, Default)]
+pub(super) struct ApiFailure {
+    status: Option<u64>,
+    hint: Option<&'static str>,
+}
+
+fn api_status(v: &Value) -> Option<u64> {
+    v["api_error_status"]
+        .as_u64()
+        .filter(|code| (400..=599).contains(code))
+}
+
+impl ApiFailure {
+    fn observe(&mut self, v: &Value) {
+        self.status = api_status(v).or(self.status);
+        for text in v["message"]["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|block| block["text"].as_str())
+            .chain(v["result"].as_str())
+        {
+            let text = text[..text.floor_char_boundary(4096.min(text.len()))].to_ascii_lowercase();
+            if text.contains("image")
+                && (text.contains("dimension")
+                    || text.contains("pixel")
+                    || text.contains("too large"))
+            {
+                self.hint = Some("Reduce the image dimensions or send fewer images.");
+            } else if text.contains("prompt is too long")
+                || text.contains("context length")
+                || text.contains("too many tokens")
+            {
+                self.hint = Some(
+                    "The input exceeds the context window. Shorten the assignment or its attachments.",
+                );
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for ApiFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Claude API error")?;
+        if let Some(code) = self.status {
+            write!(f, " (HTTP {code})")?;
+        }
+        let guidance = match self.status {
+            Some(403) => "Claude denied access. Check this account and model before continuing.",
+            Some(413) => "The request was too large. Reduce the prompt or attachments.",
+            Some(429) => {
+                "Claude rate limit reached. Check the reset time under Accounts before continuing."
+            }
+            Some(500..=599) => {
+                "Claude is temporarily unavailable. Inspect local edits before continuing."
+            }
+            Some(400 | 422) => self
+                .hint
+                .unwrap_or("Claude rejected the request. Check the prompt and attachments."),
+            _ => self.hint.unwrap_or(
+                "Claude did not complete the request. Check the connection and local edits.",
+            ),
+        };
+        write!(f, ". {guidance}")
+    }
+}
+
+impl std::error::Error for ApiFailure {}
+
 pub(super) async fn run(
     pipe: &mut Pipe,
     t: &Turn,
@@ -1042,6 +1113,7 @@ pub(super) async fn run(
     let mut usage = usage::Claude::default();
     let mut compacted = false;
     let mut seen = HashSet::new();
+    let mut synthetic: Option<ApiFailure> = None;
     let start_limit = tokio::time::Instant::now() + Duration::from_secs(60);
     loop {
         let v = tokio::select! {
@@ -1052,7 +1124,7 @@ pub(super) async fn run(
                         if let Some(request)=pending.resolve(&key,emit) {request.answer(pipe,allow).await?}
                         else {emit(Signal::Status("Approval expired".into()));}
                     }
-                    Some(Control::Steer(_)) => emit(Signal::Status("Claude has no verified live steering. Send a follow-up when it finishes.".into())),
+                    Some(Control::Steer(_) | Control::SteerGoal { .. }) => emit(Signal::Status("Claude has no verified live steering. Send a follow-up when it finishes.".into())),
                     Some(Control::Child { .. }) => emit(Signal::Status("Claude Code does not expose direct control of this subagent.".into())),
                     Some(Control::Stop) | None => {
                         pipe.send(json!({"type":"control_request","request_id":Uuid::new_v4().to_string(),
@@ -1092,6 +1164,25 @@ pub(super) async fn run(
         if let Some(uuid) = field(&v, "uuid").filter(|s| s.len() <= 128)
             && !seen.insert(uuid.to_owned())
         {
+            continue;
+        }
+        // Claude Code emits local API diagnostics as assistant messages with
+        // a sentinel model. They are never model output, even without HTTP
+        // status. Only a matching failed terminal result confirms delivery.
+        if v["type"] == "assistant" && v["message"]["model"] == "<synthetic>" {
+            if root {
+                synthetic.get_or_insert_default().observe(&v);
+            }
+            continue;
+        }
+        if synthetic.is_some() && !(root && v["type"] == "result") {
+            ensure!(
+                !matches!(
+                    v["type"].as_str(),
+                    Some("assistant" | "control_request" | "stream_event")
+                ) && !init,
+                "Claude continued after reporting an API error. Check the session before retrying."
+            );
             continue;
         }
         if session.is_some() && root && !init {
@@ -1256,20 +1347,19 @@ pub(super) async fn run(
                 }
             }
             Some("result") if root => {
-                match v["api_error_status"].as_u64() {
-                    Some(401) => bail!(Problem::SignedOut(
-                        "Claude sign-in expired. Reconnect your Claude account.".into()
-                    )),
-                    Some(403) => bail!(
-                        "Claude denied access. Check this account and model before continuing."
-                    ),
-                    Some(429) => bail!(
-                        "Claude rate limit reached. Check the reset time under Accounts before continuing."
-                    ),
-                    Some(500..=599) => bail!(
-                        "Claude is temporarily unavailable. Inspect local edits before continuing."
-                    ),
-                    _ => {}
+                if synthetic.is_some() || api_status(&v).is_some() {
+                    ensure!(
+                        v["is_error"] == true,
+                        "Claude reported an API error without confirming a failed result. Check local changes before continuing."
+                    );
+                    let mut failure = synthetic.take().unwrap_or_default();
+                    failure.observe(&v);
+                    if failure.status == Some(401) {
+                        bail!(Problem::SignedOut(
+                            "Claude sign-in expired. Reconnect your Claude account.".into()
+                        ))
+                    }
+                    bail!(failure);
                 }
                 if v["subtype"] != "success" || v["is_error"] != false {
                     bail!(

@@ -117,12 +117,12 @@ impl Desk {
                 Command::Views,
                 IconName::Image,
                 if views {
-                    "Share screenshots with Opus"
+                    "Compare designs with Opus"
                 } else {
                     "Views need a trusted profile"
                 },
                 "/views",
-                "Let Mark send desktop and mobile screenshots to Opus. Adds /team with checkout access if no reviewer is selected.",
+                "Share desktop and mobile screenshots with Opus to propose a second design. Compare both in Chromium and choose which one to keep.",
             ),
         ] {
             let desk = desk.clone();

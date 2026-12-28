@@ -23,6 +23,9 @@ import threading
 MODEL = "claude-sonnet-4-6"
 REVIEW_MODEL = "claude-opus-5-6"
 REVIEW_PROMPT = "/compact @/tmp/label-fixture.txt\nReview the focus treatment."
+ORIGINAL = "/* owner adjustment */\noutline: none;\n"
+ALTERNATIVE = "/* owner adjustment */\noutline: 2px solid currentColor;\n"
+PROPOSAL = Path(".mark-proposal")
 SUMMARY = "The child wrote proof.txt and the parent wrote second.txt."
 
 
@@ -30,8 +33,8 @@ def launch():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--stdio", type=Path, required=True, metavar="CLAUDE")
     parser.add_argument("--checkout", type=Path, required=True)
-    parser.add_argument("--review", choices=("text", "images"),
-                        help="Exercise a writable Opus specialist")
+    parser.add_argument("--review", choices=("text", "images", "proposal", "rejected"),
+                        help="Exercise an Opus specialist or an isolated alternative")
     parser.add_argument("flags", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     cwd = args.checkout
@@ -89,13 +92,26 @@ def review(body, number, mode, checkout):
     if body.get("output_config", {}).get("effort") != "high":
         raise RuntimeError("The reviewer must use high effort")
     source = Path(checkout) / "control.css"
+    output = Path(checkout).parent / "design-output-fixture" / source.name
     if number == 2 and "owner adjustment" in json.dumps(body["messages"]):
+        if mode == "proposal":
+            return "Write", {"file_path": str(Path(checkout) / PROPOSAL / source.name), "content": ALTERNATIVE}
         return "Edit", {"file_path": str(source), "old_string": "outline: none;",
                         "new_string": "outline: 2px solid currentColor;"}
-    if number == 3 and source.read_text() == "/* owner adjustment */\noutline: 2px solid currentColor;\n":
+    if number == 3 and mode == "proposal":
+        if source.read_text() != ORIGINAL or output.read_text() != ALTERNATIVE:
+            raise RuntimeError("The proposed replacement must be staged separately")
+        return "Bash", {"command": "test ! -w control.css && test ! -w .git/HEAD && "
+                                   "(git diff --no-index -- control.css .mark-proposal/control.css; test $? = 1)",
+                        "description": "Check the proposed alternative against the read-only checkout"}
+    if number == 3 and source.read_text() == ALTERNATIVE:
         return "Bash", {"command": "test ! -w .git/HEAD && git diff -- control.css",
                         "description": "Check the shared diff and protected Git metadata"}
     if number == 4 and "+outline: 2px solid currentColor;" in json.dumps(body["messages"]):
+        if mode == "proposal":
+            if source.read_text() != ORIGINAL or output.read_text() != ALTERNATIVE:
+                raise RuntimeError("The checkout and private proposal changed unexpectedly")
+            return "text", "Proposed an alternative"
         return "text", "Reviewed both captures" if mode == "images" else "Reviewed the brief"
     if number != 1 or "PRIVATE_FIXTURE_FILE" in json.dumps(body):
         raise RuntimeError("Unexpected Opus input or implicit file expansion")
@@ -114,7 +130,7 @@ def review(body, number, mode, checkout):
         if not png.startswith(b"\x89PNG\r\n\x1a\n") or len(png) < 24:
             raise RuntimeError("Missing PNG content")
         sizes.append(struct.unpack(">II", png[16:24]))
-    if sizes != ([(32, 16), (16, 32)] if mode == "images" else []):
+    if sizes != ([(32, 16), (16, 32)] if mode in ("images", "proposal") else []):
         raise RuntimeError("Unexpected review images or image order")
     return "Read", {"file_path": str(source)}
 
@@ -159,6 +175,15 @@ class Messages(http.server.BaseHTTPRequestHandler):
             return
         self.server.calls += 1
         number = self.server.calls
+        if self.server.mode == "rejected":
+            error = json.dumps({"type": "error", "error": {"type": "invalid_request_error",
+                                "message": "Deliberately rejected fixture input"}}).encode()
+            self.send_response(400)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(error)))
+            self.end_headers()
+            self.wfile.write(error)
+            return
         try:
             if self.server.mode == "ordinary":
                 kind, content = respond(body, number)
@@ -194,12 +219,20 @@ def run_inside(host_net, checkout, mode, *flags):
         Path("/tmp/label-fixture.txt").write_text("PRIVATE_FIXTURE_FILE")
         Path("control.css").write_text("outline: none;\n")
         subprocess.run(["git", "add", "control.css"], check=True)
-        Path("control.css").write_text("/* owner adjustment */\noutline: none;\n")
+        Path("control.css").write_text(ORIGINAL)
         # Mirror Mark's Git mount inside the isolated namespace. All of these
         # paths, including the dirty source file, exist only in private tmpfs.
         git = str(Path.cwd() / ".git")
+        mounts = []
+        if mode == "proposal":
+            output = Path(checkout).parent / "design-output-fixture"
+            output.mkdir(mode=0o700)
+            layer = output.parent / "mounts"
+            (layer / PROPOSAL).mkdir(parents=True)
+            mounts = ["--overlay-src", checkout, "--overlay-src", str(layer), "--ro-overlay", checkout,
+                      "--bind", str(output), str(Path(checkout) / PROPOSAL)]
         command = ["/usr/bin/bwrap", "--die-with-parent", "--bind", "/", "/", "--dev", "/dev",
-                   "--ro-bind", git, git, "--chdir", checkout, "--", *command]
+                   *mounts, "--ro-bind", git, git, "--chdir", checkout, "--", *command]
     with http.server.HTTPServer(("127.0.0.1", 0), Messages) as server:
         server.calls = 0
         server.mode = mode
@@ -211,10 +244,15 @@ def run_inside(host_net, checkout, mode, *flags):
         os.environ.update(CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1", DISABLE_AUTOUPDATER="1",
                           CLAUDE_CODE_DISABLE_BACKGROUND_TASKS="1", ANTHROPIC_AUTH_TOKEN="fixture",
                           ANTHROPIC_BASE_URL=f"http://127.0.0.1:{server.server_port}")
-        subprocess.run(command, check=True, timeout=35)
-        if mode != "ordinary" and (server.calls != 4 or
-                                    any(Path("/home/.claude/projects").rglob("*.jsonl"))):
-            raise RuntimeError("Expected a complete local edit and no stored review transcript")
+        result = subprocess.run(command, timeout=35)
+        if result.returncode != (1 if mode == "rejected" else 0):
+            raise RuntimeError(f"Unexpected client exit status {result.returncode} in {mode}")
+        # A single SDK message can try several API feature combinations
+        # on HTTP 400. Every attempt is rejected before any tool is issued.
+        valid_calls = server.calls >= 1 if mode == "rejected" else server.calls == 4
+        if mode != "ordinary" and (not valid_calls or
+                                   any(Path("/home/.claude/projects").rglob("*.jsonl"))):
+            raise RuntimeError(f"Unexpected requests ({server.calls}) or stored review transcript in {mode}")
 
 
 if __name__ == "__main__":

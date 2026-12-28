@@ -772,3 +772,63 @@ fn uploads_only_expose_sent_copies_read_only_across_clients_and_live_children() 
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires Bubblewrap and Linux user namespaces"]
+fn design_comparison_reads_live_checkout_and_writes_only_proposals() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let repo = temp.path().join("repo");
+    let state = temp.path().join("state");
+    fs::create_dir(&repo)?;
+    fs::create_dir(&state)?;
+    crate::tests::init(&repo)?;
+    fs::write(repo.join("button.tsx"), "Astra")?;
+    let output = tempfile::Builder::new()
+        .prefix("design-output-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(&state)?;
+    fs::create_dir_all(output.path().join("mounts/.mark-proposal"))?;
+    fs::create_dir(output.path().join("files"))?;
+    let scope = crate::uploads::Scope::in_root(&state, "p", "c", "t")?;
+    scope.publish_goal("Build a button")?;
+    let (mut cmd, _) = isolated(
+        Provider::Claude,
+        &repo,
+        &state.join("worker"),
+        &state,
+        &TurnOptions {
+            delegate: Some(delegation::Role::DesignReview),
+            design_output: Some(output.path().into()),
+            uploads: Some(std::sync::Arc::new(scope)),
+            ..Default::default()
+        },
+    )?;
+    cmd.args([
+        "--",
+        "/bin/sh",
+        "-ec",
+        r#"
+        test "$(cat button.tsx)" = Astra
+        test "$(cat "$1")" = 'Build a button'
+        ! echo wrong > "$1"
+        ! echo wrong > button.tsx
+        ! touch .git/wrong
+        printf Opus > .mark-proposal/button.tsx
+    "#,
+        "probe",
+        &crate::uploads::goal_path("Build a button"),
+    ]);
+    let result = cmd.into_std().output()?;
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(fs::read_to_string(repo.join("button.tsx"))?, "Astra");
+    assert!(!repo.join(".mark-proposal").exists());
+    assert_eq!(
+        fs::read_to_string(output.path().join("files/button.tsx"))?,
+        "Opus"
+    );
+    Ok(())
+}

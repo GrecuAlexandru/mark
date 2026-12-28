@@ -131,6 +131,7 @@ pub struct Choice {
 }
 #[derive(Clone, Debug, Default)]
 pub struct Panel {
+    pub designs: Vec<crate::design::Summary>,
     pub goal: Option<Box<crate::engine::goals::Goal>>,
     pub goal_running: bool,
     pub replaces_goal: bool,
@@ -162,6 +163,7 @@ pub struct Panel {
     pub can_resume: bool,
     pub can_start_goal: bool,
     pub can_steer: bool,
+    pub goal_turn: Option<String>,
     pub can_undo: bool,
     pub needs_check: bool,
     pub can_check: bool,
@@ -191,6 +193,10 @@ pub enum Action {
     Continue(Provider, String),
     Resume(String),
     Steer(String),
+    SteerGoal {
+        turn: String,
+        text: String,
+    },
     Stop,
     Decide(String, bool),
     Visual(String),

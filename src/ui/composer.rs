@@ -7,9 +7,13 @@ use gpui::component::menu::DropdownMenu;
 mod team;
 
 /// Visible before sending a team message or starting a saved goal. The
-/// screenshot directive is independent of the specialist's file access.
-pub(super) fn opus_access() -> impl IntoElement + use<> {
-    let scope = "Opus can read and edit project files and run commands.";
+/// visual workflow keeps Opus's proposal separate for comparison.
+pub(super) fn opus_access(views: bool) -> impl IntoElement + use<> {
+    let scope = if views {
+        "Astra designs first. Opus can propose a second version for you to compare."
+    } else {
+        "Opus can read and edit project files and run commands."
+    };
     caption(scope)
         .line_height(px(18.))
         .id("opus-access")
@@ -112,6 +116,7 @@ impl Desk {
                         el.child(heading(s).pb_1())
                     })
                     .children(status)
+                    .children(self.designs_link(cx))
                     .children(self.goal_link(cx))
                     .children(self.problem(cx))
                     .child(self.composer(DockLimits::FULL, window, cx)),
@@ -119,6 +124,7 @@ impl Desk {
     }
 
     pub(super) fn dock(&mut self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let designs = self.designs_link(cx);
         let goal = self.goal_link(cx);
         let problem = self.problem(cx);
         let draft = self.draft_bar(cx);
@@ -127,8 +133,12 @@ impl Desk {
         let queued = panel.is_some_and(|p| p.pending.is_some());
         let expanded = queued && self.agents.thread.pending_open;
         let height = f32::from(chrome::content_size(window).height) - chrome::HEIGHT;
-        let details = if goal.is_some() || problem.is_some() || draft.is_some() {
+        let details = if designs.is_some() || goal.is_some() || problem.is_some() || draft.is_some()
+        {
             let mut max = 0_f32;
+            if designs.is_some() {
+                max += ROW + 8.;
+            }
             if goal.is_some() {
                 max += ROW + 8.;
             }
@@ -175,6 +185,7 @@ impl Desk {
                         .gap_2()
                         .max_h(px(max))
                         .overflow_y_scroll()
+                        .children(designs)
                         .children(goal)
                         .children(problem)
                         .children(draft),
@@ -359,6 +370,8 @@ impl Desk {
             "Stop checks"
         } else if self.viewing_child() {
             "Stop entire turn"
+        } else if p.goal_running {
+            "Stop goal"
         } else {
             "Stop agent"
         }
@@ -366,6 +379,15 @@ impl Desk {
 
     pub(super) fn stop_button(&self, p: &Panel, cx: &Context<Self>) -> Button {
         let name = self.stop_label(p);
+        if p.goal_running {
+            return action("stop-agent", "Stop")
+                .icon(Icon::new(IconName::Square).size(px(12.)))
+                .accessibility_label(name)
+                .tooltip("Stop the goal and its agents now. Queued instructions stay unsent.")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.command(Action::Stop, cx);
+                }));
+        }
         Button::new("stop-agent")
             .primary()
             .child(div().size(px(10.)).rounded(px(2.)).bg(rgb(BASE)))
@@ -555,12 +577,19 @@ impl Desk {
 
     fn queued(&self, message: &str, limits: DockLimits, cx: &Context<Self>) -> Div {
         let open = self.agents.thread.pending_open;
-        let scheduled = self
-            .agents
-            .panels
-            .get(&self.index)
-            .is_some_and(|p| p.scheduled);
-        let draft = message.to_owned();
+        let panel = self.agents.panels.get(&self.index);
+        let scheduled = panel.is_some_and(|p| p.scheduled);
+        let timing = if !scheduled {
+            "Unsent"
+        } else if panel.is_some_and(|p| p.goal_running) {
+            "After goal"
+        } else {
+            "Next"
+        };
+        let draft = (!scheduled).then(|| message.to_owned());
+        // Appending adds a paragraph to the same follow-up. Include more
+        // than the first line so the new instruction is visible immediately.
+        let summary = crate::uploads::chat_title(message);
         column()
             .px_3()
             .pt_2()
@@ -568,12 +597,13 @@ impl Desk {
             .child(
                 row()
                     .child(icon(IconName::Clock, 14., MUTED))
-                    .child(caption(if scheduled { "Next" } else { "Unsent" }))
+                    .child(caption(timing).flex_shrink_0())
                     .child(
                         div()
                             .id("queued-message")
                             .role(Role::Button)
                             .aria_label("Queued message")
+                            .aria_description(summary.clone())
                             .aria_expanded(open)
                             .test_support()
                             .cursor_pointer()
@@ -594,20 +624,14 @@ impl Desk {
                                     )
                                     .into_any_element()
                             } else {
-                                text(
-                                    uploads::display(message.lines().next().unwrap_or_default()),
-                                    UI,
-                                    BODY,
-                                )
-                                .truncate()
-                                .into_any_element()
+                                text(summary, UI, BODY).truncate().into_any_element()
                             })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.agents.thread.pending_open = !this.agents.thread.pending_open;
                                 cx.notify();
                             })),
                     )
-                    .when(!scheduled, |r| {
+                    .when_some(draft, |r, draft| {
                         r.child(
                             action("edit-pending", "Edit")
                                 .ghost()
@@ -689,11 +713,27 @@ impl Desk {
         };
         let draft = field.read(cx).value();
         let agents = self.project.profile.is_some();
-        let opus = agents
-            && self.agents.provider(self.index) == Provider::Codex
-            && crate::harness::delegation::instruction(&draft)
-                .grant
-                .reviews();
+        let grant = crate::harness::delegation::instruction(&draft).grant;
+        let opus = agents && self.agents.provider(self.index) == Provider::Codex && grant.reviews();
+        let panel = self.agents.panels.get(&self.index);
+        let target = panel
+            .filter(|_| self.has_task())
+            .and_then(|p| self.followup_target(p));
+        let goal_hint = panel
+            .filter(|p| p.goal_running && !brief && !self.viewing_child())
+            .map(|p| match target {
+                Some(Followup::Steer) if p.can_queue => {
+                    "Enter steers now. Queue sends after the goal finishes."
+                }
+                Some(Followup::Steer) => "Enter steers the current goal now.",
+                Some(Followup::Queue) => "Press Enter to send after the goal finishes.",
+                _ if p.approval.is_some() => "Waiting for your decision.",
+                _ if p.status == "Stopping" => "Stopping the goal…",
+                _ => "Waiting for the goal to accept instructions.",
+            });
+        if goal_hint.is_some() {
+            limits.rows = limits.rows.saturating_sub(1).max(1);
+        }
         let attachments = self.attachment_note(&draft, cx);
         let previews = self.upload_previews(&draft, cx);
         if previews.is_some() {
@@ -733,10 +773,6 @@ impl Desk {
         }
         let focused = field.read(cx).focus_handle(cx).is_focused(window);
         let empty = draft.trim().is_empty();
-        let panel = self.agents.panels.get(&self.index);
-        let target = panel
-            .filter(|_| self.has_task())
-            .and_then(|p| self.followup_target(p));
         let input = Textarea::new(field)
             .on_paste(Self::upload_paste(cx))
             .appearance(false)
@@ -776,6 +812,8 @@ impl Desk {
                     Some(effort) => format!("{} {effort}", self.model_name(choice, cx)),
                     None => self.model_name(choice, cx),
                 })
+                .min_w_0()
+                .truncate()
                 .px_2(),
             );
         }
@@ -800,13 +838,25 @@ impl Desk {
             .border_color(rgb(if focused { 0x4c4c4c } else { EDGE }))
             .bg(rgb(RAISED))
             .children(queued)
+            .when_some(goal_hint, |el, hint| {
+                el.child(
+                    caption(hint)
+                        .id("goal-input-status")
+                        .test_support()
+                        .role(Role::Status)
+                        .aria_label(hint)
+                        .px_3()
+                        .pt_1()
+                        .line_height(px(18.)),
+                )
+            })
             .children(self.extension_link(cx))
             .when_some(previews, |el, strip| {
                 el.child(div().px_3().pt_2().child(strip))
             })
             .when_some(attachments, |el, note| el.child(div().px_3().child(note)))
             .when(opus, |el| {
-                el.child(div().px_3().pt_1().child(opus_access()))
+                el.child(div().px_3().pt_1().child(opus_access(grant.views())))
             })
             .when(aside, |el| {
                 el.child(self.child_destination(panel, target, empty, cx))
@@ -885,11 +935,14 @@ impl Desk {
         let selection = self.agents.thread.agent.as_deref().unwrap_or_default();
         let child = panel.and_then(|p| p.participants.iter().find(|c| c.id == selection));
         let destination = match target {
+            Some(Followup::Queue) if panel.is_some_and(|p| p.goal_running) => {
+                "Enter queues for after the goal"
+            }
             Some(Followup::Queue) => "Enter queues for the orchestrator",
             Some(Followup::Start(_)) => "Enter starts a new session",
             Some(_) => "Enter sends to the orchestrator",
             None if panel.is_some_and(|p| p.approval.is_some()) => "Waiting for your decision",
-            None if panel.is_some_and(|p| p.goal_running) => "Goal running · lead input paused",
+            None if panel.is_some_and(|p| p.goal_running) => "Waiting for goal input",
             None => "Orchestrator unavailable",
         };
         let mut bar = row()
@@ -1004,24 +1057,69 @@ impl Desk {
                 })),
             );
         }
-        if target == Some(Followup::Steer) && p.can_queue && p.pending.is_none() && !empty {
+        if p.can_queue && (p.goal_running || (target == Some(Followup::Steer) && !empty)) {
+            let index = self.index;
+            let timing = match (p.goal_running, p.pending.is_some()) {
+                (true, true) => "Append to the follow-up sent after the goal finishes",
+                (true, false) => "Send after the goal finishes",
+                (false, true) => "Append to the follow-up sent after this turn",
+                (false, false) => "Send after the current turn finishes",
+            };
             bar = bar.child(
                 action("queue", "Queue")
-                    .ghost()
-                    .tooltip("Send after the current turn finishes")
-                    .on_click(cx.listener(|this, _, window, cx| {
+                    .when(target == Some(Followup::Queue), |b| b.primary())
+                    .when(target != Some(Followup::Queue), |b| b.ghost())
+                    .disabled(empty || self.uploading() || target.is_none())
+                    .tooltip(timing)
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         let msg = this.agents.reply.read(cx).value().to_string();
                         if !msg.trim().is_empty()
+                            && this.index == index
+                            && this.loaded
+                            && this.agents.confirm.is_none()
                             && this
                                 .agents
                                 .panels
                                 .get(&this.index)
-                                .is_some_and(|p| p.can_queue && p.pending.is_none())
+                                .is_some_and(|p| p.can_queue)
                         {
                             this.send_message(Action::Enqueue(msg), window, cx);
                         }
                     })),
             );
+        }
+        if p.goal_running {
+            // Stop stays at the same edge even while typing or changing turns.
+            if target == Some(Followup::Steer) {
+                let turn = p.goal_turn.clone();
+                let index = self.index;
+                let steer = send(
+                    "steer",
+                    IconName::ArrowUp,
+                    "Steer",
+                    "Send now to the orchestrator  Enter",
+                )
+                .disabled(empty || self.uploading())
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if this.index == index
+                        && this.agents.panels.get(&index).is_some_and(|p| {
+                            p.goal_turn == turn && this.followup_target(p) == Some(Followup::Steer)
+                        })
+                    {
+                        this.submit_followup(window, cx);
+                    }
+                }));
+                // A pointer press on the previous turn must not activate its successor.
+                bar = bar.child(
+                    div()
+                        .id(format!(
+                            "goal-steer-{index}-{}",
+                            p.goal_turn.as_deref().unwrap_or_default()
+                        ))
+                        .child(steer),
+                );
+            }
+            return bar.child(self.stop_button(p, cx).ml_1());
         }
         let running = matches!(p.phase, Phase::Running | Phase::Queued | Phase::Checking);
         let submit = cx.listener(|this, _: &ClickEvent, window: &mut Window, cx| {
@@ -1042,7 +1140,11 @@ impl Desk {
                 "queue",
                 IconName::ArrowUp,
                 "Queue",
-                "Send after the current turn finishes  Enter",
+                if p.pending.is_some() {
+                    "Append to the queued follow-up  Enter"
+                } else {
+                    "Send after the current turn finishes  Enter"
+                },
             )),
             Some(Followup::Resume) if p.uncertain => Some(send(
                 "resume-agent",
@@ -1136,7 +1238,9 @@ impl Desk {
 
     pub(super) fn may_choose_model(&self) -> bool {
         self.agents.panels.get(&self.index).is_none_or(|p| {
-            !active(p.phase) && !matches!(p.phase, Phase::Applied | Phase::Conflict)
+            !p.goal_running
+                && !active(p.phase)
+                && !matches!(p.phase, Phase::Applied | Phase::Conflict)
         })
     }
 

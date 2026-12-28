@@ -13,6 +13,7 @@ mod catalog;
 mod chat;
 mod chrome;
 mod composer;
+mod designs;
 mod draft;
 mod extensions;
 mod find;
@@ -204,6 +205,7 @@ struct Desk {
     tx: Handle,
     state: State,
     review_owner: Option<usize>,
+    designs: designs::Designs,
     frozen_pair: Option<[String; 2]>,
     agents: AgentUi,
     history: Vec<Entry>,
@@ -427,6 +429,7 @@ impl Desk {
             tx,
             state: State::Idle,
             review_owner: None,
+            designs: Default::default(),
             frozen_pair: None,
             agents: AgentUi::new(window, cx),
             history: vec![],
@@ -548,6 +551,7 @@ impl Desk {
             Event::Failed(s) => self.state = State::Error(s),
             Event::Stopped => {
                 self.state = State::Idle;
+                self.designs.review = None;
                 self.review_owner = None;
                 self.frozen_pair = None;
             }
@@ -596,10 +600,11 @@ impl Desk {
             && panel.approval.is_some()
             && before.and_then(|p| p.approval.as_ref()) != panel.approval.as_ref();
         let focus_input = here
+            && !self.designs.open
             && self.is_chat()
             && self.loaded
             && self.focus.is_focused(window)
-            && (panel.can_queue || panel.can_resume)
+            && (panel.can_steer || panel.can_queue || panel.can_resume)
             && !before.is_some_and(|p| p.can_queue || p.can_resume || p.can_steer);
         let titled = self.title_from(i, &panel, window, cx);
         if decision {
@@ -610,6 +615,7 @@ impl Desk {
             self.extensions = Default::default();
             self.finder = None;
         }
+        self.receive_designs(i, &panel);
         self.receive_panel(i, panel, window, cx);
         if let Some(account) = account {
             self.fetch_model_list(account, cx);
@@ -623,7 +629,7 @@ impl Desk {
             if crew || titled {
                 self.notify_background(window, cx);
             }
-        } else if here && (shape || titled) {
+        } else if (here && (shape || titled)) || (self.designs.open && shape) {
             cx.notify();
         } else {
             if here {
@@ -694,6 +700,7 @@ impl Desk {
             self.git = None;
             self.extensions = Default::default();
             self.renaming = None;
+            self.designs.close();
             self.agents.switch(self.index, i, window, cx);
             self.upload = None;
             self.index = i;
@@ -753,6 +760,7 @@ impl Desk {
             && !self.is_chat()
             && self.project.is_available(self.index)
         {
+            self.designs.review = None;
             self.review_owner = Some(self.index);
             self.frozen_pair = None;
             self.state = State::Loading("Preparing previews".into());
@@ -885,6 +893,13 @@ impl Desk {
             }
             return;
         }
+        if self.designs.open && self.finder.is_none() {
+            if key.key == "escape" {
+                self.leave_designs(window, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
         if self.models.open
             || (key.modifiers.control && key.key == "m" && self.agents.confirm.is_none())
         {
@@ -960,7 +975,7 @@ impl Desk {
             "r" if key.modifiers.control && key.modifiers.shift => {
                 if self.busy()
                     && let Some(i) = self.review_owner
-                    && (i != self.index || self.visible.is_empty())
+                    && (i != self.index || (!self.is_chat() && self.visible.is_empty()))
                 {
                     self.jump_to(i, window, cx);
                 } else {
@@ -1018,6 +1033,9 @@ impl Desk {
         }
         if self.finder.is_some() {
             return self.search_view(cx).into_any_element();
+        }
+        if self.designs.open {
+            return self.designs_view(cx).into_any_element();
         }
         if self.is_chat() && !self.has_task() {
             return self.fresh_view(window, cx).into_any_element();

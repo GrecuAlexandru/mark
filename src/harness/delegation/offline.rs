@@ -55,9 +55,30 @@ async fn exchange(pipe: &mut Pipe, turn: &mut Turn) -> Result<()> {
     )
     .await?;
     pipe.send(json!({"method":"initialized"})).await?;
-    let (_sender, mut controls) = mpsc::unbounded_channel();
+    let (sender, mut controls) = mpsc::unbounded_channel();
     let record = Mutex::new(Record::default());
-    let emit = |signal| record.lock().unwrap().accept(signal);
+    let emit = |signal| {
+        let mut record = record.lock().unwrap();
+        if matches!(signal, Signal::DelegateSend { .. }) && record.dispatches.is_empty() {
+            // Steer the coordinator while a specialist is still waiting
+            // for permission to dispatch. The tool callbacks must survive.
+            let turn = record
+                .events
+                .iter()
+                .find_map(|s| match s {
+                    Signal::GoalSteerable(id) => Some(id.clone()),
+                    _ => None,
+                })
+                .expect("Missing steerable goal turn");
+            sender
+                .send(Control::SteerGoal {
+                    turn,
+                    text: "Summarize both reviews".into(),
+                })
+                .unwrap();
+        }
+        record.accept(signal);
+    };
     codex::run(pipe, turn, &[], &emit, &mut controls).await?;
     assert!(controls.is_closed());
     let record = record.into_inner().unwrap();
@@ -77,6 +98,14 @@ async fn exchange(pipe: &mut Pipe, turn: &mut Turn) -> Result<()> {
     assert_eq!(
         (record.roots, record.goals, record.dispatches.len()),
         (1, 1, 4)
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, Signal::Status(s) if s == "Steering delivered"))
+            .count(),
+        1,
+        "{events:?}"
     );
     assert!(
         !events
@@ -102,7 +131,8 @@ async fn exchange(pipe: &mut Pipe, turn: &mut Turn) -> Result<()> {
         _ => None,
     });
     // The coordinator requested the script, waited on its cell, and answered.
-    assert_eq!(root_usage, Some(190 * 3));
+    // A steer arriving during the wait wakes the model for one extra request.
+    assert!(matches!(root_usage, Some(570 | 760)), "{root_usage:?}");
     let sessions: Vec<_> = events
         .iter()
         .filter_map(|s| match s {
@@ -134,6 +164,14 @@ async fn exchange(pipe: &mut Pipe, turn: &mut Turn) -> Result<()> {
     let items = turns[0]["items"]
         .as_array()
         .context("Missing native items")?;
+    assert_eq!(
+        items
+            .iter()
+            .filter(|item| item["type"] == "userMessage"
+                && item["content"][0]["text"] == "Summarize both reviews")
+            .count(),
+        1
+    );
     let calls: Vec<_> = items
         .iter()
         .filter(|item| item["type"] == "dynamicToolCall")

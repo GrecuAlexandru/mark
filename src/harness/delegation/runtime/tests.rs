@@ -129,6 +129,97 @@ fn design_followup_preserves_complete_text_for_the_three_most_recent_exchanges()
 }
 
 #[tokio::test]
+async fn uncertain_design_delivery_cannot_be_retried_with_a_new_call_id() -> Result<()> {
+    let parent = lead();
+    let hub = Permissions::new(&parent, &|_| {});
+    let mut team = Team::new(&hub);
+    let first = request("first", Role::DesignReview);
+    assert!(
+        team.request(&parent, Some("A"), callback(&json!(1), &first))?
+            .is_none()
+    );
+    team.tasks.shutdown().await;
+    let call = team.active.values_mut().next().unwrap();
+    let dispatch = call.dispatch;
+    call.account = Some("verified".into());
+    let (receipt, _) = tokio::sync::oneshot::channel();
+    call.signal(Signal::BeforeSend(receipt), &hub)?;
+    let Change::Report(reply) = team.finish(
+        dispatch,
+        Err(anyhow::anyhow!("Provider exited before completion")),
+    )?
+    else {
+        panic!("Missing delivery diagnostic");
+    };
+    assert!(reply.to_string().contains("Delivery may have occurred"));
+    let next = request("second", Role::DesignReview);
+    let refused = team
+        .request(&parent, Some("A"), callback(&json!(2), &next))?
+        .unwrap();
+    assert!(refused.to_string().contains("delivery was uncertain"));
+    assert!(!team.busy());
+    Ok(())
+}
+
+#[tokio::test]
+async fn comparison_requires_archived_files_and_an_uncancelled_answer() -> Result<()> {
+    let parent = lead();
+    let emit = |signal| assert!(!matches!(signal, Signal::Design(_)));
+    let hub = Permissions::new(&parent, &emit);
+    let mut team = Team::new(&hub);
+    for i in 0..3 {
+        let rpc = json!(i);
+        let params = request(&format!("review-{i}"), Role::DesignReview);
+        assert!(
+            team.request(&parent, Some("A"), callback(&rpc, &params))?
+                .is_none()
+        );
+        team.tasks.shutdown().await;
+        let call = team.active.values_mut().next().unwrap();
+        let dispatch = call.dispatch;
+        call.component = Some("toggle".into());
+        call.answer = Some("I wrote a B.".into());
+        if i < 2 {
+            let (delivery, expected) = if i == 0 {
+                (Delivery::Completed, "no_alternative")
+            } else {
+                (
+                    Delivery::InvalidAlternative("Use existing files."),
+                    "invalid_alternative",
+                )
+            };
+            let Change::Report(reply) = team.finish(dispatch, Ok(delivery))? else {
+                panic!("Missing specialist report")
+            };
+            let body: Value =
+                serde_json::from_str(reply["result"]["contentItems"][0]["text"].as_str().unwrap())?;
+            assert_eq!(body["answer"], "I wrote a B.");
+            assert_eq!(body["comparison"]["status"], expected);
+            assert_eq!(body["comparison"]["component"], "toggle");
+            continue;
+        }
+        let dir = tempfile::tempdir()?;
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo)?;
+        crate::tests::init(&repo)?;
+        let base = crate::revision::Store::new(dir.path(), &repo)?.capture()?;
+        let design = crate::design::Design::new(
+            "toggle".into(),
+            base,
+            "b".repeat(64),
+            vec!["toggle.html".into()],
+        );
+        call.signal(Signal::Design(Box::new(design)), &hub)?;
+        team.withdraw(&rpc, true);
+        assert!(matches!(
+            team.finish(dispatch, Ok(Delivery::Completed))?,
+            Change::Continue
+        ));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn long_dispatch_releases_old_homes_and_never_redispatches_replays() -> Result<()> {
     let parent = lead();
     let hub = Permissions::new(&parent, &|_| {});
@@ -148,7 +239,7 @@ async fn long_dispatch_releases_old_homes_and_never_redispatches_replays() -> Re
         let dispatch = call.dispatch;
         let path = call.member.store.as_ref().unwrap().path().to_owned();
         call.answer = Some(format!("Verified assignment {i}"));
-        let Change::Report(report) = team.finish(dispatch, Ok(()))? else {
+        let Change::Report(report) = team.finish(dispatch, Ok(Delivery::Completed))? else {
             panic!("Expected a specialist report for assignment {i}");
         };
         assert_eq!(report["result"]["success"], true);
@@ -191,7 +282,10 @@ async fn long_dispatch_releases_old_homes_and_never_redispatches_replays() -> Re
     assert_eq!(call.member.store.as_ref().unwrap().path(), path);
     let dispatch = call.dispatch;
     team.withdraw(&json!(202), true);
-    assert!(matches!(team.finish(dispatch, Ok(()))?, Change::Continue));
+    assert!(matches!(
+        team.finish(dispatch, Ok(Delivery::Completed))?,
+        Change::Continue
+    ));
     assert!(!path.exists());
     assert!(!team.busy());
     Ok(())
@@ -231,7 +325,10 @@ async fn withdrawn_call_and_stale_stop_do_not_reuse_storage_or_the_live_rpc() ->
     team.withdraw(&rpc, true);
     assert!(team.active[&dispatch].withdrawn && team.active[&dispatch].stopped);
     team.tasks.shutdown().await;
-    assert!(matches!(team.finish(dispatch, Ok(()))?, Change::Continue));
+    assert!(matches!(
+        team.finish(dispatch, Ok(Delivery::Completed))?,
+        Change::Continue
+    ));
     assert!(!path.exists() && !team.busy());
     assert_eq!(
         parent

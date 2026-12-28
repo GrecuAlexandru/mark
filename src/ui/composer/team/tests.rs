@@ -122,6 +122,10 @@ fn gallery_team_menu_preserves_the_draft_until_enter() {
     assert_eq!(saves, [format!("/goal /team {draft}"), expected.clone()]);
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
+        assert_eq!(
+            window.find("opus-access").label(),
+            Some("Astra designs first. Opus can propose a second version for you to compare.")
+        );
         window.press("enter", cx);
     })
     .unwrap();

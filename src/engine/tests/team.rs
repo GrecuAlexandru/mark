@@ -462,3 +462,144 @@ fn interrupted_unlimit_recovers_the_actual_binding_even_on_manual_completion() -
     }
     Ok(())
 }
+
+#[test]
+fn long_goal_uses_the_same_native_reference_after_pause_and_restart() -> Result<()> {
+    for size in [3930, 12000] {
+        let (old, i) = new_chat()?;
+        let text = format!("Improve Nook\n\n## Testing\n  {} ✓\nEnd", "x".repeat(size));
+        let path = crate::uploads::goal_path(&text);
+        let (mut e, _) = old.claim()?;
+        e.action(
+            i,
+            Action::Chat(Provider::Codex, format!("/goal /team /views {text}")),
+            None,
+        )?;
+        let goal = e.panel(i).goal.unwrap();
+        let (objective, budget) = goal.expected().unwrap();
+        assert_eq!(budget, 0);
+        assert!(objective.starts_with("Improve Nook\n") && objective.contains(&path));
+        assert!(objective.chars().count() <= harness::MAX_GOAL_CHARS);
+        assert!(goal.team.views() && goal.team.enabled());
+        edit(&mut e, i, Edit::Pause)?;
+        drop(e);
+        let (mut e, _) = old.claim()?;
+        assert!(e.queue.is_empty());
+        edit(&mut e, i, Edit::Run)?;
+        let restored = e.panel(i).goal.unwrap();
+        assert_eq!(goal.id, restored.id);
+        assert_eq!(restored.brief.as_deref(), Some(text.as_str()));
+        assert_eq!(restored.expected(), Some((objective, 0)));
+    }
+    Ok(())
+}
+
+#[test]
+fn failed_goal_validation_does_not_consume_the_new_chat() -> Result<()> {
+    let (old, i) = new_chat()?;
+    let (mut e, _) = old.claim()?;
+    assert!(
+        e.action(
+            i,
+            Action::Chat(Provider::Codex, "/goal=0k /team Draft".into()),
+            None
+        )
+        .is_err()
+    );
+    e.action(i, Action::Chat(Provider::Codex, REQUEST.into()), None)?;
+    let goal = e.panel(i).goal.unwrap();
+    assert!(goal.brief.is_none());
+    assert!(goal.expected().unwrap().0.contains("Test the keyboard"));
+    Ok(())
+}
+
+#[test]
+fn live_goal_steering_is_turn_specific_and_the_queue_waits_for_real_completion() -> Result<()> {
+    for outcome in [
+        "complete",
+        "paused",
+        "blocked",
+        "usageLimited",
+        "stop",
+        "failed",
+        "restart",
+    ] {
+        let (old, i) = new_chat()?;
+        let (mut e, _) = old.claim()?;
+        e.action(i, Action::Chat(Provider::Codex, REQUEST.into()), None)?;
+        let mut controls = begin(&mut e, i)?;
+        connect(&mut e, i, "bound")?;
+        receipt(&mut e, i, Signal::BeforeSend)?;
+        signal(&mut e, i, Signal::GoalTurn)?;
+        signal(&mut e, i, Signal::GoalSteerable("first".into()))?;
+        signal(&mut e, i, Signal::DelegateUnmetered)?;
+        assert!(e.panel(i).can_steer && e.panel(i).can_queue);
+        let steer = || Action::SteerGoal {
+            turn: "first".into(),
+            text: "stop everything".into(),
+        };
+        e.action(i, steer(), None)?;
+        assert!(
+            matches!(controls.try_recv(), Ok(Control::SteerGoal { turn, text }) if turn == "first" && text == "stop everything")
+        );
+        signal(&mut e, i, Signal::SteeringClosed)?;
+        assert!(!e.panel(i).can_steer && e.panel(i).can_queue);
+        e.action(i, Action::Enqueue("Inspect the result".into()), None)?;
+        assert!(e.panel(i).scheduled && e.panel(i).can_queue);
+        signal(&mut e, i, Signal::GoalTurn)?;
+        signal(&mut e, i, Signal::GoalSteerable("second".into()))?;
+        assert!(e.action(i, steer(), None).is_err());
+        assert!(e.action(i, Action::Steer("Unbound".into()), None).is_err());
+        assert!(controls.try_recv().is_err());
+        assert!(
+            e.action(i, Action::Enqueue("/team Change providers".into()), None)
+                .is_err()
+        );
+        e.action(i, Action::Enqueue("Report the checks".into()), None)?;
+        let combined = "Inspect the result\n\nReport the checks";
+        assert_eq!(e.panel(i).pending.as_deref(), Some(combined));
+        if outcome != "restart" {
+            if outcome == "stop" {
+                e.action(i, Action::Stop, None)?;
+                assert!(matches!(controls.try_recv(), Ok(Control::Stop)));
+                assert!(!e.panel(i).scheduled);
+            } else if outcome != "failed" {
+                signal(
+                    &mut e,
+                    i,
+                    Signal::Goal {
+                        status: outcome.into(),
+                        tokens: 124,
+                        seconds: 2,
+                    },
+                )?;
+            }
+            signal(
+                &mut e,
+                i,
+                Signal::ClientFinished {
+                    success: outcome != "failed",
+                },
+            )?;
+            let result = if outcome == "failed" {
+                Err(anyhow::anyhow!("Disconnected"))
+            } else {
+                Ok(Outcome::NativeComplete)
+            };
+            update(&mut e, i, Message::Done(Box::new(result)))?;
+            if outcome == "complete" {
+                assert_eq!(e.queue, [i]);
+                assert!(matches!(&e.tasks[&i].queued,Some(Job::Turn(text,true)) if text==combined));
+                assert!(e.panel(i).pending.is_none());
+            } else {
+                assert!(e.queue.is_empty());
+                assert_eq!(e.panel(i).pending.as_deref(), Some(combined));
+            }
+        }
+        drop(e);
+        let (e, _) = old.claim()?;
+        assert!(!e.panel(i).scheduled && !e.panel(i).can_steer && e.queue.is_empty());
+        assert_eq!(e.panel(i).pending.as_deref(), Some(combined));
+    }
+    Ok(())
+}

@@ -52,6 +52,8 @@ impl Stage {
                 matches!(
                     r,
                     Request::Flow(..)
+                        | Request::ReviewDesign(..)
+                        | Request::KeepDesign(..)
                         | Request::ModelFlow(..)
                         | Request::Checkout(..)
                         | Request::Search(..)
@@ -872,6 +874,83 @@ fn streaming_batches_keep_approval_transitions_and_the_last_text() {
 }
 
 #[::core::prelude::v1::test]
+fn gallery_long_team_goal_keeps_the_complete_composer_and_editor_input() {
+    let mut plan = String::from(
+        "/goal /team /views Audit keyboard navigation and visual consistency across the component library.\n\n",
+    );
+    for component in [
+        "Accordion",
+        "Button",
+        "Checkbox",
+        "Combobox",
+        "Dialog",
+        "Menu",
+        "Popover",
+        "Slider",
+        "Tabs",
+        "Tooltip",
+        "Tree view",
+    ] {
+        plan.push_str(&format!(
+            "{component}
+  Review the default, focused, disabled and loading states at 375, 768 and 1440 pixels.
+  Verify the tab order, focus indicator, accessible names and keyboard interactions.
+  Compare the component’s spacing and typography with its neighbors and the design tokens.
+  Check that longer translated labels wrap cleanly at 200% zoom.
+  Exercise dark and light themes with high contrast and reduced motion enabled.
+  Ask Astra Medium to reproduce every regression and add a focused test before making fixes.
+  Ask Opus to inspect the screenshots independently and identify remaining usability concerns.
+  Apply the agreed changes, repeat the checks and capture the resulting states for review.
+  Record affected files, checks run, unresolved questions and visual evidence in the report.
+
+"
+        ));
+    }
+    plan.push_str("Finish by running the full suite and summarizing your findings.\n");
+    assert!(plan.len() > 8_000);
+    for (width, height) in SIZES {
+        let mut stage = Stage::ready(width, height);
+        stage.act(|w, cx| w.press("ctrl-n", cx));
+        let chat = stage.cx.update(|cx| stage.desk.read(cx).index);
+        stage.paste(&plan);
+        stage.local_shot(
+            "69-long-team-goal",
+            &["composer", "opus-access", "send-chat"],
+        );
+        stage.act(|w, cx| w.press("enter", cx));
+        assert!(matches!(stage.one_command(),
+            Request::Flow(i, Action::Chat(Provider::Codex, text))
+            | Request::ModelFlow(i, _, Action::Chat(Provider::Codex, text))
+                if i == chat && text == plan
+        ));
+    }
+
+    let mut stage = Stage::ready(1440., 900.);
+    stage.act(|w, cx| w.press("ctrl-g", cx));
+    stage.paste(&plan);
+    stage.act(|w, cx| w.press("escape", cx));
+    stage.act(|w, cx| w.click("open-goal", cx));
+    stage.local_shot("70-long-goal-editor", &["opus-access", "save-goal"]);
+    stage.act(|w, cx| w.click("save-goal", cx));
+    assert!(matches!(stage.one_action(),
+        Action::Goal(None, Edit::Create { outline, max_turns: 0, token_budget: 0, native: true })
+            if outline == plan
+    ));
+    stage.event(Event::GoalCommitted(stage.chat, Some(plan)));
+    stage.cx.update(|cx| {
+        let desk = stage.desk.read(cx);
+        assert!(!desk.goal_drafts.contains_key(&stage.chat));
+        assert!(
+            desk.goal_attachment_field()
+                .unwrap()
+                .read(cx)
+                .value()
+                .is_empty()
+        );
+    });
+}
+
+#[::core::prelude::v1::test]
 fn gallery_goal_drafts_survive_reopen_and_history_is_read_only() {
     use crate::engine::goals::Archive;
     const PLAN: &str = "Preserve keyboard focus\nTest the empty list";
@@ -1243,4 +1322,81 @@ fn gallery_attachments_open_the_selected_picture_in_a_group_and_a_queued_reply()
         .push(line("agent-pictures", "", "assistant", "Codex", &draft, "").into());
     stage.send(stage.chat, panel);
     stage.with(|w, _| assert_eq!(w.find_all("picture-thumb").len(), 2));
+}
+
+fn design_pair(slug: &str, reviewed: bool, kept: Option<bool>) -> crate::design::Summary {
+    crate::design::Summary {
+        id: format!("pair-{slug}"),
+        slug: slug.into(),
+        ids: [format!("astra-{slug}"), format!("opus-{slug}")],
+        files: vec![format!("src/{slug}.tsx"), format!("src/{slug}.css")],
+        reviewed,
+        kept,
+    }
+}
+
+#[::core::prelude::v1::test]
+fn gallery_designs_require_comparison_an_idle_project_and_explicit_confirmation() {
+    for (width, height) in SIZES {
+        let mut stage = Stage::ready(width, height);
+        let chat = stage.chat;
+        let mut panel = stage.finished();
+        panel.designs = vec![
+            design_pair("menu", false, None),
+            design_pair("dialog", true, None),
+            design_pair("button", true, Some(false)),
+            design_pair("slider", true, Some(true)),
+        ];
+        stage.send(chat, panel.clone());
+        stage.local_shot("71-designs-link", &["open-designs", "composer"]);
+        stage.act(|w, cx| w.click("open-designs", cx));
+        stage.local_shot("72-designs", &["close-designs"]);
+        stage.with(|w, _| {
+            assert!(w.try_find(("keep-opus", 0usize)).is_none());
+            assert!(w.try_find(("keep-astra", 2usize)).is_none());
+        });
+        stage.act(|w, cx| w.click(("compare-design", 0usize), cx));
+        assert!(
+            matches!(stage.one_command(), Request::ReviewDesign(i,id) if i == chat && id == "pair-menu")
+        );
+        stage.event(Event::Progress("Preparing designs".into()));
+        stage.event(Event::Live(panel.designs[0].ids.clone()));
+        stage.with(|w, _| {
+            assert!(w.try_find(("keep-opus", 0usize)).is_none());
+            assert_eq!(w.find(("keep-astra", 1usize)).disabled(), Some(true));
+        });
+        panel.designs[0].reviewed = true;
+        stage.send(chat, panel.clone());
+        stage.act(|w, cx| w.click(("keep-opus", 0usize), cx));
+        assert!(stage.commands().is_empty());
+        stage.local_shot("73-apply-design", &["cancel-opus", "apply-opus"]);
+        stage.act(|w, cx| w.press("escape", cx));
+        assert!(!stage.has("apply-opus"));
+        assert!(stage.commands().is_empty());
+
+        // A task starting elsewhere invalidates an outstanding confirmation.
+        stage.act(|w, cx| w.click(("keep-opus", 0usize), cx));
+        stage.send(stage.other, stage.panel.clone());
+        assert!(!stage.has("apply-opus"));
+        stage.with(|w, _| assert_eq!(w.find(("keep-opus", 0usize)).disabled(), Some(true)));
+        stage.send(stage.other, stage.finished());
+        stage.act(|w, cx| w.click(("keep-opus", 0usize), cx));
+        stage.act(|w, cx| w.click("apply-opus", cx));
+        assert!(
+            matches!(stage.one_command(), Request::KeepDesign(i,id,true) if i == chat && id == "pair-menu")
+        );
+        panel.designs[0].kept = Some(true);
+        stage.send(chat, panel.clone());
+        stage.event(Event::Stopped);
+        stage.act(|w, cx| w.click(("keep-astra", 1usize), cx));
+        assert!(
+            matches!(stage.one_command(), Request::KeepDesign(i,id,false) if i == chat && id == "pair-dialog")
+        );
+        panel.designs[1].kept = Some(false);
+        stage.send(chat, panel);
+        stage.local_shot("74-design-history", &["close-designs"]);
+        stage.act(|w, cx| w.click("close-designs", cx));
+        assert!(stage.has("composer") && stage.has("open-designs"));
+        assert!(stage.commands().is_empty());
+    }
 }

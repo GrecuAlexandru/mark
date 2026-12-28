@@ -143,14 +143,19 @@ impl Desk {
         let Some(editor) = self.goal_editor.as_mut() else {
             return;
         };
-        let outline = editor.field.read(cx).value().trim().to_owned();
-        if outline.is_empty() || outline.len() > 8000 {
-            editor.error = Some("Enter an outcome and milestones in 8,000 bytes.".into());
+        let outline = editor.field.read(cx).value();
+        if outline.len() > crate::harness::MAX_MESSAGE_BYTES {
+            editor.error = Some("This goal exceeds 1 MB. Shorten it before saving.".into());
+            cx.notify();
+            return;
+        }
+        if outline.trim().is_empty() {
+            editor.error = Some("Enter a goal before saving.".into());
             cx.notify();
             return;
         }
         let edit = Edit::Create {
-            outline,
+            outline: outline.to_string(),
             max_turns: editor.turns,
             token_budget: editor.budget,
             native: editor.native,
@@ -266,15 +271,13 @@ impl Desk {
                 );
             }
             let draft = editor.field.read(cx).value();
-            let opus = codex
-                && crate::harness::delegation::instruction(&draft)
-                    .grant
-                    .reviews();
+            let grant = crate::harness::delegation::instruction(&draft).grant;
+            let opus = codex && grant.reviews();
             content = content.child(text("Put the outcome on the first line. Add one verifiable milestone per line below it.", UI, BODY))
                 .child(field.id("goal-drop").drag_over::<ExternalPaths>(|el, _, _, _| el.border_color(rgb(INK))).on_drop(cx.listener(Self::drop_files)))
                 .children(self.attachment_note(&draft,cx))
                 .child(limits)
-                .when(opus, |el| el.child(composer::opus_access()))
+                .when(opus, |el| el.child(composer::opus_access(grant.views())))
                 .child(caption(if editor.turns == 0 && editor.budget == 0 {
                     "After you start it, Mark keeps working until the goal is complete, blocked or paused."
                 } else {
@@ -390,7 +393,7 @@ impl Desk {
                 content.child(caption(g.team.summary()))
             })
             .when(g.team.reviews() && !g.state.finished(), |el| {
-                el.child(composer::opus_access())
+                el.child(composer::opus_access(g.team.views()))
             })
             .when(g.extra_tokens > 0, |content| {
                 content.child(caption(format!(

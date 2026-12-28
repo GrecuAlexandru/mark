@@ -46,6 +46,8 @@ pub enum Request {
     Rename(usize, String),
     History(usize),
     Start(usize, usize),
+    ReviewDesign(usize, String),
+    KeepDesign(usize, String, bool),
     Prefer(String),
     Stop,
     Quit,
@@ -190,6 +192,8 @@ pub fn start(
                             | Request::AddChat(..)
                             | Request::Flow(..)
                             | Request::ModelFlow(..)
+                            | Request::ReviewDesign(..)
+                            | Request::KeepDesign(..)
                             | Request::Start(..) => {
                                 let _ = events.try_send(Event::SaveFailed(failure.clone()));
                             }
@@ -560,6 +564,7 @@ impl Worker {
                             };
                             let draft = match &action {
                                 Action::Steer(s)
+                                | Action::SteerGoal { text: s, .. }
                                 | Action::Continue(_, s)
                                 | Action::Resume(s)
                                 | Action::Enqueue(s)
@@ -639,6 +644,11 @@ impl Worker {
                         self.save_failed("Workflow stopped", err);
                     }
                     self.pump();
+                }
+                Request::ReviewDesign(i, _) if self.reviewing => {
+                    if let Some(engine) = &self.engine {
+                        engine.problem(i, "Close the current comparison first".into());
+                    }
                 }
                 Request::History(i) if self.reviewing => {
                     if let Err(e) = self.history(i) {
@@ -755,9 +765,28 @@ impl Worker {
             let result = match self.next_request().await {
                 Request::Quit => break,
                 Request::History(i) => self.history(i),
-                request @ (Request::Start(..) | Request::Flow(_, Action::Review(_))) => {
-                    let (i, b, pair) = match request {
-                        Request::Start(i, b) => (i, b, None),
+                Request::KeepDesign(i, id, side) => {
+                    self.choose_design(i, &id, side, true).await;
+                    Ok(())
+                }
+                request @ (Request::Start(..)
+                | Request::ReviewDesign(..)
+                | Request::Flow(_, Action::Review(_))) => {
+                    let (i, b, pair, design) = match request {
+                        Request::Start(i, b) => (i, b, None, None),
+                        Request::ReviewDesign(i, id) => {
+                            let Some(engine) = self.engine.as_mut() else {
+                                self.send(Event::Failed("No active workspace".into()));
+                                continue;
+                            };
+                            match engine.design_pair(i, &id).await {
+                                Ok((item, pair)) => (i, 0, Some(pair), Some((id, item))),
+                                Err(error) => {
+                                    self.send(Event::Failed(format!("{error:#}")));
+                                    continue;
+                                }
+                            }
+                        }
                         Request::Flow(i, Action::Review(id)) => {
                             match self
                                 .engine
@@ -765,7 +794,7 @@ impl Worker {
                                 .context("No active workspace")
                                 .and_then(|e| e.pair(i, &id))
                             {
-                                Ok(pair) => (i, 0, Some(pair)),
+                                Ok(pair) => (i, 0, Some(pair), None),
                                 Err(e) => {
                                     self.send(Event::Failed(format!("{e:#}")));
                                     continue;
@@ -775,7 +804,7 @@ impl Worker {
                         _ => unreachable!(),
                     };
                     self.reviewing = true;
-                    let review = self.review(i, b, pair).await;
+                    let review = self.review(i, b, pair, design).await;
                     self.reviewing = false;
                     match review {
                         Ok(true) => break,
@@ -805,12 +834,40 @@ impl Worker {
         }
     }
 
-    async fn review(&mut self, i: usize, b: usize, pair: Option<Pair>) -> Result<bool> {
+    async fn choose_design(&mut self, i: usize, id: &str, side: bool, allowed: bool) {
+        if i >= self.project.items.len() {
+            return;
+        }
+        let Some(engine) = self.engine.as_mut() else {
+            self.send(Event::Failed("No active workspace".into()));
+            return;
+        };
+        if !allowed {
+            engine.problem(
+                i,
+                "Wait for the matching comparison to open or close the current review.".into(),
+            );
+        } else if let Err(error) = engine.keep_design(i, id, side).await {
+            engine.problem(i, format!("Could not keep this design. {error:#}"));
+        }
+    }
+
+    async fn review(
+        &mut self,
+        i: usize,
+        b: usize,
+        pair: Option<Pair>,
+        design: Option<(String, crate::project::Item)>,
+    ) -> Result<bool> {
         ensure!(
-            self.project.is_available(i) && !self.project.items[i].is_chat(),
+            self.project.is_available(i) && (design.is_some() || !self.project.items[i].is_chat()),
             "Choose an available component"
         );
-        let item = self.project.items[i].clone();
+        let item = design
+            .as_ref()
+            .map(|(_, item)| item)
+            .unwrap_or(&self.project.items[i])
+            .clone();
         let base = self.project.bases[b].1.clone();
         let profile = self.project.profile.clone();
         let profile = profile.as_ref();
@@ -826,6 +883,11 @@ impl Worker {
                     request = self.next_request() => match request {
                         Request::Quit => return Ok(true),
                         Request::Stop => return Ok(false),
+                        Request::KeepDesign(index,_,_) => {
+                            if let Some(engine) = &self.engine {
+                                engine.problem(index,"Wait until the comparison is open.".into());
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -874,6 +936,10 @@ impl Worker {
                                 return Ok(true)
                             },
                             Request::Stop => return Ok(false),
+                            Request::KeepDesign(index,id,side) => {
+                                let allowed = live && index == i && design.as_ref().is_some_and(|(key,_)| key==&id);
+                                self.choose_design(index,&id,side,allowed).await;
+                            }
                             Request::Prefer(side) if live => {
                                 self.journal.record(&slug, &preview.ids, &side, None)?;
                                 self.history(i)?;
@@ -897,7 +963,9 @@ impl Worker {
                 ensure!(msg["v"] == 1, "Unknown bridge version");
                 match msg["type"].as_str() {
                     Some("ready") if !live => {
-                        if pair.is_some() {
+                        if let Some((id,_)) = &design {
+                            self.engine.as_mut().unwrap().design_reviewed(i,id,&preview.ids)?;
+                        } else if pair.is_some() {
                             self.engine.as_mut().unwrap().reviewed(i, &preview.ids)?;
                         }
                         live = true;

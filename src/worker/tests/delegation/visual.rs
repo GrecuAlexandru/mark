@@ -125,6 +125,53 @@ def call(number, *args, **arguments):
 }
 
 #[tokio::test]
+async fn rejected_opus_request_discards_proposal_but_allows_independent_work() -> Result<()> {
+    let f = visual_fixture(
+        r#"
+def meet(other):
+    pass
+
+def valid_views(blocks):
+    if "MARK_FIXTURE_DESIGN_OUTPUT" not in os.environ:
+        return len(blocks) == 1
+    proposal = Path(os.environ["MARK_FIXTURE_DESIGN_OUTPUT"])
+    source = Path("toggle.html").read_text()
+    (proposal / "toggle.html").write_text(source.replace("Before", "After"))
+    return len(blocks) == 3
+
+original_send = send
+def send(**msg):
+    if msg.get("type") == "result" and "MARK_FIXTURE_DESIGN_OUTPUT" in os.environ:
+        original_send(type="assistant", error="unknown", api_error_status=400,
+                      message=dict(model="<synthetic>", content=[dict(type="text",text="HIDDEN")]))
+        msg.update(is_error=True,result="HIDDEN")
+    original_send(**msg)
+
+def lead(goal=None):
+    call(101, role="design_review", task="Critique the toggle", component="toggle")
+    number, body = result(False)
+    assert number == 101 and "HTTP 400" in body["error"] and "HIDDEN" not in str(body), body
+    assert "answer" not in body and "comparison" not in body
+    call(102, role="design_review", task="Critique   the toggle", component="toggle")
+    number, body = result(False)
+    assert number == 102 and "already rejected" in body["error"]
+    call(103, role="design_review", task="Critique the toggle group spacing separately")
+    number, body = result()
+    assert number == 103 and body["answer"] == REVIEW
+    finish("Independent review completed", goal)
+"#,
+    )?;
+    let original = fs::read_to_string(f.original())?;
+    let done = run_goal(&f).await?;
+    assert_eq!(done.text, "Independent review completed");
+    assert_eq!(events(&f), "goal\nreviewed\nreviewed\n");
+    assert!(done.designs.is_empty());
+    assert_eq!(fs::read_to_string(f.original())?, original);
+    assert!(!format!("{done:?}").contains("HIDDEN"));
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_save_during_reviewer_discovery_withholds_the_stale_images_and_brief() -> Result<()> {
     let f = visual_fixture(
         r#"
@@ -163,5 +210,106 @@ def lead(goal=None):
     assert!(done.metrics.unwrap().delegated.is_none());
     assert_eq!(done.goal.unwrap().extra_tokens, 0);
     assert!(fs::read_to_string(f.original())?.contains("Changed during discovery"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn design_choice_compares_real_sources_and_only_owner_can_keep_b_after_restart() -> Result<()>
+{
+    let f = visual_fixture(
+        r#"
+def valid_views(blocks):
+    if "Review the rerun" in blocks[0]["text"]:
+        assert len(blocks) == 1 and "MARK_FIXTURE_DESIGN_OUTPUT" not in os.environ
+        return True
+    assert ".mark-proposal" in blocks[0]["text"]
+    out = Path(os.environ["MARK_FIXTURE_DESIGN_OUTPUT"])
+    original = Path("toggle.html").read_text()
+    assert "Before" in original
+    (out / "toggle.html").write_text(original.replace("Before", "After"))
+    return True
+
+original_call = call
+def call(number, *args, **arguments):
+    if number == 102:
+        arguments["component"] = "toggle"
+    original_call(number, *args, **arguments)
+
+original_result = result
+def result(success=True):
+    number, body = original_result(success)
+    if number == 102:
+        assert body["comparison"]["status"] == "owner_choice_pending"
+        assert body["comparison"]["component"] == "toggle"
+        assert "Before" in Path("toggle.html").read_text()
+    return number,body
+"#,
+    )?;
+    let original = fs::read_to_string(f.original())?;
+    let done = run_goal(&f).await?;
+    check_team(&done);
+    assert_eq!(done.designs.len(), 1);
+    let summary = &done.designs[0];
+    assert_ne!(summary.ids[0], summary.ids[1]);
+    assert_eq!(summary.files, ["toggle.html"]);
+    assert!(!summary.reviewed && summary.kept.is_none());
+    assert_eq!(fs::read_to_string(f.original())?, original);
+    // Inspect both independent live documents and interact after a full
+    // restart. Opening the comparison alone must never change source.
+    let probe = PROBE.split_once("  if (await page.locator").unwrap().0;
+    fs::write(f.dir.path().join("probe.mjs"), format!("{probe}\n}}\n"))?;
+    let (mut worker, tx, rx) = f.start()?;
+    tokio::join!(worker.run(), async {
+        let choose = |b| {
+            tx.send(Request::KeepDesign(CHAT, summary.id.clone(), b))
+                .unwrap()
+        };
+        choose(true);
+        wait(&f, &rx, |p| p.problem).await;
+        tx.send(Request::ReviewDesign(CHAT, summary.id.clone()))
+            .unwrap();
+        let mut passed = false;
+        let mut live = false;
+        loop {
+            match next(&rx).await {
+                Event::Live(ids) => {
+                    assert_eq!(ids, summary.ids);
+                    live = true;
+                }
+                Event::Passed => passed = true,
+                Event::Stopped => break,
+                _ => {}
+            }
+        }
+        assert!(live && passed);
+        assert_eq!(fs::read_to_string(f.original()).unwrap(), original);
+        tx.send(Request::Quit).unwrap();
+    });
+    drop(worker);
+    let other = f.dir.path().join("repo/owner.txt");
+    fs::write(&other, "later owner work")?;
+    let (mut worker, tx, rx) = f.start()?;
+    tokio::join!(worker.run(), async {
+        let choose = |b| {
+            tx.send(Request::KeepDesign(CHAT, summary.id.clone(), b))
+                .unwrap()
+        };
+        choose(true);
+        let saved = wait(&f, &rx, |p| {
+            p.designs.first().is_some_and(|d| d.kept == Some(true))
+        })
+        .await;
+        assert!(saved.designs[0].reviewed);
+        choose(false);
+        wait(&f, &rx, |p| p.problem).await;
+        tx.send(Request::Quit).unwrap();
+    });
+    drop(worker);
+    assert_eq!(
+        fs::read_to_string(f.original())?,
+        original.replace("Before", "After")
+    );
+    assert_eq!(fs::read_to_string(other)?, "later owner work");
+    assert_eq!(conversation(&f, None).await?.designs[0].kept, Some(true));
     Ok(())
 }

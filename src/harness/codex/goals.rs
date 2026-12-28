@@ -32,7 +32,7 @@ impl Snapshot {
             status: status.into(),
             objective: goal["objective"]
                 .as_str()
-                .filter(|s| !s.trim().is_empty() && s.chars().count() <= 4000)
+                .filter(|s| !s.trim().is_empty() && s.chars().count() <= MAX_GOAL_CHARS)
                 .context("Invalid saved Codex goal objective")?
                 .into(),
             budget: match goal.get("tokenBudget") {

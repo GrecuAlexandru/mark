@@ -22,6 +22,8 @@ use std::{
 };
 use uuid::Uuid;
 
+mod designs;
+
 #[derive(Clone, Debug)]
 pub struct Store {
     pub(crate) root: PathBuf,
@@ -35,6 +37,10 @@ pub struct Base {
     pub id: String,
     checkout: Checkout,
     dirty: BTreeSet<String>,
+    // Archive identity only tracks executability. A design decision also
+    // needs to detect a chmod between capture and review.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    design_modes: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -157,7 +163,7 @@ impl Store {
             "Keep revision storage outside the checkout"
         );
         private_dir(&storage)?;
-        for name in ["blobs", "trees", "operations", "checkpoints"] {
+        for name in ["blobs", "trees", "operations", "checkpoints", "designs"] {
             private_dir(&storage.join(name))?;
         }
         Ok(Self {
@@ -245,14 +251,35 @@ impl Store {
     }
 
     pub fn capture(&self) -> Result<Base> {
+        self.capture_source(false)
+    }
+
+    pub(crate) fn capture_design(&self) -> Result<Base> {
+        self.capture_source(true)
+    }
+
+    fn capture_source(&self, design: bool) -> Result<Base> {
         let reader = self.lease(false)?;
         let checkout = self.checkout()?;
-        let mut dirty = self.staged(&checkout)?;
-        let files = snapshot::stable(&self.root, &self.root)?;
-        dirty.extend(paths(
-            &files,
-            &snapshot::committed(&self.root, &checkout.head)?,
-        ));
+        let (files, dirty, design_modes) = if design {
+            // A is the working source, including the owner's uncommitted
+            // files. The decision checks A directly, never a diff to HEAD.
+            let files = snapshot::working(&self.root, &self.root)?;
+            let (modes, _) = designs::modes(&reader, &files)?;
+            ensure!(
+                files == snapshot::working(&self.root, &self.root)?,
+                "Files changed during design capture"
+            );
+            (files, BTreeSet::new(), Some(modes))
+        } else {
+            let mut dirty = self.staged(&checkout)?;
+            let files = snapshot::stable(&self.root, &self.root)?;
+            dirty.extend(paths(
+                &files,
+                &snapshot::committed(&self.root, &checkout.head)?,
+            ));
+            (files, dirty, None)
+        };
         ensure!(
             checkout == self.checkout()?,
             "Checkout changed during capture"
@@ -262,6 +289,7 @@ impl Store {
             id: self.archive(files)?,
             checkout,
             dirty,
+            design_modes,
         })
     }
 
@@ -338,6 +366,7 @@ impl Store {
     // result is a new revision for review, never an update to the checkout.
     #[cfg(test)]
     pub fn rebase(&self, base: &Base, id: &str) -> Result<(Base, String)> {
+        ensure!(base.design_modes.is_none(), "A design cannot be rebased");
         let root = self.lease(false)?;
         self.ensure_checkout(&root, &base.checkout)?;
         let current = self.capture()?;
@@ -426,6 +455,8 @@ struct Intent {
     // reverse-only change uses the exact branch pinned at the start of a turn.
     #[serde(default)]
     local_undo: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    design_modes: Option<String>,
     checkout: Checkout,
     before: String,
     after: String,
@@ -710,7 +741,11 @@ impl Store {
     // the plan only from verified trees even for a recovery or an undo.
     fn plan(&self, intent: &Intent) -> Result<Vec<Change>> {
         ensure!(
-            if intent.local_undo {
+            if intent.design_modes.is_some() {
+                !intent.local_undo
+                    && intent.phase != Phase::Undoing
+                    && intent.checkout.branch.starts_with("refs/heads/")
+            } else if intent.local_undo {
                 intent.phase == Phase::Undoing
             } else {
                 intent.checkout.branch == "refs/heads/main"
@@ -719,6 +754,13 @@ impl Store {
         );
         let mut a = self.load(&intent.before)?;
         let mut b = self.load(&intent.after)?;
+        if let Some(fingerprint) = &intent.design_modes {
+            ensure!(
+                self.design_receipt(&intent.checkout, &intent.before, &intent.after, fingerprint)?
+                    == intent.modes,
+                "Design receipt changed"
+            );
+        }
         let names = paths(&a, &b);
         ensure!(
             !names.is_empty() && names.len() == intent.modes.len(),
@@ -726,6 +768,9 @@ impl Store {
         );
         let mut changes = vec![];
         for (i, path) in names.into_iter().enumerate() {
+            if intent.design_modes.is_some() {
+                designs::validate(&path, &a, &b)?;
+            }
             let mode = *intent.modes.get(&path).context("Missing original mode")?;
             ensure!(mode <= 0o777, "Invalid source mode");
             let before = if let Some((exec, bytes)) = a.remove(&path) {
@@ -764,6 +809,10 @@ impl Store {
     #[cfg(test)]
     fn prepare(&self, root: &Dir, base: &Base, id: &str, operation: &str) -> Result<Intent> {
         ensure!(
+            base.design_modes.is_none(),
+            "Choose a design in its comparison"
+        );
+        ensure!(
             !self.intent_path(operation)?.try_exists()?,
             "Operation already recorded"
         );
@@ -795,6 +844,7 @@ impl Store {
             operation: operation.into(),
             phase: Phase::Applying,
             local_undo: false,
+            design_modes: None,
             checkout: base.checkout.clone(),
             before: base.id.clone(),
             after: id.into(),
@@ -816,7 +866,10 @@ impl Store {
         let mut intent: Intent =
             serde_json::from_slice(&read_file(&self.intent_path(operation)?, LIMIT)?)?;
         ensure!(
-            !intent.local_undo && intent.operation == operation && intent.phase == Phase::Applied,
+            !intent.local_undo
+                && intent.design_modes.is_none()
+                && intent.operation == operation
+                && intent.phase == Phase::Applied,
             "No applied operation to undo"
         );
         intent.phase = Phase::Undoing;
@@ -848,6 +901,7 @@ impl Store {
             operation,
             phase: Phase::Undoing,
             local_undo: true,
+            design_modes: None,
             checkout: expected.clone(),
             before: self.archive(before)?,
             after: self.archive(after)?,
@@ -893,7 +947,7 @@ impl Store {
             for change in &plan {
                 change.check(root, !reverse)?;
             }
-            if !reverse {
+            if !reverse && intent.design_modes.is_none() {
                 ensure!(
                     snapshot::digest(&snapshot::working(&self.root, &self.root)?) == intent.after,
                     "Checkout differs from reviewed revision"
@@ -982,7 +1036,7 @@ impl Store {
         for change in plan {
             change.check(root, complete != reverse)?;
         }
-        if complete && !reverse {
+        if complete && !reverse && intent.design_modes.is_none() {
             ensure!(
                 snapshot::digest(&snapshot::working(&self.root, &self.root)?) == intent.after,
                 "Other source files changed during application"
@@ -1399,6 +1453,7 @@ mod tests {
                 operation: f.op.clone(),
                 phase: Phase::Undoing,
                 local_undo: true,
+                design_modes: None,
                 checkout: store.checkout()?,
                 before: store.archive(Tree::from([("file".into(), (false, b"base".to_vec()))]))?,
                 after: store.archive(Tree::from([("moved".into(), (false, b"base".to_vec()))]))?,
